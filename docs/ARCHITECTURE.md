@@ -31,7 +31,7 @@ multigate-vpn/
   | `ERROR: …` / `MULTIGATE-ERROR: …` | the first meaningful error is shown |
 
 - After a tunnel comes up, and whenever one goes down, `routes.rs` parses `netstat -rn -f inet`. It groups the routes by `ppp` interface and checks them against each other and against directly connected LAN routes. It reports overlapping subnets and full tunnels (`0/0`, `0/1`).
-- **Tunnels never outlive the app.** For each tunnel the app keeps the helper's stdin pipe open. Closing it, whether by **Disconnect** or because the app process ended for any reason, makes the helper bring the tunnel down. macOS closes the pipe even on a crash or a force quit.
+- **Tunnels never outlive the app.** For each tunnel the app keeps the helper's stdin pipe open. Closing it, whether by **Disconnect** or because the app process ended for any reason, makes the helper bring the tunnel down. macOS closes the pipe even on a crash or a force quit. Engines never write to the app's pipe directly. The helper relays their output and ignores write errors, so a closed pipe cannot kill the helper or an engine (SIGPIPE) in the middle of tearing a tunnel down.
 - At startup, `multigate-helper status` lists tunnels that are still running anyway (for example, ones started by an older version), and the app shows them as connected so you can close them.
 
 ### The helper (`multigate-helper`)

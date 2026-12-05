@@ -28,6 +28,23 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Çıktı yazar, hatayı yok sayar. Uygulama kapanınca boru kapanır; Rust'ın
+/// println! makrosu kapalı boruya yazarken panikler ve yardımcı, tüneli
+/// indiremeden ölür. Bu yüzden yardımcıda println!/eprintln! kullanılmaz.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, $($t)*);
+        let _ = out.flush();
+    }};
+}
+
+macro_rules! say_err {
+    ($($t:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN_DIR: &str = "/var/run/multigate-vpn";
 const BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
@@ -41,7 +58,7 @@ fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("version") => {
-            println!("{VERSION}");
+            say!("{VERSION}");
             Ok(0)
         }
         Some("status") => status(),
@@ -56,7 +73,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("MULTIGATE-ERROR: {e}");
+            say_err!("MULTIGATE-ERROR: {e}");
             ExitCode::from(2)
         }
     }
@@ -409,6 +426,47 @@ fn read_line(stdin: &mut impl BufRead) -> R<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// Motorun çıktısını yardımcı üzerinden iletir. Motor uygulamanın borusuna
+/// doğrudan yazmaz; uygulama kapanınca SIGPIPE ile temizliği yarıda kalmaz.
+/// Okuma yalnızca EOF'ta biter: geçersiz UTF-8 ya da aşırı uzun bir satır
+/// iletimi kesmez (kesseydi motor yine kapalı boruya yazıp ölürdü).
+/// Dönen sayaç, biten okuyucu sayısıdır.
+fn relay(child: &mut Child) -> Arc<std::sync::atomic::AtomicUsize> {
+    fn pump(mut r: impl io::Read + Send + 'static, done: Arc<std::sync::atomic::AtomicUsize>) {
+        thread::spawn(move || {
+            let mut reader = io::BufReader::new(&mut r);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match (&mut reader).take(64 * 1024).read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        say!("{}", line.trim_end_matches(['\r', '\n']));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    match child.stdout.take() {
+        Some(out) => pump(out, done.clone()),
+        None => {
+            done.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    match child.stderr.take() {
+        Some(err) => pump(err, done.clone()),
+        None => {
+            done.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    done
+}
+
 /// stdin kapanınca (uygulama kapandı) `true` olan bayrak.
 fn watch_stdin() -> Arc<AtomicBool> {
     let closed = Arc::new(AtomicBool::new(false));
@@ -423,9 +481,10 @@ fn watch_stdin() -> Arc<AtomicBool> {
 /// Tünel sürecini izler: pid dosyasını yazar, bitince temizler. Uygulama
 /// kapanırsa (stdin kapanır) tüneli indirir.
 fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
+    let relayed = relay(&mut child);
     let pid = child.id() as i32;
     let _ = fs::write(pid_file(id), format!("{pid}\n"));
-    println!("MULTIGATE-PID: {pid}");
+    say!("MULTIGATE-PID: {pid}");
     let _ = io::stdout().flush();
 
     let closed = watch_stdin();
@@ -446,7 +505,7 @@ fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
             Err(_) => break 1,
         }
         if !signalled && closed.load(Ordering::SeqCst) {
-            println!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
+            say!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
             let _ = io::stdout().flush();
             unsafe { libc::kill(pid, libc::SIGTERM) };
             signalled = true;
@@ -459,7 +518,12 @@ fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
     if read_pid(id) == Some(pid) {
         let _ = fs::remove_file(pid_file(id));
     }
-    println!("MULTIGATE-EXIT: {code}");
+    // Motorun son satırları (ör. kimlik doğrulama hatası) EXIT'ten önce iletilsin.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while relayed.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    say!("MULTIGATE-EXIT: {code}");
     Ok(code.clamp(0, 255) as u8)
 }
 
@@ -473,7 +537,7 @@ fn status() -> R<u8> {
         let name = e.file_name().to_string_lossy().to_string();
         if let Some(id) = name.strip_suffix(".pid").filter(|id| valid_id(id)) {
             match read_pid(id) {
-                Some(pid) if is_tunnel(pid) => println!("{id} pid {pid}"),
+                Some(pid) if is_tunnel(pid) => say!("{id} pid {pid}"),
                 _ => {
                     let _ = fs::remove_file(e.path());
                 }
@@ -493,7 +557,7 @@ fn status() -> R<u8> {
                 continue;
             }
             match wg_iface(&id) {
-                Some(iface) => println!("{id} wg {iface}"),
+                Some(iface) => say!("{id} wg {iface}"),
                 None => {
                     let _ = fs::remove_file(e.path());
                     let _ = fs::remove_file(wg_conf(&id));
@@ -581,7 +645,12 @@ fn connect_fortinet(args: &[String]) -> R<u8> {
         // Tek kullanımlık kod: komut satırında görünmesinin sakıncası yok.
         cmd.arg(format!("--otp={o}"));
     }
-    match cmd.stdin(Stdio::null()).spawn() {
+    match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
         Ok(child) => supervise(&id, child, Some(conf)),
         Err(e) => {
             let _ = fs::remove_file(&conf);
@@ -641,7 +710,11 @@ fn connect_openconnect(args: &[String]) -> R<u8> {
         cmd.arg(format!("--authgroup={g}"));
     }
     // "--" sunucu adresinin seçenek gibi yorumlanmasını engeller.
-    cmd.arg("--").arg(&server).stdin(Stdio::piped());
+    cmd.arg("--")
+        .arg(&server)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("openconnect başlatılamadı: {e}"))?;
@@ -701,7 +774,7 @@ fn wg_up(args: &[String]) -> R<u8> {
     let _ = fs::write(&marker, &id);
 
     // Homebrew bash'i açıkça kullan: wg-quick bash 4+ ister, sistemdeki 3.2'dir.
-    let status = Command::new(bash)
+    let out = Command::new(bash)
         .arg(wgq)
         .arg("up")
         .arg(&conf)
@@ -709,11 +782,17 @@ fn wg_up(args: &[String]) -> R<u8> {
         .env("PATH", SAFE_PATH)
         .current_dir("/")
         .stdin(Stdio::null())
-        .status()
+        .output()
         .map_err(|e| format!("wg-quick başlatılamadı: {e}"))?;
-    if status.success() {
+    for line in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&out.stderr).lines())
+    {
+        say!("{line}");
+    }
+    if out.status.success() {
         if let Some(iface) = wg_iface(&id) {
-            println!("MULTIGATE-WG-UP: {iface}");
+            say!("MULTIGATE-WG-UP: {iface}");
         }
         let _ = io::stdout().flush();
         // Bekçi: uygulama kapanırsa indir; tünel başka yoldan inerse çık.
@@ -721,7 +800,7 @@ fn wg_up(args: &[String]) -> R<u8> {
         loop {
             thread::sleep(Duration::from_millis(500));
             if closed.load(Ordering::SeqCst) {
-                println!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
+                say!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
                 let _ = wg_down(&id);
                 break;
             }
@@ -731,7 +810,7 @@ fn wg_up(args: &[String]) -> R<u8> {
                 break;
             }
         }
-        println!("MULTIGATE-EXIT: 0");
+        say!("MULTIGATE-EXIT: 0");
         Ok(0)
     } else {
         let _ = fs::remove_file(&conf);
@@ -753,7 +832,9 @@ fn wg_down(id: &str) -> R<u8> {
             .env("PATH", SAFE_PATH)
             .current_dir("/")
             .stdin(Stdio::null())
-            .status();
+            // Çıktı yakalanır: uygulama kapanmışsa wg-quick kapalı boruya
+            // yazıp SIGPIPE ile yarıda ölmesin.
+            .output();
     }
     let _ = fs::remove_file(&conf);
     let _ = fs::remove_file(Path::new(RUN_DIR).join(format!("{}.wgid", wg_name(id))));
@@ -842,6 +923,25 @@ mod tests {
         assert!(!wg_value_ok("endpoint", "[*]:51820"));
         assert!(!wg_value_ok("endpoint", "vpn.example.com"));
         assert!(!wg_value_ok("publickey", "kisa"));
+    }
+
+    #[test]
+    fn relay_survives_invalid_utf8_and_long_lines() {
+        // Geçersiz UTF-8 ve 64 KiB'tan uzun bir satırdan sonra da okuma EOF'a
+        // kadar sürmeli; yoksa motor kapalı boruya yazıp SIGPIPE ile ölür.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf '\\377\\376 latin\\n'; head -c 70000 /dev/zero | tr '\\0' a; echo; echo son"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let done = relay(&mut child);
+        assert!(child.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 2);
     }
 
     #[test]
