@@ -1,6 +1,7 @@
 // MultiGate VPN: birden çok FortiGate SSL VPN'ine aynı anda bağlanan menü çubuğu uygulaması.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod badge;
 mod profiles;
 mod routes;
 mod vpn;
@@ -369,19 +370,25 @@ fn rebuild_tray(handle: &AppHandle) {
         let _ = tray.set_menu(Some(menu));
     }
 
-    let connected = profiles
+    let up: Vec<_> = profiles
         .iter()
-        .filter(|p| app.mgr.info(&p.id).state == State::Connected)
-        .count();
-    let icon = if connected > 0 { TRAY_ON } else { TRAY_IDLE };
-    if let Ok(img) = Image::from_bytes(icon) {
-        let _ = tray.set_icon_templated(Some(img));
+        .map(|p| app.mgr.info(&p.id))
+        .filter(|i| i.state == State::Connected)
+        .collect();
+    let connected = up.len();
+    let warn = up.iter().any(|i| !i.warnings.is_empty());
+    let colored = (connected > 0).then(|| badge::render(TRAY_ON, connected, warn));
+    match colored.flatten() {
+        Some(img) => {
+            let _ = tray.set_icon(Some(img));
+        }
+        None => {
+            if let Ok(img) = Image::from_bytes(TRAY_IDLE) {
+                let _ = tray.set_icon_templated(Some(img));
+            }
+        }
     }
-    let _ = tray.set_title(if connected > 1 {
-        Some(connected.to_string())
-    } else {
-        None
-    });
+    let _ = tray.set_title(None::<&str>);
     let tip = if connected == 0 {
         "MultiGate VPN: bağlantı yok".to_string()
     } else {
