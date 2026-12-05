@@ -20,7 +20,7 @@ sudo rm /usr/local/libexec/multigate-helper /etc/sudoers.d/multigate-vpn
 
 ## What the helper accepts
 
-Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `disconnect`.
+Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `ipsec-up` (Fortinet IPsec), `disconnect`.
 
 - Profile id: `[a-z0-9-]{1,48}`. Host: letters, digits, `.`, `-`, `:`. Port: 1–65535. Certificate digest: exactly 64 hex characters. Realm: `[A-Za-z0-9._-]`. OTP: digits only.
 - Username and password: no control characters (so no newlines), and no leading or trailing whitespace.
@@ -35,9 +35,16 @@ Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenCo
   - `Endpoint` is `host:port` or `[v6]:port`.
 
   This matters because `wg-quick` expands some values unquoted, so glob characters such as `[`, `*` and `/` could otherwise make it list file names in directories only root can read.
-- `disconnect` only signals a PID recorded in its own `/var/run/multigate-vpn/` directory, and only after it checks that the process really is `openfortivpn` or `openconnect`. For WireGuard it runs `wg-quick down` on the helper's own copy of the config.
+- IPsec (`ipsec-up`): the accepted options are `--server`, `--user`, `--ike 1|2`, `--dh` (one of 2, 5, 14, 15, 16, 19, 20, 21), `--pfs on|off`, `--mode aggressive|main` and `--localid`. Anything else is rejected.
+  - The server is a host name or IPv4 address, without a port, and may not start with `-`.
+  - The username may not start with `%` or `@`, may not contain `= , * : #` and may not be an IP address. It is passed to charon with an explicit `fqdn:` type, so strongSwan cannot read it as a wildcard, a type prefix, binary data or a certificate DN.
+  - The local ID is letters, digits and `. @ _ -`, at most 128 characters, may not start with `-`, `%` or `@`, and may not be an IP address. It is passed to charon with an explicit `fqdn:` type.
+  - The gateway address is resolved to IPv4 and must be a concrete unicast address: unspecified, loopback, multicast, broadcast and link-local addresses are rejected, because charon would read some of them as "any".
+  - The values reach charon as structured vici messages, never as text in a configuration file, so they cannot add options of their own.
+  - One charon serves every IPsec profile, and strongSwan binds secrets to identities, not to connections. So the pre-shared key and the password each have the gateway's IP address as their only owner, the gateway's identity is pinned to that address, and `ipsec-up` refuses to load a second connection to a gateway that already has one loaded. Without these rules, another process could load a connection to a server of its own choosing and have charon offer it a different profile's password.
+- `disconnect` only signals a PID recorded in its own `/var/run/multigate-vpn/` directory, and only after it checks that the process really is `openfortivpn` or `openconnect`. For WireGuard it runs `wg-quick down` on the helper's own copy of the config. For IPsec it terminates the SA and unloads the connection and its secrets from charon. charon itself is only stopped through the PID the helper recorded, after checking that the process runs as root from strongSwan's Homebrew path.
 
-- `connect`, `oc-connect` and `wg-up` keep running while the tunnel is up, and watch their stdin. When it closes, they take the tunnel down. This is how tunnels are closed when the app quits or crashes. WireGuard's config therefore arrives length-prefixed instead of being read until EOF.
+- `connect`, `oc-connect`, `wg-up` and `ipsec-up` keep running while the tunnel is up, and watch their stdin. When it closes, they take the tunnel down. `ipsec-up` also takes its tunnel down on SIGTERM, SIGHUP or SIGINT, and IPsec connections left without a watchdog are unloaded the next time an IPsec tunnel starts or stops. This is how tunnels are closed when the app quits or crashes. WireGuard's config therefore arrives length-prefixed instead of being read until EOF.
 - Input is bounded: each line read from stdin is at most 1 KiB, a WireGuard config at most 32 KiB, and the whole input must arrive within 15 seconds or the helper exits.
 - Every engine runs with an empty environment, a fixed `PATH` and `/` as the working directory. A per-profile lock (`flock`) stops two operations on the same profile from racing.
 
@@ -48,15 +55,27 @@ Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenCo
 - Fortinet: the helper writes it to `/var/run/multigate-vpn/<id>.ofv` in a root-only `0700` directory, with file mode `0600`. openfortivpn reads it at startup, and the file is deleted 3 seconds later, or as soon as the tunnel exits.
 - OpenConnect: the helper passes the password (and, if set, the one-time code) to openconnect through a pipe (`--passwd-on-stdin`). Nothing is written to disk.
 - WireGuard: the sanitized config, which includes the private key, stays in `/var/run/multigate-vpn/<name>.conf` (`0600`, root-only directory) while the tunnel is up, because `wg-quick down` needs it. It is deleted when the tunnel goes down.
+- IPsec: the pre-shared key and the XAuth/EAP password are stored together as one Keychain item. The app sends them to the helper on stdin (two lines), and the helper loads them into charon's memory through the vici socket. Nothing is written to disk. Both are unloaded from charon when the tunnel goes down.
+
+## The IPsec daemon
+
+IPsec support is new in 0.3. IKEv1 with XAuth has been tested against a real FortiGate; IKEv2 with EAP has not yet. The setup is built so that charon runs as root without reading anything your user can change, apart from its own binary and plugins (see below):
+
+- charon reads `/var/run/multigate-vpn/ipsec/strongswan.conf`, which the helper writes with fixed content and no user input (`0600`, root-only `0700` directory). Homebrew's `strongswan.conf` and `swanctl.conf` are not used.
+- The vici control socket is `/var/run/multigate-vpn/ipsec/charon.vici`. Only root can reach it, because only root can enter the directory.
+- Plugins are listed one by one (`load_modular = no`): `nonce openssl kdf kernel-pfkey kernel-pfroute socket-default vici xauth-generic unity eap-identity eap-mschapv2`. `updown` is not loaded, because it runs a shell script as root. `osx-attr` is not loaded, because it changes the DNS of the whole system. Certificate parsers are not needed for pre-shared keys and are left out, and so are `eap-gtc` and `eap-md5`, which would send the password in clear text or protect it weakly.
+- charon runs with an empty environment, a fixed `PATH`, `/` as its working directory and its own process group.
 
 ## Known trade-offs
 
-The sudoers rule lets **any process running as your user** open or close tunnels for your saved profiles without a password. The helper validates everything it is given. However, it runs openfortivpn from Homebrew (`/opt/homebrew/bin`), and that directory is writable by your user. Malware already running under your account could replace that binary and so gain root. This is the same exposure as any passwordless sudo rule that points at Homebrew software. If that is not acceptable for your machine:
+The sudoers rule lets **any process running as your user** open or close tunnels for your saved profiles without a password. The helper validates everything it is given. However, it runs the tunnel engines from Homebrew: openfortivpn, openconnect and wg-quick from `/opt/homebrew/bin`, and strongSwan's charon and its plugins from `/opt/homebrew/opt/strongswan`. Those directories are writable by your user. Malware already running under your account could replace one of those files and so gain root. This is the same exposure as any passwordless sudo rule that points at Homebrew software. If that is not acceptable for your machine:
 
 - remove the sudoers file and run the helper through `sudo` with a password, or
-- install openfortivpn and its libraries in a root-owned prefix.
+- install the engines and their libraries in a root-owned prefix.
 
-The same rule gives a second, deliberate power. Any process running as your user can ask the helper to bring up a WireGuard tunnel with a config of its own. That config can send all traffic (`AllowedIPs = 0.0.0.0/0`) and DNS to a server of the attacker's choosing, which would normally need an administrator password. The planned fix is to keep profiles in a root-owned store, so that the helper accepts only a profile id.
+The same rule gives a second, deliberate power. Any process running as your user can ask the helper to bring up a WireGuard tunnel with a config of its own. That config can send all traffic (`AllowedIPs = 0.0.0.0/0`) and DNS to a server of the attacker's choosing, which would normally need an administrator password. `ipsec-up` is similar: it can be pointed at any gateway with any pre-shared key, and that gateway decides which networks go through the tunnel, all traffic included. DNS is not changed by IPsec tunnels. The planned fix is to keep profiles in a root-owned store, so that the helper accepts only a profile id.
+
+DH group 2 (`modp1024`) is offered only because some older gateways still require it. It is weak; use group 14 or higher where the gateway allows it.
 
 A future signed build will replace the sudoers rule with a privileged helper registered through `SMAppService`, which pins the binary it runs by its code signature.
 

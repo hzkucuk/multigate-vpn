@@ -1,5 +1,6 @@
-//! Profiller: diskte JSON (gizli bilgi içermez), parolalar ve WireGuard
-//! yapılandırmaları macOS Anahtar Zinciri'nde.
+//! Profiller: diskte JSON (gizli bilgi içermez), parolalar, IPsec ön
+//! paylaşımlı anahtarları ve WireGuard yapılandırmaları macOS Anahtar
+//! Zinciri'nde.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 const KEYCHAIN_SERVICE: &str = "MultiGate VPN";
 const FORTICLIENT_PLIST: &str = "/Library/Application Support/Fortinet/FortiClient/conf/vpn.plist";
 pub const OC_PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "f5", "fortinet", "array"];
+/// IPsec için desteklenen Diffie-Hellman grupları.
+pub const DH_GROUPS: [u8; 8] = [2, 5, 14, 15, 16, 19, 20, 21];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -19,6 +22,8 @@ pub enum Kind {
     Openconnect,
     /// WireGuard, wg-quick ile.
     Wireguard,
+    /// Fortinet IPsec (IKEv1 XAuth ya da IKEv2 EAP), strongSwan ile.
+    Ipsec,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,10 +52,37 @@ pub struct Profile {
     /// OpenConnect kimlik doğrulama grubu (authgroup).
     #[serde(default)]
     pub authgroup: String,
+    /// IPsec: IKE sürümü, 1 ya da 2.
+    #[serde(default = "default_ike")]
+    pub ike_version: u8,
+    /// IPsec: Diffie-Hellman grubu (faz 1, PFS açıksa faz 2).
+    #[serde(default = "default_dh")]
+    pub dh_group: u8,
+    /// IPsec: faz 2'de PFS.
+    #[serde(default = "yes")]
+    pub pfs: bool,
+    /// IPsec (IKEv1): agresif mod. Kapalıysa ana mod.
+    #[serde(default = "yes")]
+    pub aggressive: bool,
+    /// IPsec: yerel kimlik (FortiClient'taki "Local ID"), çoğu zaman boş.
+    #[serde(default)]
+    pub local_id: String,
 }
 
 fn default_port() -> u16 {
     443
+}
+
+fn default_ike() -> u8 {
+    1
+}
+
+fn default_dh() -> u8 {
+    5
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub struct Store {
@@ -169,8 +201,9 @@ impl Store {
         id
     }
 
-    /// FortiClient'taki SSL VPN profillerini içeri alır. IPsec profilleri
-    /// atlanır. Var olan sunucu:port çiftleri tekrar eklenmez.
+    /// FortiClient'taki SSL VPN ve IPsec profillerini içeri alır. Var olan
+    /// profiller (aynı tür ve sunucu) tekrar eklenmez. IPsec ön paylaşımlı
+    /// anahtarı FortiClient'ta şifreli durur; kullanıcı girer.
     pub fn import_forticlient(&mut self) -> Result<usize, String> {
         let value = plist::Value::from_file(FORTICLIENT_PLIST)
             .map_err(|e| format!("FortiClient ayarları okunamadı: {e}"))?;
@@ -183,8 +216,56 @@ impl Store {
         let mut added = 0;
         for (name, v) in profiles {
             let Some(d) = v.as_dictionary() else { continue };
+            let int = |k: &str| d.get(k).and_then(|x| x.as_signed_integer());
+            let text = |k: &str| {
+                d.get(k)
+                    .and_then(|x| x.as_string())
+                    .unwrap_or("")
+                    .to_string()
+            };
             // IPsec profillerinde Phase1Proposals bulunur.
             if d.contains_key("Phase1Proposals") {
+                // Yalnızca ön paylaşımlı anahtarlı profiller (sertifikalı değil).
+                let host = text("Server");
+                if int("AuthMethod").unwrap_or(0) != 0
+                    || host.is_empty()
+                    || self
+                        .profiles
+                        .iter()
+                        .any(|p| p.kind == Kind::Ipsec && p.host == host)
+                {
+                    continue;
+                }
+                let dh = int("Phase1DHGroup")
+                    .and_then(|g| u8::try_from(g).ok())
+                    .filter(|g| DH_GROUPS.contains(g))
+                    .unwrap_or(5);
+                let local_id = text("LocalID");
+                let p = Profile {
+                    id: String::new(),
+                    name: name.clone(),
+                    kind: Kind::Ipsec,
+                    host,
+                    port: 500,
+                    username: text("User"),
+                    trusted_certs: vec![],
+                    realm: String::new(),
+                    ask_otp: false,
+                    oc_protocol: String::new(),
+                    authgroup: String::new(),
+                    ike_version: if int("IKEVersion") == Some(2) { 2 } else { 1 },
+                    dh_group: dh,
+                    pfs: int("Phase2PFSEnabled") != Some(0),
+                    aggressive: text("ExchangeMode") != "main",
+                    local_id: if valid_ident(&local_id) {
+                        local_id
+                    } else {
+                        String::new()
+                    },
+                };
+                if self.upsert(p).is_ok() {
+                    added += 1;
+                }
                 continue;
             }
             let host = d
@@ -206,7 +287,7 @@ impl Store {
                 || self
                     .profiles
                     .iter()
-                    .any(|p| p.host == host && p.port == port)
+                    .any(|p| p.kind == Kind::Fortinet && p.host == host && p.port == port)
             {
                 continue;
             }
@@ -222,6 +303,11 @@ impl Store {
                 ask_otp: d.get("ShowPasscode").and_then(|x| x.as_signed_integer()) == Some(1),
                 oc_protocol: String::new(),
                 authgroup: String::new(),
+                ike_version: 1,
+                dh_group: 5,
+                pfs: true,
+                aggressive: true,
+                local_id: String::new(),
             };
             if self.upsert(p).is_ok() {
                 added += 1;
@@ -237,6 +323,10 @@ impl Store {
 fn normalize(p: &mut Profile) {
     p.name = p.name.trim().to_string();
     p.host = p.host.trim().to_string();
+    p.local_id = p.local_id.trim().to_string();
+    if p.kind != Kind::Ipsec {
+        p.local_id.clear();
+    }
     match p.kind {
         Kind::Fortinet => {
             p.oc_protocol.clear();
@@ -261,7 +351,25 @@ fn normalize(p: &mut Profile) {
             p.trusted_certs.clear();
             p.ask_otp = false;
         }
+        Kind::Ipsec => {
+            p.realm.clear();
+            p.oc_protocol.clear();
+            p.authgroup.clear();
+            p.trusted_certs.clear();
+            p.ask_otp = false;
+            p.port = 500;
+        }
     }
+}
+
+/// IPsec yerel kimliği: harf, rakam ve . @ _ - (yardımcıdaki denetimle aynı).
+pub fn valid_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with(['-', '%', '@'])
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".@_-".contains(&b))
+        && s.parse::<std::net::IpAddr>().is_err()
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -322,7 +430,7 @@ pub fn validate(p: &Profile) -> Result<(), String> {
                     .all(|b| b.is_ascii_alphanumeric() || b".-:/_~%".contains(&b))
             {
                 return Err(
-                    "Sunucu adresi geçersiz (ör. vpn.firma.com ya da https://vpn.firma.com/grup)"
+                    "Sunucu adresi geçersiz (ör. vpn.example.com ya da https://vpn.example.com/grup)"
                         .into(),
                 );
             }
@@ -348,6 +456,41 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             }
         }
         Kind::Wireguard => return Ok(()),
+        Kind::Ipsec => {
+            if p.host.is_empty()
+                || p.host.len() > 253
+                || p.host.starts_with('-')
+                || !p
+                    .host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            {
+                return Err(
+                    "Sunucu adresi geçersiz (port yazmadan ana makine adı ya da IPv4)".into(),
+                );
+            }
+            if p.username.starts_with(['%', '@'])
+                || p.username.contains(['=', ',', '*', ':', '#'])
+                || p.username.parse::<std::net::IpAddr>().is_ok()
+            {
+                return Err(
+                    "Kullanıcı adı %, @ ile başlayamaz; = , * : # içeremez, IP adresi olamaz"
+                        .into(),
+                );
+            }
+            if !matches!(p.ike_version, 1 | 2) {
+                return Err("IKE sürümü 1 ya da 2 olmalı".into());
+            }
+            if !DH_GROUPS.contains(&p.dh_group) {
+                return Err("Desteklenmeyen DH grubu".into());
+            }
+            if !p.local_id.is_empty() && !valid_ident(&p.local_id) {
+                return Err(
+                    "Yerel kimlik yalnızca harf, rakam ve . @ _ - içerebilir; IP adresi olamaz"
+                        .into(),
+                );
+            }
+        }
     }
     if !plain(&p.username, 128) {
         return Err("Kullanıcı adı geçersiz".into());
@@ -419,10 +562,14 @@ fn entry(id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, id).map_err(|e| e.to_string())
 }
 
-/// Parola (Fortinet, OpenConnect) ya da WireGuard yapılandırmasının tamamı.
+/// Parola (Fortinet, OpenConnect), WireGuard yapılandırmasının tamamı ya da
+/// IPsec için "PSK\nparola" (bkz. `ipsec_secret`).
 pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
     match kind {
         Kind::Wireguard => check_wireguard(secret)?,
+        Kind::Ipsec => {
+            split_ipsec(secret).ok_or("IPsec için ön paylaşımlı anahtar ve parola gerekli")?;
+        }
         _ => {
             if !plain(secret, 256) {
                 return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
@@ -430,6 +577,25 @@ pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
         }
     }
     entry(id)?.set_password(secret).map_err(|e| e.to_string())
+}
+
+/// IPsec gizli bilgisi: Anahtar Zinciri'nde tek kayıt (tek izin sorusu).
+pub fn ipsec_secret(psk: &str, password: &str) -> Result<String, String> {
+    if !plain(psk, 256) {
+        return Err(
+            "Ön paylaşımlı anahtar boş olamaz; satır sonu ya da baş/son boşluk içeremez".into(),
+        );
+    }
+    if !plain(password, 256) {
+        return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
+    }
+    Ok(format!("{psk}\n{password}"))
+}
+
+/// "PSK\nparola" kaydını (psk, parola) olarak ayırır.
+pub fn split_ipsec(secret: &str) -> Option<(&str, &str)> {
+    let (psk, pw) = secret.split_once('\n')?;
+    (plain(psk, 256) && plain(pw, 256)).then_some((psk, pw))
 }
 
 pub fn get_secret(id: &str) -> Option<String> {
@@ -455,6 +621,41 @@ mod tests {
         let json = r#"[{"id":"a","name":"A","host":"1.2.3.4","port":443,"username":"u","trusted_certs":[],"realm":"","ask_otp":false}]"#;
         let v: Vec<Profile> = serde_json::from_str(json).unwrap();
         assert_eq!(v[0].kind, Kind::Fortinet);
+    }
+
+    #[test]
+    fn ipsec_profile_rules() {
+        let json =
+            r#"[{"id":"b","name":"B","kind":"ipsec","host":"203.0.113.7","username":"ali"}]"#;
+        let mut v: Vec<Profile> = serde_json::from_str(json).unwrap();
+        let p = &mut v[0];
+        assert_eq!(
+            (p.ike_version, p.dh_group, p.pfs, p.aggressive),
+            (1, 5, true, true)
+        );
+        normalize(p);
+        assert!(validate(p).is_ok());
+        p.host = "203.0.113.7:500".into();
+        assert!(validate(p).is_err());
+        p.host = "vpn.example.com".into();
+        p.local_id = "%any".into();
+        assert!(validate(p).is_err());
+        p.local_id = "office-1".into();
+        p.dh_group = 1;
+        assert!(validate(p).is_err());
+        p.dh_group = 14;
+        p.username = "CN=x".into();
+        assert!(validate(p).is_err());
+        p.username = "*".into();
+        assert!(validate(p).is_err());
+        p.username = "ali".into();
+        p.local_id = "0.0.0.0".into();
+        assert!(validate(p).is_err());
+
+        let s = ipsec_secret("psk with spaces", "pw").unwrap();
+        assert_eq!(split_ipsec(&s), Some(("psk with spaces", "pw")));
+        assert!(ipsec_secret("a\nb", "pw").is_err());
+        assert!(ipsec_secret("", "pw").is_err());
     }
 
     #[test]

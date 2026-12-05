@@ -37,6 +37,7 @@ struct SetupStatus {
     openfortivpn: bool,
     openconnect: bool,
     wireguard: bool,
+    strongswan: bool,
     helper: &'static str, // "ok" | "missing" | "outdated"
 }
 
@@ -78,9 +79,28 @@ async fn save_profile(
     handle: AppHandle,
     profile: Profile,
     password: Option<String>,
+    psk: Option<String>,
 ) -> Result<Profile, String> {
     let mut profile = profile;
-    let secret = password.filter(|p| !p.trim().is_empty());
+    let mut secret = password.filter(|p| !p.trim().is_empty());
+    if profile.kind == profiles::Kind::Ipsec {
+        let psk = psk.filter(|p| !p.trim().is_empty());
+        if secret.is_some() || psk.is_some() {
+            // Biri boş bırakıldıysa Anahtar Zinciri'ndeki değeri koru.
+            let old = if profile.id.is_empty() {
+                None
+            } else {
+                profiles::get_secret(&profile.id)
+            };
+            let old = old.as_deref().and_then(profiles::split_ipsec);
+            let psk = psk.as_deref().or(old.map(|o| o.0));
+            let pw = secret.as_deref().or(old.map(|o| o.1));
+            let (Some(psk), Some(pw)) = (psk, pw) else {
+                return Err("IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli".into());
+            };
+            secret = Some(profiles::ipsec_secret(psk, pw)?);
+        }
+    }
     if profile.kind == profiles::Kind::Wireguard {
         if let Some(conf) = &secret {
             // Gizli bilgiyi kaydetmeden önce denetle; listede uç noktayı göster.
@@ -170,6 +190,12 @@ async fn setup_status() -> Result<SetupStatus, String> {
     let openfortivpn = has("openfortivpn");
     let openconnect = has("openconnect");
     let wireguard = has("wg-quick") && has("wireguard-go") && has("bash");
+    let strongswan = [
+        "/opt/homebrew/opt/strongswan/libexec/ipsec/charon",
+        "/usr/local/opt/strongswan/libexec/ipsec/charon",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file());
     let helper = match Command::new("/usr/bin/sudo")
         .args(["-n", vpn::HELPER, "version"])
         .output()
@@ -187,6 +213,7 @@ async fn setup_status() -> Result<SetupStatus, String> {
         openfortivpn,
         openconnect,
         wireguard,
+        strongswan,
         helper,
     })
 }

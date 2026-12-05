@@ -83,6 +83,32 @@ fn leading_ipv4(s: &str) -> Option<String> {
     (ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok())).then_some(ip)
 }
 
+/// charon'un günlük satırından kullanıcıya anlaşılır bir hata çıkarır.
+fn ipsec_error(line: &str) -> Option<String> {
+    let l = line.to_ascii_lowercase();
+    let msg = if l.contains("hash does not match") || l.contains("integrity check failed") {
+        "Ön paylaşımlı anahtar (PSK) yanlış görünüyor."
+    } else if l.contains("authentication_failed")
+        || (l.contains("xauth") && l.contains("failed"))
+        || l.contains("eap method") && l.contains("failed")
+    {
+        "Kullanıcı adı ya da parola kabul edilmedi."
+    } else if l.contains("no_proposal_chosen") || l.contains("no acceptable proposal") {
+        "Şifreleme önerileri eşleşmedi: IKE sürümünü, DH grubunu ve PFS ayarını FortiGate'tekiyle karşılaştır."
+    } else if l.contains("does not match to") || l.contains("no matching peer config") {
+        "Ağ geçidinin bildirdiği kimlik, adresiyle eşleşmiyor (ağ geçidi NAT arkasında ya da kendi kimliği ayarlı olabilir). Bu kurulum henüz desteklenmiyor."
+    } else if l.contains("invalid_id_information") {
+        "Ağ geçidi kimliği kabul etmedi: Yerel kimlik (Local ID) ayarını kontrol et."
+    } else if l.contains("giving up after") {
+        "Ağ geçidi yanıt vermiyor: adres yanlış olabilir ya da UDP 500/4500 engelleniyor."
+    } else if l.contains("unable to bind") || l.contains("address already in use") {
+        "UDP 500/4500 başka bir IPsec istemcisi tarafından kullanılıyor (ör. FortiClient IPsec)."
+    } else {
+        return None;
+    };
+    Some(msg.into())
+}
+
 /// Satırdaki ilk "utunN" sözcüğü.
 fn utun_token(line: &str) -> Option<String> {
     let i = line.find("utun")?;
@@ -197,7 +223,10 @@ impl Manager {
 
             // Ortak: yardımcı ve sudo.
             if let Some(rest) = after(line, "MULTIGATE-ERROR: ") {
-                i.error = Some(rest.trim().to_string());
+                // IPsec'te charon'un satırlarından çıkarılan açıklama daha net.
+                if kind != Kind::Ipsec || i.error.is_none() {
+                    i.error = Some(rest.trim().to_string());
+                }
             } else if line.contains("a password is required")
                 || line.contains("sudo: a terminal is required")
             {
@@ -275,6 +304,17 @@ impl Manager {
                         if looks_bad && !l.contains("dtls") {
                             i.error = Some(line.trim().to_string());
                         }
+                    }
+                }
+                Kind::Ipsec => {
+                    if let Some(rest) = after(line, "MULTIGATE-IPSEC-UP: ") {
+                        let mut it = rest.split_whitespace();
+                        let known = |v: Option<&str>| v.filter(|x| *x != "-").map(str::to_string);
+                        i.ip = known(it.next()).and_then(|v| leading_ipv4(&v));
+                        i.iface = known(it.next());
+                        went_up = true;
+                    } else if !ever_up && i.error.is_none() {
+                        i.error = ipsec_error(line);
                     }
                 }
                 Kind::Wireguard => {
@@ -383,6 +423,27 @@ impl Manager {
                 }
                 // Her zaman iki satır: parola ve (boş olabilen) doğrulama kodu.
                 format!("{secret}\n{}\n", otp.unwrap_or(""))
+            }
+            Kind::Ipsec => {
+                let Some((psk, password)) = crate::profiles::split_ipsec(secret) else {
+                    let msg = "Kayıtlı IPsec bilgisi eksik; PSK ve parolayı yeniden kaydet";
+                    self.fail(&p.id, msg.into());
+                    return Err(msg.into());
+                };
+                args.extend(["ipsec-up".into(), p.id.clone()]);
+                args.extend(["--server".into(), p.host.clone()]);
+                args.extend(["--user".into(), p.username.clone()]);
+                args.extend(["--ike".into(), p.ike_version.to_string()]);
+                args.extend(["--dh".into(), p.dh_group.to_string()]);
+                args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
+                args.extend([
+                    "--mode".into(),
+                    if p.aggressive { "aggressive" } else { "main" }.into(),
+                ]);
+                if !p.local_id.is_empty() {
+                    args.extend(["--localid".into(), p.local_id.clone()]);
+                }
+                format!("{password}\n{psk}\n")
             }
             Kind::Wireguard => {
                 args.extend(["wg-up".into(), p.id.clone()]);
@@ -540,7 +601,8 @@ impl Manager {
                 .filter_map(|l| {
                     let mut it = l.split_whitespace();
                     let (id, kind, val) = (it.next()?, it.next()?, it.next()?);
-                    Some((id.to_string(), (kind == "wg").then(|| val.to_string())))
+                    let iface = matches!(kind, "wg" | "ipsec") && val.starts_with("utun");
+                    Some((id.to_string(), iface.then(|| val.to_string())))
                 })
                 .collect(),
         )
@@ -735,5 +797,13 @@ mod tests {
             Some("utun7")
         );
         assert_eq!(utun_token("utun"), None);
+        assert!(ipsec_error("calculated HASH does not match HASH payload")
+            .unwrap()
+            .contains("PSK"));
+        assert!(ipsec_error("received NO_PROPOSAL_CHOSEN error notify")
+            .unwrap()
+            .contains("DH"));
+        assert!(ipsec_error("giving up after 3 retransmits").is_some());
+        assert_eq!(ipsec_error("establishing CHILD_SA acme"), None);
     }
 }

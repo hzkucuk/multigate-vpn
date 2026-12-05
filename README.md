@@ -26,16 +26,17 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 
 ## Features
 
-- **Several tunnels at once, mixed protocols.** Fortinet SSL VPN, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array) and WireGuard profiles can be up side by side. Each runs on its own interface.
+- **Several tunnels at once, mixed protocols.** Fortinet SSL VPN, Fortinet IPsec, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array) and WireGuard profiles can be up side by side. Each runs on its own interface.
 - **Menu bar first.** Connect and disconnect from the menu bar. A checkmark shows which tunnels are up, and the icon shows how many.
 - **Network conflict detection.** The app reads the routing table and warns you when:
   - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
   - a tunnel overlaps your local LAN,
   - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic.
-- **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user).
-- **Passwords stay in the macOS Keychain.** They are never written to the profile file.
-- **Certificate trust on first use.** An unknown gateway certificate is shown with its SHA-256 digest, and you approve it with one click.
-- **FortiToken / OTP support.** Turn it on per profile and the app asks for the code before connecting.
+- **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user) and IPsec profiles that use a pre-shared key (name, gateway, user, IKE version, DH group, PFS, mode, local ID). FortiClient stores the pre-shared key encrypted, so you type it in once yourself.
+- **Fortinet IPsec through strongSwan.** IKEv1 aggressive mode (main mode optional) with a pre-shared key and XAuth, a virtual IP through mode-config, and the split-tunnel networks the gateway sends. IKEv2 with EAP is available as an option. You can set the DH group (2, 5, 14, 15, 16, 19, 20, 21), PFS and the local ID. New in 0.3. IKEv1 with XAuth has been tested against a real FortiGate; IKEv2 with EAP has not yet.
+- **Secrets stay in the macOS Keychain.** Passwords and IPsec pre-shared keys are never written to the profile file.
+- **Certificate trust on first use** (SSL VPN and OpenConnect). An unknown gateway certificate is shown with its SHA-256 digest, and you approve it with one click.
+- **FortiToken / OTP support** for SSL VPN and OpenConnect profiles. Turn it on per profile and the app asks for the code before connecting. IPsec profiles do not support it yet.
 - **WireGuard configs stay safe.** Paste a config or open a `.conf` file. It is stored in the Keychain, and `PreUp`/`PostUp`-style hooks, which would run shell commands as root, are refused.
 - **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks.
 - **No orphaned tunnels.** However the app ends (Quit, a crash, Force Quit, logging out), its tunnels go down with it.
@@ -45,6 +46,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**. It does not implement VPN protocols itself. It drives proven open-source engines, one per profile, and shows their state in a native menu:
 
 - **[openfortivpn](https://github.com/adrienverge/openfortivpn)** for the **Fortinet FortiGate SSL VPN protocol**
+- **[strongSwan](https://www.strongswan.org/)** (`charon`) for **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth or IKEv2 EAP)
 - **[OpenConnect](https://www.infradead.org/openconnect/)** for Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 and Array
 - **[WireGuard](https://www.wireguard.com/)** (`wg-quick` and `wireguard-go`)
 
@@ -55,8 +57,10 @@ MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**.
             │ sudo (one rule, one binary)
    multigate-helper (Rust, root)  ── validates every argument
             │
-   openfortivpn / openconnect / wg-quick  ──  ppp0, utun4, utun5 …  ──  gateway A, B, C …
+   openfortivpn / openconnect / wg-quick / charon  ──  ppp0, utun4, utun5 …  ──  gateway A, B, C …
 ```
+
+All IPsec profiles share one `charon` process, because only one process can listen on UDP 500 and 4500. The helper starts it for the first IPsec connection and stops it when the last one closes.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 
@@ -64,17 +68,22 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 
 | Platform | Status |
 |---|---|
-| macOS 12+ (Apple Silicon, Intel) | ✅ Works today |
-| Windows | 🛠 Planned. The Rust/Tauri app ports directly, but openfortivpn does not run on Windows, so this needs a native tunnel engine (see the [roadmap](docs/ROADMAP.md)). |
-| Linux | 🛠 Planned. openfortivpn runs there already, so most of the work is packaging. |
+| macOS 12+ (Apple Silicon, Intel) | ✅ Available |
+| Linux | 🛠 Planned, next. openfortivpn, strongSwan, OpenConnect and WireGuard already run there, so most of the work is packaging. |
+| Windows | 🛠 Planned, after Linux. The Rust/Tauri app ports directly, but openfortivpn does not run on Windows, so this needs a native tunnel engine (see the [roadmap](docs/ROADMAP.md)). |
+| Android | Under consideration. No work has started. |
+
+All platforms will share one version number.
 
 | VPN protocol | Status |
 |---|---|
-| Fortinet FortiGate **SSL VPN** | ✅ via openfortivpn |
-| Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | ✅ via OpenConnect (new in 0.2, field reports welcome) |
-| WireGuard | ✅ via wg-quick (new in 0.2, field reports welcome) |
-| Fortinet **IPsec** | 🛠 Planned |
+| Fortinet FortiGate **SSL VPN** | ✅ via openfortivpn, tested against real gateways |
+| Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 EAP) | ✅ via strongSwan, new in 0.3. IKEv1 XAuth tested against a real FortiGate; 🧪 IKEv2 EAP not yet tested, field reports welcome. |
+| Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 via OpenConnect. New in 0.2, not yet tested against real servers; field reports welcome. |
+| WireGuard | 🧪 via wg-quick. New in 0.2, not yet tested against real servers; field reports welcome. |
 | OpenVPN | 🛠 Planned |
+
+✅ tested against real gateways · 🧪 implemented, not yet tested against real gateways · 🛠 planned
 
 ## Install (from source)
 
@@ -83,6 +92,7 @@ Requirements: macOS 12+, [Homebrew](https://brew.sh), [Rust](https://rustup.rs),
 ```bash
 brew install openfortivpn                    # Fortinet SSL VPN
 brew install openconnect wireguard-tools     # optional: OpenConnect and WireGuard profiles
+brew install strongswan                      # optional: Fortinet IPsec profiles
 cargo install tauri-cli --version "^2"
 
 git clone https://github.com/hzkucuk/multigate-vpn.git
@@ -98,14 +108,22 @@ Move the app to `/Applications` if you want to keep it.
 
 1. Click the shield icon in the menu bar and choose **Manage profiles…**.
 2. Click **Install helper**. macOS asks for your administrator password **once**. This installs a small root helper and a single `sudoers` rule. [Here is exactly what it does.](docs/SECURITY.md)
-3. Enter each profile's password and click **Save**.
-4. Connect. On the first connection to a gateway you are shown its certificate digest. Check it, then trust it.
+3. Enter each profile's password and click **Save**. IPsec profiles also need the pre-shared key.
+4. Connect. On the first SSL VPN or OpenConnect connection to a gateway you are shown its certificate digest. Check it, then trust it.
 
 ## Good to know
 
 - **Ask for split tunnelling.** Two tunnels can only coexist if neither gateway pushes a default route. MultiGate VPN warns you when one does.
 - **Overlapping customer networks** cannot be reached through two tunnels at once. The app shows which subnets clash, and only one tunnel can carry traffic to them.
-- **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. Gateways on those releases need the planned IPsec support.
+- **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. For gateways on those releases, use a **Fortinet IPsec** profile. IPsec support is new in 0.3. IKEv1 with XAuth has been tested against a real FortiGate; IKEv2 with EAP has not yet. Please report what works and what does not.
+- **IPsec limits in 0.3:**
+  - no FortiToken / OTP yet,
+  - no certificate authentication: only a pre-shared key plus XAuth (IKEv1) or EAP-MSCHAPv2 (IKEv2), so a username and password are always needed,
+  - if FortiClient's own IPsec connection is up at the same time, both want UDP 500 and 4500 and the connection fails. Disconnect it in FortiClient first,
+  - DNS servers pushed by the gateway are not applied (the same as the other engines),
+  - the gateway is reached over IPv4 only,
+  - the gateway must identify itself with the address you connect to. A FortiGate behind NAT, or one with its own local ID set, is not supported yet,
+  - one IPsec connection per gateway at a time.
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
 
@@ -115,7 +133,7 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE). openfortivpn is a separate program under GPLv3. It is installed by the user, not bundled, and MultiGate VPN only runs it as an external process.
+[MIT](LICENSE). openfortivpn (GPLv3) and strongSwan (GPLv2 or later) are separate programs. They are installed by the user, not bundled, and MultiGate VPN only runs them as external processes.
 
 ## Disclaimer
 

@@ -10,7 +10,7 @@ const STATE_TEXT = {
   error: "Hata",
 };
 
-const KIND_TAG = { fortinet: "SSL", openconnect: "OC", wireguard: "WG" };
+const KIND_TAG = { fortinet: "SSL", openconnect: "OC", wireguard: "WG", ipsec: "IPsec" };
 const OC_LABEL = {
   anyconnect: "AnyConnect", gp: "GlobalProtect", pulse: "Pulse", nc: "Juniper NC",
   f5: "F5", fortinet: "Fortinet", array: "Array",
@@ -19,6 +19,7 @@ const ENGINE = {
   fortinet: ["openfortivpn", "brew install openfortivpn"],
   openconnect: ["openconnect", "brew install openconnect"],
   wireguard: ["wireguard", "brew install wireguard-tools"],
+  ipsec: ["strongswan", "brew install strongswan"],
 };
 
 let profiles = [];
@@ -76,7 +77,7 @@ function renderList() {
 
 function hostText(p) {
   if (p.kind === "wireguard") return p.host || "WireGuard";
-  if (p.kind === "openconnect") return p.host;
+  if (p.kind === "openconnect" || p.kind === "ipsec") return p.host;
   return `${p.host}:${p.port}`;
 }
 
@@ -90,6 +91,10 @@ function applyKind() {
   f.host.required = kind !== "wireguard";
   f.port.required = kind === "fortinet";
   f.username.required = kind !== "wireguard";
+  // Agresif/ana mod yalnızca IKEv1'de anlamlı.
+  for (const n of f.querySelectorAll("[data-ike]")) {
+    if (kind === "ipsec") n.hidden = n.dataset.ike !== f.ike_version.value;
+  }
 }
 
 // ---------- ayrıntı ----------
@@ -99,7 +104,8 @@ function fillForm(v) {
   const p = v
     ? v.profile
     : { name: "", kind: "fortinet", host: "", port: 443, username: "", realm: "", ask_otp: false,
-        trusted_certs: [], oc_protocol: "anyconnect", authgroup: "" };
+        trusted_certs: [], oc_protocol: "anyconnect", authgroup: "",
+        ike_version: 1, dh_group: 5, pfs: true, aggressive: true, local_id: "" };
   f.name.value = p.name;
   f.kind.value = p.kind || "fortinet";
   f.kind.disabled = !!v; // tür sonradan değiştirilmez; gizli bilgi biçimi farklı
@@ -114,6 +120,13 @@ function fillForm(v) {
   f.username.value = p.username;
   f.password.value = "";
   f.password.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "Parola";
+  f.psk.value = "";
+  f.psk.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "FortiGate'teki ön paylaşımlı anahtar";
+  f.ike_version.value = String(p.ike_version || 1);
+  f.dh_group.value = String(p.dh_group || 5);
+  f.pfs.checked = p.pfs !== false;
+  f.aggressive.checked = p.aggressive !== false;
+  f.local_id.value = p.local_id || "";
   f.realm.value = p.realm || "";
   f.ask_otp.checked = !!p.ask_otp;
   f.trusted_certs.value = (p.trusted_certs || []).join("\n");
@@ -158,7 +171,8 @@ function renderDetail() {
   const { profile: p, conn: c } = v;
   $("d-name").textContent = p.name;
   const kindText = p.kind === "openconnect" ? `OpenConnect · ${OC_LABEL[p.oc_protocol] || p.oc_protocol}`
-    : p.kind === "wireguard" ? "WireGuard" : "Fortinet SSL VPN";
+    : p.kind === "wireguard" ? "WireGuard"
+    : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}` : "Fortinet SSL VPN";
   $("d-host").textContent = [kindText, hostText(p), p.username].filter(Boolean).join(" · ");
 
   const eng = ENGINE[p.kind] || ENGINE.fortinet;
@@ -204,7 +218,7 @@ async function loadLog() {
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
   pre.replaceChildren(
     ...lines.map((l) => {
-      const cls = /^ERROR|MULTIGATE-ERROR|sudo:/.test(l) ? "e" : /Tunnel is up/.test(l) ? "ok" : null;
+      const cls = /^ERROR|MULTIGATE-ERROR|sudo:/.test(l) ? "e" : /Tunnel is up|MULTIGATE-IPSEC-UP/.test(l) ? "ok" : null;
       return el("div", cls, l);
     }),
   );
@@ -241,7 +255,10 @@ async function toggle() {
       $("settings").open = true;
       const wg = v.profile.kind === "wireguard";
       (wg ? $("form").wgconf : $("form").password).focus();
-      toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet." : "Önce parolayı girip kaydet.");
+      const ipsec = v.profile.kind === "ipsec";
+      if (ipsec) $("form").psk.focus();
+      toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet."
+        : ipsec ? "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet." : "Önce parolayı girip kaydet.");
       return;
     }
     let otp = null;
@@ -284,15 +301,25 @@ async function save(e) {
     ask_otp: f.ask_otp.checked,
     oc_protocol: f.oc_protocol.value,
     authgroup: f.authgroup.value.trim(),
+    ike_version: Number(f.ike_version.value),
+    dh_group: Number(f.dh_group.value),
+    pfs: f.pfs.checked,
+    aggressive: f.aggressive.checked,
+    local_id: f.local_id.value.trim(),
     // Fortinet özetleri onaltılık; OpenConnect pinleri base64 (büyük/küçük harf önemli).
     trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim()).filter(Boolean),
   };
   const password = (kind === "wireguard" ? f.wgconf.value : f.password.value) || null;
+  const psk = kind === "ipsec" ? f.psk.value || null : null;
   if (!v && !password) {
     toast(kind === "wireguard" ? "WireGuard yapılandırması gerekli." : "Yeni profil için parola gerekli.");
     return;
   }
-  const saved = await call("save_profile", { profile, password });
+  if (kind === "ipsec" && (!v || !v.has_password) && (!password || !psk)) {
+    toast("IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli.");
+    return;
+  }
+  const saved = await call("save_profile", { profile, password, psk });
   selected = saved.id;
   formFor = undefined;
   await refresh();
@@ -323,7 +350,8 @@ async function del() {
 
 async function importFC() {
   const n = await call("import_forticlient");
-  toast(n ? `FortiClient'tan ${n} SSL profili alındı.` : "Yeni SSL profili bulunamadı (IPsec profilleri desteklenmiyor).");
+  toast(n ? `FortiClient'tan ${n} profil alındı. IPsec profillerinde ön paylaşımlı anahtarı girmen gerekecek.`
+    : "FortiClient'ta yeni profil bulunamadı.");
   refresh();
 }
 
@@ -366,6 +394,7 @@ $("btn-delete").onclick = del;
 $("btn-import").onclick = importFC;
 $("btn-new").onclick = () => select("__new__");
 $("form").kind.onchange = applyKind;
+$("form").ike_version.onchange = applyKind;
 $("form").wgconf.dataset.ph = $("form").wgconf.placeholder;
 $("wg-file").onclick = (e) => {
   e.preventDefault();

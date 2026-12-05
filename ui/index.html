@@ -69,6 +69,7 @@
               <select name="kind">
                 <option value="fortinet">Fortinet SSL VPN</option>
                 <option value="openconnect">OpenConnect</option>
+                <option value="ipsec">Fortinet IPsec</option>
                 <option value="wireguard">WireGuard</option>
               </select>
             </label>
@@ -84,14 +85,40 @@
               <option value="array">Array Networks</option>
             </select>
           </label>
-          <div class="row" data-kinds="fortinet openconnect">
-            <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.firma.com ya da IP"></label>
+          <div class="row" data-kinds="fortinet openconnect ipsec">
+            <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.example.com ya da IP"></label>
             <label class="port" data-kinds="fortinet">Port<input name="port" type="number" min="1" max="65535" class="mono"></label>
           </div>
-          <label data-kinds="fortinet openconnect">Kullanıcı adı<input name="username"></label>
-          <label data-kinds="fortinet openconnect">Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="fortinet openconnect ipsec">Kullanıcı adı<input name="username"></label>
+          <label data-kinds="fortinet openconnect ipsec">Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="ipsec">Ön paylaşımlı anahtar (PSK)<input name="psk" type="password"></label>
+          <div class="row" data-kinds="ipsec">
+            <label class="grow">IKE sürümü
+              <select name="ike_version">
+                <option value="1">IKEv1 (XAuth)</option>
+                <option value="2">IKEv2 (EAP)</option>
+              </select>
+            </label>
+            <label class="grow">DH grubu
+              <select name="dh_group">
+                <option value="2">2 (modp1024, zayıf)</option>
+                <option value="5">5 (modp1536)</option>
+                <option value="14">14 (modp2048)</option>
+                <option value="15">15 (modp3072)</option>
+                <option value="16">16 (modp4096)</option>
+                <option value="19">19 (ecp256)</option>
+                <option value="20">20 (ecp384)</option>
+                <option value="21">21 (ecp521)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" data-kinds="ipsec">
+            <label class="grow">Yerel kimlik <span class="muted">(Local ID, çoğu zaman boş)</span><input name="local_id" class="mono"></label>
+            <label class="check"><input name="pfs" type="checkbox"> PFS</label>
+            <label class="check" data-ike="1"><input name="aggressive" type="checkbox"> Agresif mod</label>
+          </div>
           <label data-kinds="wireguard">WireGuard yapılandırması
-            <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.firma.com:51820"></textarea>
+            <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.example.com:51820"></textarea>
             <span class="hint">Anahtar Zinciri'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>
             <input type="file" id="wg-file-input" accept=".conf,text/plain" hidden>
           </label>

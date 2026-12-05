@@ -12,9 +12,12 @@
 //!        OpenConnect. stdin: parola, isteğe bağlı ikinci satır doğrulama kodu.
 //!   multigate-helper wg-up      <id>
 //!        WireGuard (wg-quick). stdin: yapılandırma dosyasının tamamı.
+//!   multigate-helper ipsec-up   <id> --server S --user U [--ike 1|2] [--dh N] [--pfs on|off]
+//!                                 [--mode aggressive|main] [--localid L]
+//!        Fortinet IPsec (strongSwan). stdin: XAuth/EAP parolası, sonra PSK.
 //!   multigate-helper disconnect <id>
 //!
-//! Bekçi: connect, oc-connect ve wg-up, tünel açık kaldıkça çalışmayı sürdürür
+//! Bekçi: connect, oc-connect, wg-up ve ipsec-up, tünel açık kaldıkça çalışmayı sürdürür
 //! ve stdin'i izler. Uygulama hangi yolla kapanırsa kapansın (Çık, çökme,
 //! kill, oturum kapatma) stdin kapanır ve yardımcı tüneli indirir.
 
@@ -45,6 +48,8 @@ macro_rules! say_err {
     }};
 }
 
+mod ipsec;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN_DIR: &str = "/var/run/multigate-vpn";
 const BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
@@ -65,9 +70,11 @@ fn main() -> ExitCode {
         Some("connect") => with_input_deadline(|| connect_fortinet(rest)),
         Some("oc-connect") => with_input_deadline(|| connect_openconnect(rest)),
         Some("wg-up") => with_input_deadline(|| wg_up(rest)),
+        Some("ipsec-up") => with_input_deadline(|| ipsec::up(rest)),
         Some("disconnect") => disconnect(rest),
         _ => Err(
-            "kullanım: multigate-helper version|status|connect|oc-connect|wg-up|disconnect".into(),
+            "kullanım: multigate-helper version|status|connect|oc-connect|wg-up|ipsec-up|disconnect"
+                .into(),
         ),
     };
     match result {
@@ -530,6 +537,9 @@ fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
 // ---------- komutlar ----------
 
 fn status() -> R<u8> {
+    for line in ipsec::status_lines() {
+        say!("{line}");
+    }
     let Ok(entries) = fs::read_dir(RUN_DIR) else {
         return Ok(0);
     };
@@ -845,6 +855,11 @@ fn disconnect(args: &[String]) -> R<u8> {
     let id = take_id(args)?;
     if wg_iface(&id).is_some() || wg_conf(&id).exists() {
         return wg_down(&id);
+    }
+    if ipsec::loaded(&id) {
+        // Bağlantıyı izleyen yardımcı SA'nın düştüğünü görüp kendisi çıkar.
+        ipsec::teardown(&id);
+        return Ok(0);
     }
     let Some(pid) = read_pid(&id) else {
         return Ok(0);
