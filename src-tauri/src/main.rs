@@ -52,24 +52,28 @@ fn refresh_names(app: &App) {
 }
 
 // ---------- komutlar ----------
+//
+// Bütün komutlar async: Tauri async olmayan komutları ana iş parçacığında
+// çalıştırır. Anahtar Zinciri izin sorusu, sudo ya da yönetici parolası
+// beklerken ana iş parçacığı kilitlenir ve pencere siyah kalır.
 
 #[tauri::command]
-fn list_profiles(app: TState<App>) -> Vec<ProfileView> {
+async fn list_profiles(app: TState<'_, App>) -> Result<Vec<ProfileView>, String> {
     let store = app.store.lock().unwrap();
-    store
+    Ok(store
         .profiles
         .iter()
         .map(|p| ProfileView {
             profile: p.clone(),
-            has_password: profiles::has_secret(&p.id),
+            has_password: store.has_secret(&p.id),
             conn: app.mgr.info(&p.id),
         })
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
-fn save_profile(
-    app: TState<App>,
+async fn save_profile(
+    app: TState<'_, App>,
     handle: AppHandle,
     profile: Profile,
     password: Option<String>,
@@ -88,6 +92,7 @@ fn save_profile(
     let saved = app.store.lock().unwrap().upsert(profile)?;
     if let Some(sec) = secret {
         profiles::set_secret(saved.kind, &saved.id, &sec)?;
+        app.store.lock().unwrap().mark_secret(&saved.id, true);
     }
     refresh_names(&app);
     rebuild_tray(&handle);
@@ -95,7 +100,7 @@ fn save_profile(
 }
 
 #[tauri::command]
-fn delete_profile(app: TState<App>, handle: AppHandle, id: String) -> Result<(), String> {
+async fn delete_profile(app: TState<'_, App>, handle: AppHandle, id: String) -> Result<(), String> {
     app.mgr.disconnect(&id);
     app.store.lock().unwrap().remove(&id)?;
     refresh_names(&app);
@@ -104,7 +109,7 @@ fn delete_profile(app: TState<App>, handle: AppHandle, id: String) -> Result<(),
 }
 
 #[tauri::command]
-fn connect(app: TState<App>, id: String, otp: Option<String>) -> Result<(), String> {
+async fn connect(app: TState<'_, App>, id: String, otp: Option<String>) -> Result<(), String> {
     let p = app
         .store
         .lock()
@@ -112,23 +117,26 @@ fn connect(app: TState<App>, id: String, otp: Option<String>) -> Result<(), Stri
         .get(&id)
         .cloned()
         .ok_or("Profil bulunamadı")?;
-    let pw =
-        profiles::get_secret(&id).ok_or("Bu profil için kayıtlı parola ya da yapılandırma yok")?;
+    let Some(pw) = profiles::get_secret(&id) else {
+        app.store.lock().unwrap().mark_secret(&id, false);
+        return Err("Bu profil için kayıtlı parola ya da yapılandırma yok".into());
+    };
     app.mgr.connect(&p, &pw, otp.as_deref())
 }
 
 #[tauri::command]
-fn disconnect(app: TState<App>, id: String) {
+async fn disconnect(app: TState<'_, App>, id: String) -> Result<(), String> {
     app.mgr.disconnect(&id);
+    Ok(())
 }
 
 #[tauri::command]
-fn get_log(app: TState<App>, id: String) -> Vec<String> {
-    app.mgr.log(&id)
+async fn get_log(app: TState<'_, App>, id: String) -> Result<Vec<String>, String> {
+    Ok(app.mgr.log(&id))
 }
 
 #[tauri::command]
-fn trust_cert(app: TState<App>, id: String, digest: String) -> Result<(), String> {
+async fn trust_cert(app: TState<'_, App>, id: String, digest: String) -> Result<(), String> {
     // Fortinet özetleri küçük harfe çevrilir (normalize); OpenConnect pinleri
     // base64 olduğu için olduğu gibi kalır.
     {
@@ -144,7 +152,7 @@ fn trust_cert(app: TState<App>, id: String, digest: String) -> Result<(), String
 }
 
 #[tauri::command]
-fn import_forticlient(app: TState<App>, handle: AppHandle) -> Result<usize, String> {
+async fn import_forticlient(app: TState<'_, App>, handle: AppHandle) -> Result<usize, String> {
     let n = app.store.lock().unwrap().import_forticlient()?;
     refresh_names(&app);
     rebuild_tray(&handle);
@@ -152,7 +160,7 @@ fn import_forticlient(app: TState<App>, handle: AppHandle) -> Result<usize, Stri
 }
 
 #[tauri::command]
-fn setup_status() -> SetupStatus {
+async fn setup_status() -> Result<SetupStatus, String> {
     let has = |name: &str| {
         ["/opt/homebrew/bin", "/usr/local/bin"]
             .iter()
@@ -174,18 +182,18 @@ fn setup_status() -> SetupStatus {
         }
         _ => "missing",
     };
-    SetupStatus {
+    Ok(SetupStatus {
         openfortivpn,
         openconnect,
         wireguard,
         helper,
-    }
+    })
 }
 
 /// Yardımcıyı /usr/local/libexec'e kopyalar ve tek bir sudoers kuralı ekler.
 /// macOS yönetici parolasını bir kez sorar.
 #[tauri::command]
-fn install_helper(handle: AppHandle) -> Result<(), String> {
+async fn install_helper(handle: AppHandle) -> Result<(), String> {
     let mut src = handle
         .path()
         .resource_dir()
@@ -263,9 +271,10 @@ fn install_helper(handle: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn quit(handle: AppHandle, app: TState<App>) {
+async fn quit(handle: AppHandle, app: TState<'_, App>) -> Result<(), String> {
     app.mgr.disconnect_all_blocking();
     handle.exit(0);
+    Ok(())
 }
 
 // ---------- menü çubuğu ----------
@@ -405,15 +414,26 @@ fn on_menu(handle: &AppHandle, id: &str) {
                 State::Connected | State::Connecting => app.mgr.disconnect(pid),
                 State::Disconnecting => {}
                 State::Error | State::Disconnected => {
-                    let p = app.store.lock().unwrap().get(pid).cloned();
+                    let (p, has) = {
+                        let store = app.store.lock().unwrap();
+                        (store.get(pid).cloned(), store.has_secret(pid))
+                    };
                     let Some(p) = p else { return };
                     // Parola yoksa, OTP gerekiyorsa ya da sertifika onayı bekliyorsa pencereyi aç.
-                    if p.ask_otp || info.pending_cert.is_some() || !profiles::has_secret(pid) {
+                    if p.ask_otp || info.pending_cert.is_some() || !has {
                         show_window(handle, Some(pid));
-                    } else if let Some(pw) = profiles::get_secret(pid) {
-                        if app.mgr.connect(&p, &pw, None).is_err() {
-                            show_window(handle, Some(pid));
-                        }
+                    } else {
+                        // Anahtar Zinciri izin sorabilir: ana iş parçacığını bekletme.
+                        let h = handle.clone();
+                        std::thread::spawn(move || {
+                            let app = h.state::<App>();
+                            let ok = profiles::get_secret(&p.id)
+                                .map(|pw| app.mgr.connect(&p, &pw, None).is_ok())
+                                .unwrap_or(false);
+                            if !ok {
+                                show_window(&h, Some(&p.id));
+                            }
+                        });
                     }
                 }
             }
@@ -463,6 +483,31 @@ fn main() {
             rebuild_tray(app.handle());
 
             mgr.watch();
+            // Eski sürümden geçiş: hangi profillerin gizli bilgisi olduğunu bir
+            // kez Anahtar Zinciri'nden öğren (izin sorusu açabilir), ana iş
+            // parçacığının dışında.
+            if app
+                .state::<App>()
+                .store
+                .lock()
+                .unwrap()
+                .needs_secret_index()
+            {
+                let h = app.handle().clone();
+                let ids: Vec<String> = known.iter().map(|(id, _)| id.clone()).collect();
+                std::thread::spawn(move || {
+                    let present = ids
+                        .into_iter()
+                        .filter(|id| profiles::keychain_has_secret(id))
+                        .collect();
+                    h.state::<App>()
+                        .store
+                        .lock()
+                        .unwrap()
+                        .set_secret_index(present);
+                    let _ = h.emit("vpn-changed", ());
+                });
+            }
             std::thread::spawn(move || mgr.reconcile(&known));
             Ok(())
         })

@@ -56,6 +56,11 @@ fn default_port() -> u16 {
 pub struct Store {
     path: PathBuf,
     pub profiles: Vec<Profile>,
+    /// Anahtar Zinciri'nde gizli bilgisi olan profiller. Listeyi göstermek
+    /// için Anahtar Zinciri'ni açmayalım: her okuma, uygulamanın imzası
+    /// değişince macOS'ta izin sorusu açar ve beklemeye yol açar.
+    /// `None`: dizin henüz yok (eski sürümden geçiş), arka planda doldurulur.
+    secrets: Option<std::collections::HashSet<String>>,
 }
 
 impl Store {
@@ -65,7 +70,55 @@ impl Store {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Store { path, profiles }
+        let secrets = fs::read_to_string(dir.join("secrets.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        Store {
+            path,
+            profiles,
+            secrets,
+        }
+    }
+
+    fn secrets_path(&self) -> PathBuf {
+        self.path.with_file_name("secrets.json")
+    }
+
+    /// Gizli bilgi kayıtlı mı? Dizin henüz yoksa iyimser davranır.
+    pub fn has_secret(&self, id: &str) -> bool {
+        self.secrets
+            .as_ref()
+            .map(|s| s.contains(id))
+            .unwrap_or(true)
+    }
+
+    pub fn needs_secret_index(&self) -> bool {
+        self.secrets.is_none()
+    }
+
+    pub fn set_secret_index(&mut self, ids: std::collections::HashSet<String>) {
+        self.secrets = Some(ids);
+        self.save_secrets();
+    }
+
+    pub fn mark_secret(&mut self, id: &str, present: bool) {
+        let set = self.secrets.get_or_insert_with(Default::default);
+        if present {
+            set.insert(id.to_string());
+        } else {
+            set.remove(id);
+        }
+        self.save_secrets();
+    }
+
+    fn save_secrets(&self) {
+        if let Some(set) = &self.secrets {
+            let mut ids: Vec<&String> = set.iter().collect();
+            ids.sort();
+            if let Ok(json) = serde_json::to_string_pretty(&ids) {
+                let _ = fs::write(self.secrets_path(), json);
+            }
+        }
     }
 
     pub fn exists(&self) -> bool {
@@ -101,6 +154,7 @@ impl Store {
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         self.profiles.retain(|p| p.id != id);
         let _ = delete_secret(id);
+        self.mark_secret(id, false);
         self.save()
     }
 
@@ -382,7 +436,9 @@ pub fn get_secret(id: &str) -> Option<String> {
     entry(id).ok()?.get_password().ok()
 }
 
-pub fn has_secret(id: &str) -> bool {
+/// Anahtar Zinciri'ne gerçekten bakar (izin sorusu açabilir). Yalnızca
+/// arka plan iş parçacığında, eski sürümden geçişte kullanılır.
+pub fn keychain_has_secret(id: &str) -> bool {
     get_secret(id).is_some()
 }
 
