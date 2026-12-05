@@ -42,10 +42,11 @@
         </div>
       </header>
 
+      <div id="d-engine" class="box warn" hidden></div>
       <div id="d-error" class="box error" hidden>
         <p id="d-error-text"></p>
         <div id="d-cert" hidden>
-          <p class="muted">Sunucunun sertifika özeti (SHA-256). Müşterinin FortiGate'indekiyle aynı olduğundan eminsen güven:</p>
+          <p class="muted">Sunucunun sertifika parmak izi. Karşı taraftaki sertifikayla aynı olduğundan eminsen güven:</p>
           <code id="d-cert-hash" class="hash"></code>
           <button id="d-trust" class="primary small">Bu sertifikaya güven ve bağlan</button>
         </div>
@@ -62,18 +63,44 @@
       <details class="card" id="settings">
         <summary>Ayarlar</summary>
         <form id="form" autocomplete="off">
-          <label>Ad<input name="name" required maxlength="64"></label>
           <div class="row">
-            <label class="grow">Sunucu<input name="host" required class="mono" placeholder="vpn.musteri.com ya da IP"></label>
-            <label class="port">Port<input name="port" type="number" min="1" max="65535" required class="mono"></label>
+            <label class="grow">Ad<input name="name" required maxlength="64"></label>
+            <label class="kind">Tür
+              <select name="kind">
+                <option value="fortinet">Fortinet SSL VPN</option>
+                <option value="openconnect">OpenConnect</option>
+                <option value="wireguard">WireGuard</option>
+              </select>
+            </label>
           </div>
-          <label>Kullanıcı adı<input name="username" required></label>
-          <label>Parola<input name="password" type="password" placeholder=""></label>
-          <div class="row">
-            <label class="grow">Realm <span class="muted">(çoğu zaman boş)</span><input name="realm" class="mono"></label>
-            <label class="check"><input name="ask_otp" type="checkbox"> Doğrulama kodu (FortiToken) iste</label>
+          <label data-kinds="openconnect">Protokol
+            <select name="oc_protocol">
+              <option value="anyconnect">Cisco AnyConnect / ocserv</option>
+              <option value="gp">Palo Alto GlobalProtect</option>
+              <option value="pulse">Ivanti (Pulse) Connect Secure</option>
+              <option value="nc">Juniper Network Connect</option>
+              <option value="f5">F5 BIG-IP</option>
+              <option value="fortinet">Fortinet (OpenConnect motoru)</option>
+              <option value="array">Array Networks</option>
+            </select>
+          </label>
+          <div class="row" data-kinds="fortinet openconnect">
+            <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.firma.com ya da IP"></label>
+            <label class="port" data-kinds="fortinet">Port<input name="port" type="number" min="1" max="65535" class="mono"></label>
           </div>
-          <label>Güvenilen sertifika özetleri <span class="muted">(her satıra bir tane)</span>
+          <label data-kinds="fortinet openconnect">Kullanıcı adı<input name="username"></label>
+          <label data-kinds="fortinet openconnect">Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="wireguard">WireGuard yapılandırması
+            <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.firma.com:51820"></textarea>
+            <span class="hint">Anahtar Zinciri'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>
+            <input type="file" id="wg-file-input" accept=".conf,text/plain" hidden>
+          </label>
+          <div class="row" data-kinds="fortinet openconnect">
+            <label class="grow" data-kinds="fortinet">Realm <span class="muted">(çoğu zaman boş)</span><input name="realm" class="mono"></label>
+            <label class="grow" data-kinds="openconnect">Grup <span class="muted">(authgroup, çoğu zaman boş)</span><input name="authgroup"></label>
+            <label class="check"><input name="ask_otp" type="checkbox"> Doğrulama kodu iste</label>
+          </div>
+          <label data-kinds="fortinet openconnect">Güvenilen sertifikalar <span class="muted">(her satıra bir tane)</span>
             <textarea name="trusted_certs" rows="2" class="mono" spellcheck="false"></textarea>
           </label>
           <div class="form-actions">

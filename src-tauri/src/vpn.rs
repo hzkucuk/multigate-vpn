@@ -1,11 +1,16 @@
-//! Bağlantı yöneticisi: her profil için ayrı bir openfortivpn süreci.
+//! Bağlantı yöneticisi: her profil için ayrı bir tünel.
+//!
+//! Her tünel için yardımcı (sudo multigate-helper) tünel açık kaldıkça
+//! çalışır ve çıktısı satır satır okunur. Yardımcının stdin'i bağlantı
+//! boyunca açık tutulur: kapatmak tüneli indirir. Uygulama hangi yolla
+//! kapanırsa kapansın macOS bu boruyu kapatır, tünel açık kalmaz.
 
-use crate::profiles::Profile;
+use crate::profiles::{Kind, Profile};
 use crate::routes;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,9 +46,12 @@ pub struct ConnInfo {
 
 #[derive(Default)]
 struct Conn {
+    kind: Kind,
     info: ConnInfo,
     log: VecDeque<String>,
     ever_up: bool,
+    /// Yardımcının stdin'i. Bırakılınca yardımcı tüneli indirir.
+    pipe: Option<ChildStdin>,
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -63,6 +71,24 @@ fn now() -> u64 {
 
 fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     line.find(marker).map(|i| &line[i + marker.len()..])
+}
+
+/// Metnin başındaki IPv4 adresi.
+fn leading_ipv4(s: &str) -> Option<String> {
+    let ip: String = s
+        .trim_start_matches(['[', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    (ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok())).then_some(ip)
+}
+
+/// Satırdaki ilk "utunN" sözcüğü.
+fn utun_token(line: &str) -> Option<String> {
+    let i = line.find("utun")?;
+    let rest = &line[i + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| format!("utun{digits}"))
 }
 
 impl Manager {
@@ -138,7 +164,22 @@ impl Manager {
         c.log.push_back(line.to_string());
     }
 
-    /// openfortivpn ve yardımcıdan gelen her satırı yorumlar.
+    fn mark_up(&self, id: &str) {
+        let me_up = {
+            let mut conns = self.conns.lock().unwrap();
+            let Some(c) = conns.get_mut(id) else { return };
+            c.info.state = State::Connected;
+            c.info.since = Some(now());
+            c.info.error = None;
+            c.ever_up = true;
+            true
+        };
+        if me_up {
+            self.changed();
+        }
+    }
+
+    /// Motorlardan ve yardımcıdan gelen her satırı yorumlar.
     fn handle_line(self: &Arc<Self>, id: &str, raw: &str) {
         let line = raw.trim_end();
         if line.is_empty() {
@@ -150,79 +191,137 @@ impl Manager {
         {
             let mut conns = self.conns.lock().unwrap();
             let c = conns.entry(id.to_string()).or_default();
+            let kind = c.kind;
+            let ever_up = c.ever_up;
             let i = &mut c.info;
 
-            if line.contains("Tunnel is up and running") {
-                i.state = State::Connected;
-                i.since = Some(now());
-                i.error = None;
-                c.ever_up = true;
-                went_up = true;
-            } else if let Some(rest) = after(line, "Interface ") {
-                if let Some(name) = rest
-                    .strip_suffix(" is UP.")
-                    .or_else(|| rest.strip_suffix(" is UP"))
-                {
-                    i.iface = Some(name.trim().to_string());
-                }
-            } else if let Some(rest) = after(line, "Got addresses: ") {
-                let ip: String = rest
-                    .trim_start_matches(['[', ' '])
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                if ip.split('.').count() == 4 {
-                    i.ip = Some(ip);
-                }
-            }
-
-            if let Some(rest) = after(line, "--trusted-cert ") {
-                let h: String = rest
-                    .trim()
-                    .chars()
-                    .take_while(|c| c.is_ascii_hexdigit())
-                    .collect();
-                if h.len() == 64 {
-                    i.pending_cert = Some(h.to_ascii_lowercase());
-                    i.error = Some(
-                        "Sunucu sertifikası tanınmıyor. Özeti kontrol edip güvenebilirsin.".into(),
-                    );
-                }
+            // Ortak: yardımcı ve sudo.
+            if let Some(rest) = after(line, "MULTIGATE-ERROR: ") {
+                i.error = Some(rest.trim().to_string());
             } else if line.contains("a password is required")
                 || line.contains("sudo: a terminal is required")
             {
-                i.error = Some("Yardımcı kurulu değil. Ayarlar'dan “Yardımcıyı kur”a bas.".into());
-            } else if let Some(rest) = after(line, "MULTIGATE-ERROR: ") {
-                i.error = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("ERROR:") {
-                let msg = rest.trim();
-                // İlk anlamlı hata genelde asıl sebeptir; sonrakiler zincirleme.
-                if i.pending_cert.is_none()
-                    && i.error.is_none()
-                    && !msg.is_empty()
-                    && !msg.starts_with("--")
-                {
-                    i.error = Some(msg.to_string());
+                i.error = Some(
+                    "Yardımcı kurulu değil. Pencerenin üstündeki “Yardımcıyı kur”a bas.".into(),
+                );
+            }
+
+            match kind {
+                Kind::Fortinet => {
+                    if line.contains("Tunnel is up and running") {
+                        went_up = true;
+                    } else if let Some(rest) = after(line, "Interface ") {
+                        if let Some(name) = rest
+                            .strip_suffix(" is UP.")
+                            .or_else(|| rest.strip_suffix(" is UP"))
+                        {
+                            i.iface = Some(name.trim().to_string());
+                        }
+                    } else if let Some(rest) = after(line, "Got addresses: ") {
+                        i.ip = leading_ipv4(rest).or(i.ip.take());
+                    }
+                    if let Some(rest) = after(line, "--trusted-cert ") {
+                        let h: String = rest
+                            .trim()
+                            .chars()
+                            .take_while(|c| c.is_ascii_hexdigit())
+                            .collect();
+                        if h.len() == 64 {
+                            i.pending_cert = Some(h.to_ascii_lowercase());
+                            i.error = Some(
+                                "Sunucu sertifikası tanınmıyor. Özeti kontrol edip güvenebilirsin."
+                                    .into(),
+                            );
+                        }
+                    } else if let Some(rest) = line.strip_prefix("ERROR:") {
+                        let msg = rest.trim();
+                        // İlk anlamlı hata genelde asıl sebeptir; sonrakiler zincirleme.
+                        if i.pending_cert.is_none()
+                            && i.error.is_none()
+                            && !msg.is_empty()
+                            && !msg.starts_with("--")
+                        {
+                            i.error = Some(msg.to_string());
+                        }
+                    }
+                }
+                Kind::Openconnect => {
+                    if let Some(rest) =
+                        after(line, "Configured as ").or_else(|| after(line, "Connected as "))
+                    {
+                        i.ip = leading_ipv4(rest).or(i.ip.take());
+                        went_up = !ever_up;
+                    }
+                    if i.iface.is_none() {
+                        if let Some(t) = utun_token(line) {
+                            i.iface = Some(t);
+                        }
+                    }
+                    if let Some(rest) = after(line, "--servercert ") {
+                        let pin = rest.split_whitespace().next().unwrap_or("").to_string();
+                        if crate::profiles::valid_oc_pin(&pin) {
+                            i.pending_cert = Some(pin);
+                            i.error = Some("Sunucu sertifikası doğrulanamadı. Parmak izini kontrol edip güvenebilirsin.".into());
+                        }
+                    } else if !ever_up && i.error.is_none() && i.pending_cert.is_none() {
+                        let l = line.to_ascii_lowercase();
+                        let looks_bad = l.contains("login failed")
+                            || l.contains("authentication failed")
+                            || l.starts_with("failed")
+                            || l.contains("error")
+                            || l.contains("unknown vpn protocol")
+                            || l.contains("connection refused")
+                            || l.contains("not found");
+                        if looks_bad && !l.contains("dtls") {
+                            i.error = Some(line.trim().to_string());
+                        }
+                    }
+                }
+                Kind::Wireguard => {
+                    if let Some(rest) = after(line, "MULTIGATE-WG-UP: ") {
+                        i.iface = Some(rest.trim().to_string());
+                        went_up = true;
+                    } else if let Some(rest) = after(line, "[+] Interface for ") {
+                        if let Some((_, iface)) = rest.rsplit_once(" is ") {
+                            i.iface = Some(iface.trim().to_string());
+                        }
+                    } else if line.starts_with("[#] ifconfig")
+                        && line.contains(" inet ")
+                        && i.ip.is_none()
+                    {
+                        i.ip = after(line, " inet ").and_then(leading_ipv4);
+                    } else if (line.starts_with("wg-quick:") || line.contains("Line unrecognized"))
+                        && i.error.is_none()
+                    {
+                        i.error = Some(line.trim_start_matches("wg-quick:").trim().to_string());
+                    }
                 }
             }
         }
-        self.changed();
         if went_up {
-            let me = self.clone();
-            thread::spawn(move || {
-                // pppd yolları biraz sonra ekler.
-                thread::sleep(Duration::from_millis(1500));
-                me.analyze();
-                thread::sleep(Duration::from_secs(4));
-                me.analyze();
-            });
+            self.mark_up(id);
+            self.schedule_analyze();
+        } else {
+            self.changed();
         }
     }
 
+    fn schedule_analyze(self: &Arc<Self>) {
+        let me = self.clone();
+        thread::spawn(move || {
+            // Yollar tünelden biraz sonra eklenir.
+            thread::sleep(Duration::from_millis(1500));
+            me.analyze();
+            thread::sleep(Duration::from_secs(4));
+            me.analyze();
+        });
+    }
+
+    /// `secret`: Fortinet/OpenConnect için parola, WireGuard için yapılandırma.
     pub fn connect(
         self: &Arc<Self>,
         p: &Profile,
-        password: &str,
+        secret: &str,
         otp: Option<&str>,
     ) -> Result<(), String> {
         {
@@ -234,6 +333,7 @@ impl Manager {
             ) {
                 return Err("Bu profil zaten bağlı ya da bağlanıyor".into());
             }
+            c.kind = p.kind;
             c.info = ConnInfo {
                 state: State::Connecting,
                 ..Default::default()
@@ -243,30 +343,53 @@ impl Manager {
         }
         self.changed();
 
-        let mut args: Vec<String> = vec![
-            "-n".into(),
-            HELPER.into(),
-            "connect".into(),
-            p.id.clone(),
-            "--host".into(),
-            p.host.clone(),
-            "--port".into(),
-            p.port.to_string(),
-            "--user".into(),
-            p.username.clone(),
-        ];
-        for c in &p.trusted_certs {
-            args.push("--cert".into());
-            args.push(c.clone());
-        }
-        if !p.realm.is_empty() {
-            args.push("--realm".into());
-            args.push(p.realm.clone());
-        }
-        if let Some(o) = otp.filter(|o| !o.is_empty()) {
-            args.push("--otp".into());
-            args.push(o.to_string());
-        }
+        let otp = otp.filter(|o| !o.is_empty());
+        let mut args: Vec<String> = vec!["-n".into(), HELPER.into()];
+        let stdin_text = match p.kind {
+            Kind::Fortinet => {
+                args.extend(["connect".into(), p.id.clone()]);
+                args.extend([
+                    "--host".into(),
+                    p.host.clone(),
+                    "--port".into(),
+                    p.port.to_string(),
+                ]);
+                args.extend(["--user".into(), p.username.clone()]);
+                for c in &p.trusted_certs {
+                    args.extend(["--cert".into(), c.clone()]);
+                }
+                if !p.realm.is_empty() {
+                    args.extend(["--realm".into(), p.realm.clone()]);
+                }
+                if let Some(o) = otp {
+                    args.extend(["--otp".into(), o.to_string()]);
+                }
+                format!("{secret}\n")
+            }
+            Kind::Openconnect => {
+                args.extend(["oc-connect".into(), p.id.clone()]);
+                args.extend([
+                    "--server".into(),
+                    p.host.clone(),
+                    "--protocol".into(),
+                    p.oc_protocol.clone(),
+                ]);
+                args.extend(["--user".into(), p.username.clone()]);
+                for c in &p.trusted_certs {
+                    args.extend(["--pin".into(), c.clone()]);
+                }
+                if !p.authgroup.is_empty() {
+                    args.extend(["--authgroup".into(), p.authgroup.clone()]);
+                }
+                // Her zaman iki satır: parola ve (boş olabilen) doğrulama kodu.
+                format!("{secret}\n{}\n", otp.unwrap_or(""))
+            }
+            Kind::Wireguard => {
+                args.extend(["wg-up".into(), p.id.clone()]);
+                // Uzunluk ön ekli: stdin açık kalacağı için EOF'a güvenemeyiz.
+                format!("{}\n{secret}", secret.len())
+            }
+        };
 
         let spawned = Command::new(SUDO)
             .args(&args)
@@ -282,7 +405,11 @@ impl Manager {
             }
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "{password}");
+            let _ = stdin.write_all(stdin_text.as_bytes());
+            let _ = stdin.flush();
+            if let Some(c) = self.conns.lock().unwrap().get_mut(&p.id) {
+                c.pipe = Some(stdin);
+            }
         }
 
         let mut readers = Vec::new();
@@ -309,32 +436,36 @@ impl Manager {
             for r in readers {
                 let _ = r.join();
             }
-            {
-                let mut conns = me.conns.lock().unwrap();
-                let c = conns.entry(id.clone()).or_default();
-                let user_stopped = c.info.state == State::Disconnecting;
-                let (pending, err) = (c.info.pending_cert.take(), c.info.error.take());
-                let log = std::mem::take(&mut c.log);
-                c.info = ConnInfo::default();
-                c.log = log;
-                if !user_stopped {
-                    if err.is_some() || pending.is_some() {
-                        c.info.state = State::Error;
-                        c.info.error = err;
-                        c.info.pending_cert = pending;
-                    } else if !c.ever_up {
-                        c.info.state = State::Error;
-                        c.info.error = Some("Bağlantı kurulamadı. Ayrıntı günlükte.".into());
-                    } else {
-                        c.info.state = State::Error;
-                        c.info.error = Some("Bağlantı beklenmedik biçimde koptu.".into());
-                    }
-                }
-            }
-            me.changed();
-            me.analyze();
+            me.finish(&id);
         });
         Ok(())
+    }
+
+    /// Süreç tabanlı bir tünel bittiğinde durumu toparlar.
+    fn finish(&self, id: &str) {
+        {
+            let mut conns = self.conns.lock().unwrap();
+            let c = conns.entry(id.to_string()).or_default();
+            c.pipe = None;
+            let user_stopped = c.info.state == State::Disconnecting;
+            let (pending, err) = (c.info.pending_cert.take(), c.info.error.take());
+            let log = std::mem::take(&mut c.log);
+            c.info = ConnInfo::default();
+            c.log = log;
+            if !user_stopped {
+                c.info.state = State::Error;
+                c.info.error = if err.is_some() || pending.is_some() {
+                    c.info.pending_cert = pending;
+                    err
+                } else if !c.ever_up {
+                    Some("Bağlantı kurulamadı. Ayrıntı günlükte.".into())
+                } else {
+                    Some("Bağlantı beklenmedik biçimde koptu.".into())
+                };
+            }
+        }
+        self.changed();
+        self.analyze();
     }
 
     fn fail(&self, id: &str, msg: String) {
@@ -346,35 +477,40 @@ impl Manager {
     }
 
     pub fn disconnect(self: &Arc<Self>, id: &str) {
-        let external = {
+        // Kendi başlattığımız tünelde boruyu bırakmak yeter: yardımcı tüneli
+        // indirir, bekleyen iş parçacığı da durumu toparlar. Önceki oturumdan
+        // kalanlarda yardımcının disconnect komutunu kullanırız.
+        let pipe = {
             let mut conns = self.conns.lock().unwrap();
             let Some(c) = conns.get_mut(id) else { return };
             if !matches!(c.info.state, State::Connected | State::Connecting) {
                 return;
             }
             c.info.state = State::Disconnecting;
-            c.info.external
+            c.pipe.take()
         };
         self.changed();
+        if let Some(pipe) = pipe {
+            drop(pipe);
+            return;
+        }
         let (me, id) = (self.clone(), id.to_string());
         thread::spawn(move || {
             let _ = Command::new(SUDO)
                 .args(["-n", HELPER, "disconnect", &id])
                 .output();
-            if external {
-                if let Some(c) = me.conns.lock().unwrap().get_mut(&id) {
-                    c.info = ConnInfo::default();
-                }
-                me.changed();
-                me.analyze();
+            if let Some(c) = me.conns.lock().unwrap().get_mut(&id) {
+                c.info = ConnInfo::default();
             }
+            me.changed();
+            me.analyze();
         });
     }
 
     /// Çıkarken: hepsini kes ve bitmesini bekle.
     pub fn disconnect_all_blocking(&self) {
-        let ids: Vec<String> = self.active_ids();
-        let handles: Vec<_> = ids
+        let handles: Vec<_> = self
+            .active_ids()
             .into_iter()
             .map(|id| {
                 thread::spawn(move || {
@@ -389,32 +525,103 @@ impl Manager {
         }
     }
 
+    /// Yardımcıya göre şu an açık olan tüneller: kimlik -> (wg ise arayüz).
+    fn helper_status() -> Option<HashMap<String, Option<String>>> {
+        let out = Command::new(SUDO)
+            .args(["-n", HELPER, "status"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    let mut it = l.split_whitespace();
+                    let (id, kind, val) = (it.next()?, it.next()?, it.next()?);
+                    Some((id.to_string(), (kind == "wg").then(|| val.to_string())))
+                })
+                .collect(),
+        )
+    }
+
     /// Uygulama açılırken, önceki oturumdan açık kalan tünelleri bul.
-    pub fn reconcile(&self, known: &[String]) {
-        let Ok(out) = Command::new(SUDO).args(["-n", HELPER, "status"]).output() else {
+    pub fn reconcile(self: &Arc<Self>, known: &[(String, Kind)]) {
+        let Some(running) = Self::helper_status() else {
             return;
         };
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let mut conns = self.conns.lock().unwrap();
-        for line in text.lines() {
-            let Some(id) = line.split_whitespace().next() else {
-                continue;
-            };
-            if !known.iter().any(|k| k == id) {
+        let mut found = false;
+        {
+            let mut conns = self.conns.lock().unwrap();
+            for (id, kind) in known {
+                let Some(iface) = running.get(id) else {
+                    continue;
+                };
+                let c = conns.entry(id.clone()).or_default();
+                c.kind = *kind;
+                c.info = ConnInfo {
+                    state: State::Connected,
+                    external: *kind != Kind::Wireguard,
+                    iface: iface.clone(),
+                    ..Default::default()
+                };
+                c.ever_up = true;
+                c.log
+                    .push_back("Önceki oturumdan açık kalan tünel bulundu.".into());
+                found = true;
+            }
+        }
+        self.changed();
+        if found {
+            self.analyze();
+        }
+    }
+
+    /// WireGuard ve önceki oturumdan kalan tünellerin kendi süreçleri bizde
+    /// değil; kapanırlarsa fark etmek için ara ara yardımcıya sorarız.
+    pub fn watch(self: &Arc<Self>) {
+        let me = self.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(15));
+            let watched: Vec<String> = me
+                .conns
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, c)| c.info.state == State::Connected && c.info.external)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if watched.is_empty() {
                 continue;
             }
-            let c = conns.entry(id.to_string()).or_default();
-            c.info = ConnInfo {
-                state: State::Connected,
-                external: true,
-                ..Default::default()
+            let Some(running) = Self::helper_status() else {
+                continue;
             };
-            c.ever_up = true;
-            c.log
-                .push_back("Önceki oturumdan açık kalan tünel bulundu.".into());
-        }
-        drop(conns);
-        self.changed();
+            let mut changed = false;
+            {
+                let mut conns = me.conns.lock().unwrap();
+                for id in watched {
+                    if running.contains_key(&id) {
+                        continue;
+                    }
+                    if let Some(c) = conns.get_mut(&id) {
+                        if c.info.state == State::Connected {
+                            c.info = ConnInfo {
+                                state: State::Error,
+                                error: Some("Tünel kapandı.".into()),
+                                ..Default::default()
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                me.changed();
+                me.analyze();
+            }
+        });
     }
 
     /// Bağlı tünellerin yollarını okur, çakışmaları ve tam tüneli işaretler.
@@ -423,21 +630,27 @@ impl Manager {
         let names = self.names.lock().unwrap().clone();
         let mut conns = self.conns.lock().unwrap();
 
-        // iface'i günlükte yakalayamadıysak IP'den bul.
+        // Arayüzü günlükte yakalayamadıysak IP'den bul.
         let ifcfg = Command::new("/sbin/ifconfig")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
         for c in conns.values_mut() {
-            if c.info.state == State::Connected && c.info.iface.is_none() {
-                if let Some(ip) = &c.info.ip {
-                    let mut cur = String::new();
-                    for l in ifcfg.lines() {
-                        if !l.starts_with(['\t', ' ']) {
-                            cur = l.split(':').next().unwrap_or("").to_string();
-                        } else if l.trim_start().starts_with(&format!("inet {ip} ")) {
-                            c.info.iface = Some(cur.clone());
-                        }
+            if c.info.state != State::Connected {
+                continue;
+            }
+            let mut cur = String::new();
+            for l in ifcfg.lines() {
+                if !l.starts_with(['\t', ' ']) {
+                    cur = l.split(':').next().unwrap_or("").to_string();
+                } else if let Some(rest) = l.trim_start().strip_prefix("inet ") {
+                    let addr = rest.split_whitespace().next().unwrap_or("");
+                    if c.info.iface.is_none() && c.info.ip.as_deref() == Some(addr) {
+                        c.info.iface = Some(cur.clone());
+                    }
+                    // Önceki oturumdan kalan tünelin IP'sini arayüzden doldur.
+                    if c.info.ip.is_none() && c.info.iface.as_deref() == Some(cur.as_str()) {
+                        c.info.ip = Some(addr.to_string());
                     }
                 }
             }
@@ -464,7 +677,7 @@ impl Manager {
             if mine.iter().any(|n| n.is_default_like()) {
                 warnings.push(
                     "Tam tünel: bütün trafik bu VPN'den geçiyor. Aynı anda açık başka bağlantıları bozabilir; \
-                     müşterinin FortiGate'inde split tunnel açık olmalı."
+                     karşı tarafta split tunnel açılmalı (WireGuard'da AllowedIPs daraltılmalı)."
                         .to_string(),
                 );
             }
@@ -480,7 +693,9 @@ impl Manager {
                                 .get(other_id)
                                 .cloned()
                                 .unwrap_or_else(|| other_id.clone());
-                            warnings.push(format!("{who} ile çakışan ağ: {a} ↔ {b}. Bu adreslere giden trafik yalnızca birinden geçer."));
+                            warnings.push(format!(
+                                "{who} ile çakışan ağ: {a} ↔ {b}. Bu adreslere giden trafik yalnızca birinden geçer."
+                            ));
                         }
                     }
                 }
@@ -497,5 +712,28 @@ impl Manager {
         }
         drop(conns);
         self.changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsers() {
+        assert_eq!(
+            leading_ipv4("[10.212.134.200], ns [8.8.8.8]").as_deref(),
+            Some("10.212.134.200")
+        );
+        assert_eq!(
+            leading_ipv4("10.8.0.2/24 10.8.0.2 alias").as_deref(),
+            Some("10.8.0.2")
+        );
+        assert_eq!(leading_ipv4("999.1.1.1"), None);
+        assert_eq!(
+            utun_token("Opened tun device utun7").as_deref(),
+            Some("utun7")
+        );
+        assert_eq!(utun_token("utun"), None);
     }
 }

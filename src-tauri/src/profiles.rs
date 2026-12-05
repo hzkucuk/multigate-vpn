@@ -1,4 +1,5 @@
-//! Profiller: diskte JSON (parolasız), parolalar macOS Anahtar Zinciri'nde.
+//! Profiller: diskte JSON (gizli bilgi içermez), parolalar ve WireGuard
+//! yapılandırmaları macOS Anahtar Zinciri'nde.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,20 +7,50 @@ use std::path::{Path, PathBuf};
 
 const KEYCHAIN_SERVICE: &str = "MultiGate VPN";
 const FORTICLIENT_PLIST: &str = "/Library/Application Support/Fortinet/FortiClient/conf/vpn.plist";
+pub const OC_PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "f5", "fortinet", "array"];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Fortinet SSL VPN, openfortivpn ile.
+    #[default]
+    Fortinet,
+    /// OpenConnect: AnyConnect, GlobalProtect, Pulse, F5, Array, Fortinet…
+    Openconnect,
+    /// WireGuard, wg-quick ile.
+    Wireguard,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: Kind,
+    /// Fortinet: ana makine. OpenConnect: sunucu adresi (port/yol içerebilir).
+    /// WireGuard: yalnızca gösterim için, yapılandırmadaki Endpoint.
     pub host: String,
+    #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default)]
     pub username: String,
+    /// Fortinet: SHA-256 özetleri. OpenConnect: pin-sha256:… parmak izleri.
     #[serde(default)]
     pub trusted_certs: Vec<String>,
     #[serde(default)]
     pub realm: String,
     #[serde(default)]
     pub ask_otp: bool,
+    /// OpenConnect protokolü: anyconnect, gp, pulse, nc, f5, fortinet, array.
+    #[serde(default)]
+    pub oc_protocol: String,
+    /// OpenConnect kimlik doğrulama grubu (authgroup).
+    #[serde(default)]
+    pub authgroup: String,
+}
+
+fn default_port() -> u16 {
+    443
 }
 
 pub struct Store {
@@ -54,6 +85,7 @@ impl Store {
     }
 
     pub fn upsert(&mut self, mut p: Profile) -> Result<Profile, String> {
+        normalize(&mut p);
         validate(&p)?;
         if p.id.is_empty() {
             p.id = self.unique_id(&p.name);
@@ -68,7 +100,7 @@ impl Store {
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         self.profiles.retain(|p| p.id != id);
-        let _ = delete_password(id);
+        let _ = delete_secret(id);
         self.save()
     }
 
@@ -84,8 +116,7 @@ impl Store {
     }
 
     /// FortiClient'taki SSL VPN profillerini içeri alır. IPsec profilleri
-    /// openfortivpn desteklemediği için atlanır. Var olan sunucu:port
-    /// çiftleri tekrar eklenmez. Eklenen profil sayısını döner.
+    /// atlanır. Var olan sunucu:port çiftleri tekrar eklenmez.
     pub fn import_forticlient(&mut self) -> Result<usize, String> {
         let value = plist::Value::from_file(FORTICLIENT_PLIST)
             .map_err(|e| format!("FortiClient ayarları okunamadı: {e}"))?;
@@ -128,12 +159,15 @@ impl Store {
             let p = Profile {
                 id: String::new(),
                 name: name.clone(),
+                kind: Kind::Fortinet,
                 host,
                 port,
                 username,
                 trusted_certs: vec![],
                 realm: String::new(),
                 ask_otp: d.get("ShowPasscode").and_then(|x| x.as_signed_integer()) == Some(1),
+                oc_protocol: String::new(),
+                authgroup: String::new(),
             };
             if self.upsert(p).is_ok() {
                 added += 1;
@@ -145,44 +179,154 @@ impl Store {
     }
 }
 
-pub fn validate(p: &Profile) -> Result<(), String> {
-    let name = p.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err("Profil adı 1–64 karakter olmalı".into());
-    }
-    if p.host.is_empty()
-        || p.host.len() > 253
-        || !p
-            .host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
-    {
-        return Err("Sunucu adresi geçersiz".into());
-    }
-    if p.port == 0 {
-        return Err("Port geçersiz".into());
-    }
-    if p.username.is_empty()
-        || p.username.len() > 128
-        || p.username.chars().any(|c| c.is_control())
-        || p.username.trim() != p.username
-    {
-        return Err("Kullanıcı adı geçersiz".into());
-    }
-    for c in &p.trusted_certs {
-        if c.len() != 64 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Sertifika özeti 64 haneli onaltılık olmalı: {c}"));
+/// Türe göre ilgisiz alanları temizler.
+fn normalize(p: &mut Profile) {
+    p.name = p.name.trim().to_string();
+    p.host = p.host.trim().to_string();
+    match p.kind {
+        Kind::Fortinet => {
+            p.oc_protocol.clear();
+            p.authgroup.clear();
+            p.trusted_certs = p
+                .trusted_certs
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+        }
+        Kind::Openconnect => {
+            p.realm.clear();
+            if p.oc_protocol.is_empty() {
+                p.oc_protocol = "anyconnect".into();
+            }
+        }
+        Kind::Wireguard => {
+            p.username.clear();
+            p.realm.clear();
+            p.oc_protocol.clear();
+            p.authgroup.clear();
+            p.trusted_certs.clear();
+            p.ask_otp = false;
         }
     }
-    if !p.realm.is_empty()
-        && !p
-            .realm
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
-    {
-        return Err("Realm geçersiz".into());
+}
+
+fn plain(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control()) && s.trim() == s
+}
+
+pub fn valid_oc_pin(s: &str) -> bool {
+    if let Some(b) = s.strip_prefix("pin-sha256:") {
+        return (43..=44).contains(&b.len())
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c));
+    }
+    let hex = |h: &str, n: usize| h.len() == n && h.bytes().all(|c| c.is_ascii_hexdigit());
+    s.strip_prefix("sha256:").is_some_and(|h| hex(h, 64))
+        || s.strip_prefix("sha1:").is_some_and(|h| hex(h, 40))
+}
+
+pub fn validate(p: &Profile) -> Result<(), String> {
+    if p.name.is_empty() || p.name.len() > 64 {
+        return Err("Profil adı 1–64 karakter olmalı".into());
+    }
+    match p.kind {
+        Kind::Fortinet => {
+            if p.host.is_empty()
+                || p.host.len() > 253
+                || p.host.starts_with('-')
+                || !p
+                    .host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+            {
+                return Err("Sunucu adresi geçersiz".into());
+            }
+            if p.port == 0 {
+                return Err("Port geçersiz".into());
+            }
+            for c in &p.trusted_certs {
+                if c.len() != 64 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("Sertifika özeti 64 haneli onaltılık olmalı: {c}"));
+                }
+            }
+            if !p.realm.is_empty()
+                && !p
+                    .realm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err("Realm geçersiz".into());
+            }
+        }
+        Kind::Openconnect => {
+            let body = p.host.strip_prefix("https://").unwrap_or(&p.host);
+            if body.is_empty()
+                || p.host.len() > 300
+                || body.starts_with(['-', '/'])
+                || !body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:/_~%".contains(&b))
+            {
+                return Err(
+                    "Sunucu adresi geçersiz (ör. vpn.firma.com ya da https://vpn.firma.com/grup)"
+                        .into(),
+                );
+            }
+            if !OC_PROTOCOLS.contains(&p.oc_protocol.as_str()) {
+                return Err("Bilinmeyen OpenConnect protokolü".into());
+            }
+            for c in &p.trusted_certs {
+                if !valid_oc_pin(c) {
+                    return Err(format!(
+                        "Sertifika parmak izi pin-sha256:… biçiminde olmalı: {c}"
+                    ));
+                }
+            }
+            if !p.authgroup.is_empty()
+                && (p.authgroup.starts_with('-')
+                    || p.authgroup.len() > 64
+                    || !p
+                        .authgroup
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b)))
+            {
+                return Err("Grup adı geçersiz".into());
+            }
+        }
+        Kind::Wireguard => return Ok(()),
+    }
+    if !plain(&p.username, 128) {
+        return Err("Kullanıcı adı geçersiz".into());
     }
     Ok(())
+}
+
+/// WireGuard yapılandırmasının ön denetimi. Asıl süzgeç root yardımcısında;
+/// bu yalnızca kullanıcıya erken ve anlaşılır hata vermek için.
+pub fn check_wireguard(conf: &str) -> Result<(), String> {
+    let lower = conf.to_ascii_lowercase();
+    for hook in ["preup", "postup", "predown", "postdown", "saveconfig"] {
+        if lower
+            .lines()
+            .any(|l| l.split('=').next().unwrap_or("").trim().replace(' ', "") == hook)
+        {
+            return Err("PreUp/PostUp/PreDown/PostDown/SaveConfig satırları güvenlik nedeniyle desteklenmiyor; silip tekrar dene".into());
+        }
+    }
+    if !lower.contains("[interface]") || !lower.contains("[peer]") || !lower.contains("privatekey")
+    {
+        return Err("Geçerli bir WireGuard yapılandırması değil: [Interface] (PrivateKey ile) ve [Peer] gerekli".into());
+    }
+    Ok(())
+}
+
+/// Listede göstermek için yapılandırmadaki ilk Endpoint.
+pub fn wireguard_endpoint(conf: &str) -> Option<String> {
+    conf.lines().find_map(|l| {
+        let l = l.split('#').next()?.trim();
+        let (k, v) = l.split_once('=')?;
+        (k.trim().eq_ignore_ascii_case("endpoint")).then(|| v.trim().to_string())
+    })
 }
 
 pub fn slug(name: &str) -> String {
@@ -221,21 +365,48 @@ fn entry(id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, id).map_err(|e| e.to_string())
 }
 
-pub fn set_password(id: &str, pw: &str) -> Result<(), String> {
-    if pw.is_empty() || pw.chars().any(|c| c.is_control()) || pw.trim() != pw {
-        return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
+/// Parola (Fortinet, OpenConnect) ya da WireGuard yapılandırmasının tamamı.
+pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
+    match kind {
+        Kind::Wireguard => check_wireguard(secret)?,
+        _ => {
+            if !plain(secret, 256) {
+                return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
+            }
+        }
     }
-    entry(id)?.set_password(pw).map_err(|e| e.to_string())
+    entry(id)?.set_password(secret).map_err(|e| e.to_string())
 }
 
-pub fn get_password(id: &str) -> Option<String> {
+pub fn get_secret(id: &str) -> Option<String> {
     entry(id).ok()?.get_password().ok()
 }
 
-pub fn has_password(id: &str) -> bool {
-    get_password(id).is_some()
+pub fn has_secret(id: &str) -> bool {
+    get_secret(id).is_some()
 }
 
-pub fn delete_password(id: &str) -> Result<(), String> {
+pub fn delete_secret(id: &str) -> Result<(), String> {
     entry(id)?.delete_credential().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_profiles_still_load() {
+        let json = r#"[{"id":"a","name":"A","host":"1.2.3.4","port":443,"username":"u","trusted_certs":[],"realm":"","ask_otp":false}]"#;
+        let v: Vec<Profile> = serde_json::from_str(json).unwrap();
+        assert_eq!(v[0].kind, Kind::Fortinet);
+    }
+
+    #[test]
+    fn wireguard_hooks_rejected() {
+        let ok = "[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p\nEndpoint = 203.0.113.5:51820\n";
+        assert!(check_wireguard(ok).is_ok());
+        assert_eq!(wireguard_endpoint(ok).as_deref(), Some("203.0.113.5:51820"));
+        assert!(check_wireguard(&ok.replace("Address", "PostUp = id\nAddress")).is_err());
+        assert!(check_wireguard(&ok.replace("Address", "Post Up = id\nAddress")).is_err());
+    }
 }

@@ -110,7 +110,7 @@ pub fn read_table() -> Table {
         if first >= 224 || first == 127 || (net.addr >> 16) == 0xA9FE {
             continue;
         }
-        if iface.starts_with("ppp") {
+        if iface.starts_with("ppp") || iface.starts_with("utun") {
             let v = by_iface.entry(iface.to_string()).or_default();
             if !v.contains(&net) {
                 v.push(net);

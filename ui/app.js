@@ -10,7 +10,19 @@ const STATE_TEXT = {
   error: "Hata",
 };
 
+const KIND_TAG = { fortinet: "SSL", openconnect: "OC", wireguard: "WG" };
+const OC_LABEL = {
+  anyconnect: "AnyConnect", gp: "GlobalProtect", pulse: "Pulse", nc: "Juniper NC",
+  f5: "F5", fortinet: "Fortinet", array: "Array",
+};
+const ENGINE = {
+  fortinet: ["openfortivpn", "brew install openfortivpn"],
+  openconnect: ["openconnect", "brew install openconnect"],
+  wireguard: ["wireguard", "brew install wireguard-tools"],
+};
+
 let profiles = [];
+let setup = null;
 let selected = null; // profil kimliği, ya da "__new__"
 let formFor = undefined; // formun en son hangi profil için doldurulduğu
 
@@ -50,8 +62,10 @@ function renderList() {
   for (const v of profiles) {
     const li = el("li", v.profile.id === selected ? "sel" : "");
     li.append(el("span", "dot " + v.conn.state));
-    li.append(el("span", "name", v.profile.name));
-    const sub = v.conn.state === "connected" && v.conn.ip ? v.conn.ip : `${v.profile.host}:${v.profile.port}`;
+    const name = el("span", "name", v.profile.name);
+    name.append(el("span", "tag", KIND_TAG[v.profile.kind] || "SSL"));
+    li.append(name);
+    const sub = v.conn.state === "connected" && v.conn.ip ? v.conn.ip : hostText(v.profile);
     li.append(el("span", "sub", sub));
     li.onclick = () => select(v.profile.id);
     ul.append(li);
@@ -60,12 +74,41 @@ function renderList() {
   $("count").textContent = n ? `${n} bağlı` : "";
 }
 
+function hostText(p) {
+  if (p.kind === "wireguard") return p.host || "WireGuard";
+  if (p.kind === "openconnect") return p.host;
+  return `${p.host}:${p.port}`;
+}
+
+/** Seçili türe göre alanları göster/gizle. */
+function applyKind() {
+  const f = $("form");
+  const kind = f.kind.value;
+  for (const n of f.querySelectorAll("[data-kinds]")) {
+    n.hidden = !n.dataset.kinds.split(" ").includes(kind);
+  }
+  f.host.required = kind !== "wireguard";
+  f.port.required = kind === "fortinet";
+  f.username.required = kind !== "wireguard";
+}
+
 // ---------- ayrıntı ----------
 
 function fillForm(v) {
   const f = $("form");
-  const p = v ? v.profile : { name: "", host: "", port: 443, username: "", realm: "", ask_otp: false, trusted_certs: [] };
+  const p = v
+    ? v.profile
+    : { name: "", kind: "fortinet", host: "", port: 443, username: "", realm: "", ask_otp: false,
+        trusted_certs: [], oc_protocol: "anyconnect", authgroup: "" };
   f.name.value = p.name;
+  f.kind.value = p.kind || "fortinet";
+  f.kind.disabled = !!v; // tür sonradan değiştirilmez; gizli bilgi biçimi farklı
+  f.oc_protocol.value = p.oc_protocol || "anyconnect";
+  f.authgroup.value = p.authgroup || "";
+  f.wgconf.value = "";
+  f.wgconf.placeholder = v && v.has_password
+    ? "Anahtar Zinciri'nde kayıtlı. Değiştirmek için yapılandırmanın tamamını yapıştır."
+    : f.wgconf.dataset.ph || f.wgconf.placeholder;
   f.host.value = p.host;
   f.port.value = p.port;
   f.username.value = p.username;
@@ -76,6 +119,7 @@ function fillForm(v) {
   f.trusted_certs.value = (p.trusted_certs || []).join("\n");
   $("btn-delete").hidden = !v;
   resetDelete();
+  applyKind();
 }
 
 function fmtDuration(since) {
@@ -113,7 +157,14 @@ function renderDetail() {
 
   const { profile: p, conn: c } = v;
   $("d-name").textContent = p.name;
-  $("d-host").textContent = `${p.host}:${p.port} · ${p.username}`;
+  const kindText = p.kind === "openconnect" ? `OpenConnect · ${OC_LABEL[p.oc_protocol] || p.oc_protocol}`
+    : p.kind === "wireguard" ? "WireGuard" : "Fortinet SSL VPN";
+  $("d-host").textContent = [kindText, hostText(p), p.username].filter(Boolean).join(" · ");
+
+  const eng = ENGINE[p.kind] || ENGINE.fortinet;
+  const engineMissing = setup && setup[eng[0]] === false;
+  $("d-engine").hidden = !engineMissing;
+  $("d-engine").textContent = engineMissing ? `Bu tür için gereken motor kurulu değil. Terminalde: ${eng[1]}` : "";
 
   const pill = $("d-pill");
   pill.hidden = false;
@@ -125,7 +176,7 @@ function renderDetail() {
   const active = c.state === "connected" || c.state === "connecting";
   btn.textContent = active ? "Bağlantıyı kes" : "Bağlan";
   btn.classList.toggle("stop", active);
-  btn.disabled = c.state === "disconnecting";
+  btn.disabled = c.state === "disconnecting" || (!active && engineMissing);
   $("d-otp").hidden = active || c.state === "disconnecting" || !p.ask_otp;
 
   const err = $("d-error");
@@ -188,8 +239,9 @@ async function toggle() {
   } else {
     if (!v.has_password) {
       $("settings").open = true;
-      $("form").password.focus();
-      toast("Önce parolayı girip kaydet.");
+      const wg = v.profile.kind === "wireguard";
+      (wg ? $("form").wgconf : $("form").password).focus();
+      toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet." : "Önce parolayı girip kaydet.");
       return;
     }
     let otp = null;
@@ -220,19 +272,24 @@ async function save(e) {
   e.preventDefault();
   const f = $("form");
   const v = current();
+  const kind = f.kind.value;
   const profile = {
     id: v ? v.profile.id : "",
     name: f.name.value.trim(),
-    host: f.host.value.trim(),
-    port: Number(f.port.value),
+    kind,
+    host: kind === "wireguard" ? (v ? v.profile.host : "") : f.host.value.trim(),
+    port: Number(f.port.value) || 443,
     username: f.username.value.trim(),
     realm: f.realm.value.trim(),
     ask_otp: f.ask_otp.checked,
-    trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim().toLowerCase()).filter(Boolean),
+    oc_protocol: f.oc_protocol.value,
+    authgroup: f.authgroup.value.trim(),
+    // Fortinet özetleri onaltılık; OpenConnect pinleri base64 (büyük/küçük harf önemli).
+    trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim()).filter(Boolean),
   };
-  const password = f.password.value || null;
+  const password = (kind === "wireguard" ? f.wgconf.value : f.password.value) || null;
   if (!v && !password) {
-    toast("Yeni profil için parola gerekli.");
+    toast(kind === "wireguard" ? "WireGuard yapılandırması gerekli." : "Yeni profil için parola gerekli.");
     return;
   }
   const saved = await call("save_profile", { profile, password });
@@ -272,11 +329,12 @@ async function importFC() {
 
 async function checkSetup() {
   const s = await invoke("setup_status");
+  const changed = JSON.stringify(s) !== JSON.stringify(setup);
+  setup = s;
+  if (changed) renderDetail();
   const b = $("setup");
   b.replaceChildren();
-  if (!s.openfortivpn) {
-    b.append(el("span", null, "openfortivpn kurulu değil. Terminalde: brew install openfortivpn"));
-  } else if (s.helper !== "ok") {
+  if (s.helper !== "ok") {
     b.append(
       el("span", null,
         s.helper === "outdated"
@@ -307,6 +365,20 @@ $("form").onsubmit = save;
 $("btn-delete").onclick = del;
 $("btn-import").onclick = importFC;
 $("btn-new").onclick = () => select("__new__");
+$("form").kind.onchange = applyKind;
+$("form").wgconf.dataset.ph = $("form").wgconf.placeholder;
+$("wg-file").onclick = (e) => {
+  e.preventDefault();
+  $("wg-file-input").click();
+};
+$("wg-file-input").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const f = $("form");
+  f.wgconf.value = await file.text();
+  if (!f.name.value) f.name.value = file.name.replace(/\.conf$/i, "");
+  e.target.value = "";
+};
 $("d-otp").addEventListener("keydown", (e) => e.key === "Enter" && toggle());
 
 let pending = null;

@@ -34,6 +34,8 @@ struct ProfileView {
 #[derive(Serialize)]
 struct SetupStatus {
     openfortivpn: bool,
+    openconnect: bool,
+    wireguard: bool,
     helper: &'static str, // "ok" | "missing" | "outdated"
 }
 
@@ -59,7 +61,7 @@ fn list_profiles(app: TState<App>) -> Vec<ProfileView> {
         .iter()
         .map(|p| ProfileView {
             profile: p.clone(),
-            has_password: profiles::has_password(&p.id),
+            has_password: profiles::has_secret(&p.id),
             conn: app.mgr.info(&p.id),
         })
         .collect()
@@ -72,9 +74,20 @@ fn save_profile(
     profile: Profile,
     password: Option<String>,
 ) -> Result<Profile, String> {
+    let mut profile = profile;
+    let secret = password.filter(|p| !p.trim().is_empty());
+    if profile.kind == profiles::Kind::Wireguard {
+        if let Some(conf) = &secret {
+            // Gizli bilgiyi kaydetmeden önce denetle; listede uç noktayı göster.
+            profiles::check_wireguard(conf)?;
+            profile.host = profiles::wireguard_endpoint(conf).unwrap_or_else(|| "WireGuard".into());
+        } else if profile.host.is_empty() {
+            profile.host = "WireGuard".into();
+        }
+    }
     let saved = app.store.lock().unwrap().upsert(profile)?;
-    if let Some(pw) = password.filter(|p| !p.is_empty()) {
-        profiles::set_password(&saved.id, &pw)?;
+    if let Some(sec) = secret {
+        profiles::set_secret(saved.kind, &saved.id, &sec)?;
     }
     refresh_names(&app);
     rebuild_tray(&handle);
@@ -99,7 +112,8 @@ fn connect(app: TState<App>, id: String, otp: Option<String>) -> Result<(), Stri
         .get(&id)
         .cloned()
         .ok_or("Profil bulunamadı")?;
-    let pw = profiles::get_password(&id).ok_or("Bu profil için kayıtlı parola yok")?;
+    let pw =
+        profiles::get_secret(&id).ok_or("Bu profil için kayıtlı parola ya da yapılandırma yok")?;
     app.mgr.connect(&p, &pw, otp.as_deref())
 }
 
@@ -115,7 +129,8 @@ fn get_log(app: TState<App>, id: String) -> Vec<String> {
 
 #[tauri::command]
 fn trust_cert(app: TState<App>, id: String, digest: String) -> Result<(), String> {
-    let digest = digest.to_ascii_lowercase();
+    // Fortinet özetleri küçük harfe çevrilir (normalize); OpenConnect pinleri
+    // base64 olduğu için olduğu gibi kalır.
     {
         let mut store = app.store.lock().unwrap();
         let mut p = store.get(&id).cloned().ok_or("Profil bulunamadı")?;
@@ -138,12 +153,14 @@ fn import_forticlient(app: TState<App>, handle: AppHandle) -> Result<usize, Stri
 
 #[tauri::command]
 fn setup_status() -> SetupStatus {
-    let openfortivpn = [
-        "/opt/homebrew/bin/openfortivpn",
-        "/usr/local/bin/openfortivpn",
-    ]
-    .iter()
-    .any(|p| std::path::Path::new(p).is_file());
+    let has = |name: &str| {
+        ["/opt/homebrew/bin", "/usr/local/bin"]
+            .iter()
+            .any(|d| std::path::Path::new(d).join(name).is_file())
+    };
+    let openfortivpn = has("openfortivpn");
+    let openconnect = has("openconnect");
+    let wireguard = has("wg-quick") && has("wireguard-go") && has("bash");
     let helper = match Command::new("/usr/bin/sudo")
         .args(["-n", vpn::HELPER, "version"])
         .output()
@@ -159,6 +176,8 @@ fn setup_status() -> SetupStatus {
     };
     SetupStatus {
         openfortivpn,
+        openconnect,
+        wireguard,
         helper,
     }
 }
@@ -172,7 +191,9 @@ fn install_helper(handle: AppHandle) -> Result<(), String> {
         .resource_dir()
         .map_err(|e| e.to_string())?
         .join("multigate-helper");
-    if !src.is_file() {
+    // Geliştirme sırasında (cargo tauri dev) paket yok; yalnızca debug
+    // derlemede çalışma dizinindeki yardımcıya düş.
+    if cfg!(debug_assertions) && !src.is_file() {
         src = std::path::PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../target/release/multigate-helper"
@@ -191,13 +212,35 @@ fn install_helper(handle: AppHandle) -> Result<(), String> {
     {
         return Err("Beklenmeyen dosya yolu ya da kullanıcı adı".into());
     }
+    // Kopyalama ile parola istemi arasında paketteki dosya değiştirilmiş
+    // olabilir: root'a ait kopyayı derleme anında gömülen özetle doğrula,
+    // tutmazsa sudoers kuralını hiç yazma.
+    let sha = env!("HELPER_SHA256");
+    let verify = if sha.is_empty() {
+        String::new()
+    } else {
+        // /sbin/sha256 derlenmiş bir araçtır; Perl betiği olan shasum,
+        // devralınan PERL5OPT gibi değişkenlerle root olarak kod yükleyebilirdi.
+        format!(
+            "[ \"$(/sbin/sha256 -q {h})\" = '{sha}' ] || {{ /bin/rm -f {h}; echo 'yardımcı özeti tutmuyor' >&2; exit 1; }}; ",
+            h = vpn::HELPER
+        )
+    };
+    // Ortam temizlenir, her komut tam yoluyla çağrılır. Geçici sudoers dosyası
+    // kullanıcının $TMPDIR'ında değil, yalnızca root'un yazabildiği /var/root'ta
+    // oluşturulur: doğrulama ile kurulum arasında değiştirilemez.
     let script = format!(
-        "set -e; mkdir -p /usr/local/libexec; \
-         install -o root -g wheel -m 755 '{src}' {helper}; \
-         T=$(mktemp); printf '%s ALL=(root) NOPASSWD: {helper}\\n' '{user}' > \"$T\"; \
+        "set -e; unset PERL5OPT PERL5LIB PERL5DB TMPDIR; \
+         export PATH=/usr/bin:/bin:/usr/sbin:/sbin; umask 022; \
+         /bin/mkdir -p /usr/local/libexec; \
+         /usr/bin/install -o root -g wheel -m 755 '{src}' {helper}; \
+         {verify}\
+         T=/private/var/root/.multigate-sudoers.$$; /bin/rm -f \"$T\"; \
+         (umask 077; printf '%s ALL=(root) NOPASSWD: {helper}\\n' '{user}' > \"$T\"); \
          /usr/sbin/visudo -cf \"$T\" >/dev/null; \
-         install -o root -g wheel -m 440 \"$T\" /etc/sudoers.d/multigate-vpn; rm -f \"$T\"",
-        helper = vpn::HELPER
+         /usr/bin/install -o root -g wheel -m 440 \"$T\" /etc/sudoers.d/multigate-vpn; /bin/rm -f \"$T\"",
+        helper = vpn::HELPER,
+        verify = verify,
     );
     let apple = format!(
         "do shell script \"{}\" with administrator privileges with prompt \"MultiGate VPN, VPN yardımcısını kurmak istiyor.\"",
@@ -365,9 +408,9 @@ fn on_menu(handle: &AppHandle, id: &str) {
                     let p = app.store.lock().unwrap().get(pid).cloned();
                     let Some(p) = p else { return };
                     // Parola yoksa, OTP gerekiyorsa ya da sertifika onayı bekliyorsa pencereyi aç.
-                    if p.ask_otp || info.pending_cert.is_some() || !profiles::has_password(pid) {
+                    if p.ask_otp || info.pending_cert.is_some() || !profiles::has_secret(pid) {
                         show_window(handle, Some(pid));
-                    } else if let Some(pw) = profiles::get_password(pid) {
+                    } else if let Some(pw) = profiles::get_secret(pid) {
                         if app.mgr.connect(&p, &pw, None).is_err() {
                             show_window(handle, Some(pid));
                         }
@@ -393,7 +436,11 @@ fn main() {
                 let _ = store.save();
             }
             let mgr = Manager::new();
-            let known: Vec<String> = store.profiles.iter().map(|p| p.id.clone()).collect();
+            let known: Vec<(String, profiles::Kind)> = store
+                .profiles
+                .iter()
+                .map(|p| (p.id.clone(), p.kind))
+                .collect();
             app.manage(App {
                 store: Mutex::new(store),
                 mgr: mgr.clone(),
@@ -415,6 +462,7 @@ fn main() {
                 .build(app)?;
             rebuild_tray(app.handle());
 
+            mgr.watch();
             std::thread::spawn(move || mgr.reconcile(&known));
             Ok(())
         })

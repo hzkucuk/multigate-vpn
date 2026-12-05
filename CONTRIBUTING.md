@@ -5,7 +5,7 @@ Thanks for helping. Bug reports, protocol backends and platform ports are all we
 ## Setup
 
 ```bash
-brew install openfortivpn
+brew install openfortivpn openconnect wireguard-tools   # engines you need
 cargo install tauri-cli --version "^2"
 cargo build --release -p multigate-helper
 cd src-tauri && cargo tauri dev

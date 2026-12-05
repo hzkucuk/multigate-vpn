@@ -6,6 +6,9 @@
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
 - [ ] Per-profile options: DNS servers and search domains, extra routes, a custom `pppd` interface name
 - [ ] Launch at login, and auto-reconnect
+- [ ] OpenConnect: multi-step logins and SAML (`--external-browser`)
+- [ ] WireGuard: show the latest handshake, and import QR codes
+- [ ] Per-tunnel DNS (scoped resolvers) instead of `wg-quick`'s global DNS
 
 ## More VPN protocols
 The connection manager will become a pluggable backend (see [ARCHITECTURE.md](ARCHITECTURE.md#adding-other-vpn-protocols)).
@@ -13,12 +16,12 @@ The connection manager will become a pluggable backend (see [ARCHITECTURE.md](AR
 | Backend | Covers | Engine |
 |---|---|---|
 | Fortinet SSL VPN | FortiGate SSL VPN | openfortivpn ✅ |
+| OpenConnect | Cisco AnyConnect / ASA / FTD, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5, Array | [OpenConnect](https://www.infradead.org/openconnect/) ✅ (0.2) |
+| WireGuard | `.conf` profiles | `wg-quick` + `wireguard-go` ✅ (0.2) |
 | Fortinet IPsec | FortiGate dial-up IPsec (IKEv1/IKEv2 with XAuth) | strongSwan (`charon`) |
-| OpenConnect | Cisco AnyConnect / ASA / FTD, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5, Array, and Fortinet as an alternative engine | [OpenConnect](https://www.infradead.org/openconnect/) |
 | OpenVPN | `.ovpn` profiles | OpenVPN 2.6 |
-| WireGuard | `.conf` profiles | `wireguard-go` + `wg` |
 
-Every backend inherits what the app already does: several simultaneous tunnels, menu bar control, Keychain passwords, and route-conflict detection.
+Every backend gets what the app already does for Fortinet: several simultaneous tunnels, menu bar control, Keychain passwords, and route-conflict detection.
 
 ## Platforms
 - **Linux.** openfortivpn, OpenConnect, OpenVPN and WireGuard all run there natively. The work is replacing `netstat`/`ifconfig` parsing with netlink, storing secrets in the Secret Service API, and handling privilege with polkit.

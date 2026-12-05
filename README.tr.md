@@ -26,7 +26,7 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 
 ## Özellikler
 
-- **Aynı anda birden çok tünel.** Her bağlantı kendi sürecinde ve kendi `ppp` arayüzünde çalışır.
+- **Aynı anda birden çok tünel, farklı protokoller.** Fortinet SSL VPN, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array) ve WireGuard profilleri yan yana açık durabilir. Her biri kendi arayüzünde çalışır.
 - **Menü çubuğu öncelikli.** Bağlanmak ve kesmek menü çubuğundan yapılır. Hangi tünellerin açık olduğunu tik işaretleri, kaç tane açık olduğunu simge gösterir.
 - **Ağ çakışması uyarısı.** Uygulama yönlendirme tablosunu okur ve şu durumlarda uyarır:
   - iki tünel aynı alt ağa yönlendiriyorsa (örneğin iki müşteri de `192.168.1.0/24` kullanıyorsa),
@@ -36,12 +36,17 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **Parolalar macOS Anahtar Zinciri'nde durur.** Profil dosyasına asla yazılmaz.
 - **İlk kullanımda sertifika onayı.** Tanınmayan bir sunucu sertifikasının SHA-256 özeti gösterilir, tek tıkla güvenirsiniz.
 - **FortiToken / tek kullanımlık kod desteği.** Profil başına açılır, bağlanmadan önce kod sorulur.
+- **WireGuard yapılandırmaları güvende.** Yapılandırmayı yapıştırın ya da `.conf` dosyasını açın. Anahtar Zinciri'nde saklanır. Root olarak kabuk komutu çalıştıracak `PreUp`/`PostUp` türü satırlar reddedilir.
 - **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar.
-- **Yeniden başlatmaya dayanıklı.** Uygulama kapanırken açık kalan tüneller, bir sonraki açılışta yeniden bulunur.
+- **Sahipsiz tünel kalmaz.** Uygulama nasıl kapanırsa kapansın (Çık, çökme, zorla çıkma, oturumu kapatma), tünelleri de onunla birlikte iner.
 
 ## Nasıl çalışır?
 
-MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı. Tünelleri **Fortinet FortiGate SSL VPN protokolünü** konuşan, olgun ve açık kaynaklı **[openfortivpn](https://github.com/adrienverge/openfortivpn)** kurar. MultiGate VPN her profil için ayrı bir openfortivpn süreci başlatır, onları izler ve durumlarını yerel bir menüde gösterir.
+MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı. VPN protokollerini kendisi uygulamaz. Kendini kanıtlamış açık kaynak motorları her profil için ayrı ayrı çalıştırır ve durumlarını yerel bir menüde gösterir:
+
+- **Fortinet FortiGate SSL VPN protokolü** için **[openfortivpn](https://github.com/adrienverge/openfortivpn)**
+- Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 ve Array için **[OpenConnect](https://www.infradead.org/openconnect/)**
+- **[WireGuard](https://www.wireguard.com/)** (`wg-quick` ve `wireguard-go`)
 
 ```
  menü çubuğu / pencere (Tauri, HTML)
@@ -50,7 +55,7 @@ MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı
             │ sudo (tek kural, tek dosya)
    multigate-helper (Rust, root)  ── her parametreyi denetler
             │
-   openfortivpn ×N  ──  ppp0, ppp1, …  ──  FortiGate A, B, …
+   openfortivpn / openconnect / wg-quick  ──  ppp0, utun4, utun5 …  ──  ağ geçidi A, B, C …
 ```
 
 Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
@@ -66,17 +71,18 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 | VPN protokolü | Durum |
 |---|---|
 | Fortinet FortiGate **SSL VPN** | ✅ openfortivpn ile |
+| Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | ✅ OpenConnect ile (0.2'de yeni, deneyimlerinizi bekliyoruz) |
+| WireGuard | ✅ wg-quick ile (0.2'de yeni, deneyimlerinizi bekliyoruz) |
 | Fortinet **IPsec** | 🛠 Planlandı |
-| Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) | 🛠 OpenConnect ile planlandı |
 | OpenVPN | 🛠 Planlandı |
-| WireGuard | 🛠 Planlandı |
 
 ## Kurulum (kaynaktan)
 
 Gerekenler: macOS 12+, [Homebrew](https://brew.sh), [Rust](https://rustup.rs) ve Tauri CLI.
 
 ```bash
-brew install openfortivpn
+brew install openfortivpn                    # Fortinet SSL VPN
+brew install openconnect wireguard-tools     # isteğe bağlı: OpenConnect ve WireGuard profilleri
 cargo install tauri-cli --version "^2"
 
 git clone https://github.com/hzkucuk/multigate-vpn.git
@@ -100,7 +106,8 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 - **Split tunnel isteyin.** İki tünelin aynı anda çalışabilmesi için ağ geçitlerinden hiçbiri varsayılan yolu (default route) dağıtmamalı. MultiGate VPN bu durumda uyarır.
 - **Çakışan müşteri ağlarına** iki tünelden aynı anda ulaşılamaz. Uygulama hangi alt ağların çakıştığını gösterir; o adreslere giden trafiği tünellerden yalnızca biri taşıyabilir.
 - **FortiOS 7.6.3 ve sonrası** SSL VPN tünel modunu bırakıp IPsec'e geçiyor. Bu sürümlerdeki ağ geçitleri için planlanan IPsec desteği gerekecek.
-- SAML / SSO ile giriş henüz desteklenmiyor.
+- SAML / SSO ile giriş henüz desteklenmiyor. Parola ve tek bir koddan fazlasını isteyen OpenConnect girişleri de desteklenmiyor.
+- `wg-quick`, WireGuard yapılandırmasındaki `DNS =` satırını bütün ağ servislerine uygular. Başka tüneller de açık olacaksa bu satırı kaldırın.
 
 ## Katkı
 
