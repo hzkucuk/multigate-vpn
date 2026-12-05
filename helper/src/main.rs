@@ -14,7 +14,8 @@
 //!        WireGuard (wg-quick). stdin: yapılandırma dosyasının tamamı.
 //!   multigate-helper ipsec-up   <id> --server S --user U [--ike 1|2] [--dh N] [--pfs on|off]
 //!                                 [--mode aggressive|main] [--localid L]
-//!        Fortinet IPsec (strongSwan). stdin: XAuth/EAP parolası, sonra PSK.
+//!   multigate-helper ipsec-up   <id> --server S --ike 2 --auth psk [--dh N] [--pfs on|off] [--localid L]
+//!        Fortinet IPsec (strongSwan). stdin: XAuth/EAP parolası (yalnız PSK'da boş satır), sonra PSK.
 //!   multigate-helper disconnect <id>
 //!
 //! Bekçi: connect, oc-connect, wg-up ve ipsec-up, tünel açık kaldıkça çalışmayı sürdürür
@@ -438,8 +439,15 @@ fn read_line(stdin: &mut impl BufRead) -> R<String> {
 /// Okuma yalnızca EOF'ta biter: geçersiz UTF-8 ya da aşırı uzun bir satır
 /// iletimi kesmez (kesseydi motor yine kapalı boruya yazıp ölürdü).
 /// Dönen sayaç, biten okuyucu sayısıdır.
-fn relay(child: &mut Child) -> Arc<std::sync::atomic::AtomicUsize> {
-    fn pump(mut r: impl io::Read + Send + 'static, done: Arc<std::sync::atomic::AtomicUsize>) {
+/// Motorun her çıktı satırı için çağrılan isteğe bağlı kanca.
+type LineHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn relay(child: &mut Child, hook: Option<LineHook>) -> Arc<std::sync::atomic::AtomicUsize> {
+    fn pump(
+        mut r: impl io::Read + Send + 'static,
+        done: Arc<std::sync::atomic::AtomicUsize>,
+        hook: Option<LineHook>,
+    ) {
         thread::spawn(move || {
             let mut reader = io::BufReader::new(&mut r);
             let mut buf = Vec::new();
@@ -449,7 +457,11 @@ fn relay(child: &mut Child) -> Arc<std::sync::atomic::AtomicUsize> {
                     Ok(0) => break,
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf);
-                        say!("{}", line.trim_end_matches(['\r', '\n']));
+                        let line = line.trim_end_matches(['\r', '\n']);
+                        say!("{line}");
+                        if let Some(h) = &hook {
+                            h(line);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -460,13 +472,13 @@ fn relay(child: &mut Child) -> Arc<std::sync::atomic::AtomicUsize> {
     }
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     match child.stdout.take() {
-        Some(out) => pump(out, done.clone()),
+        Some(out) => pump(out, done.clone(), hook.clone()),
         None => {
             done.fetch_add(1, Ordering::SeqCst);
         }
     }
     match child.stderr.take() {
-        Some(err) => pump(err, done.clone()),
+        Some(err) => pump(err, done.clone(), hook),
         None => {
             done.fetch_add(1, Ordering::SeqCst);
         }
@@ -487,8 +499,13 @@ fn watch_stdin() -> Arc<AtomicBool> {
 
 /// Tünel sürecini izler: pid dosyasını yazar, bitince temizler. Uygulama
 /// kapanırsa (stdin kapanır) tüneli indirir.
-fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
-    let relayed = relay(&mut child);
+fn supervise(
+    id: &str,
+    mut child: Child,
+    cleanup: Option<PathBuf>,
+    hook: Option<LineHook>,
+) -> R<u8> {
+    let relayed = relay(&mut child, hook);
     let pid = child.id() as i32;
     let _ = fs::write(pid_file(id), format!("{pid}\n"));
     say!("MULTIGATE-PID: {pid}");
@@ -532,6 +549,312 @@ fn supervise(id: &str, mut child: Child, cleanup: Option<PathBuf>) -> R<u8> {
     }
     say!("MULTIGATE-EXIT: {code}");
     Ok(code.clamp(0, 255) as u8)
+}
+
+// ---------- Fortinet rota sabitleme ----------
+//
+// openfortivpn bölünmüş rotaları `route add -net A -netmask M -interface pppN`
+// ile ekler. macOS çekirdeği bu rotanın arayüzünü pppN'in IP adresinden
+// bulur; iki FortiGate aynı tünel IP'sini (ör. varsayılan havuzun ilk adresi)
+// verdiğinde ikinci tünelin rotaları birinci ppp arayüzüne bağlanır ve trafik
+// yanlış ağ geçidine gider. Tünel açılınca bu tünelin eklediği rotalar
+// `-ifp pppN` ile kendi arayüzüne taşınır.
+
+/// Yönlendirme tablosunda ppp arayüzüne bağlı bir IPv4 rotası.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PppRoute {
+    addr: u32,
+    prefix: u8,
+    iface: String,
+}
+
+fn parse_dest(s: &str) -> Option<(u32, u8)> {
+    if s == "default" {
+        return Some((0, 0));
+    }
+    let (a, p) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
+        None => (s, None),
+    };
+    let octets: Vec<u8> = a
+        .split('.')
+        .map(|o| o.parse().ok())
+        .collect::<Option<_>>()?;
+    if octets.is_empty() || octets.len() > 4 {
+        return None;
+    }
+    let addr = (0..4).fold(0u32, |acc, i| {
+        (acc << 8) | *octets.get(i).unwrap_or(&0) as u32
+    });
+    let prefix = p.unwrap_or((octets.len() * 8) as u8);
+    (prefix <= 32).then_some((addr, prefix))
+}
+
+/// `netstat -rn -f inet` çıktısından ppp arayüzlerine bağlı rotalar. Karşı uç
+/// (H) ve arayüze kendiliğinden eklenen kapsamlı (I) rotalar atlanır.
+fn ppp_routes(out: &str) -> Vec<PppRoute> {
+    let mut v = Vec::new();
+    let mut started = false;
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.first() == Some(&"Destination") {
+            started = true;
+            continue;
+        }
+        if !started || cols.len() < 4 {
+            continue;
+        }
+        let (dest, flags, iface) = (cols[0], cols[2], cols[3]);
+        // G: ağ geçidi üzerinden giden rotalar (ör. tam tünelin varsayılan
+        // rotası) taşınmaz; yalnızca openfortivpn'in arayüz rotaları.
+        if flags.contains('H') || flags.contains('I') || flags.contains('G') || !is_ppp(iface) {
+            continue;
+        }
+        if let Some((addr, prefix)) = parse_dest(dest).filter(|(_, p)| *p > 0) {
+            v.push(PppRoute {
+                addr,
+                prefix,
+                iface: iface.to_string(),
+            });
+        }
+    }
+    v
+}
+
+fn is_ppp(s: &str) -> bool {
+    s.strip_prefix("ppp")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `ifconfig` çıktısındaki ppp arayüzleri ve IPv4 adresleri. Adresi
+/// olmayan arayüz de listelenir (boş adresle).
+fn parse_ppp_addrs(out: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<String> = None;
+    for l in out.lines() {
+        if !l.starts_with(['\t', ' ']) {
+            cur = l
+                .split(':')
+                .next()
+                .filter(|n| is_ppp(n))
+                .map(str::to_string);
+            if let Some(c) = &cur {
+                v.push((c.clone(), String::new()));
+            }
+        } else if let (Some(c), Some(rest)) = (&cur, l.trim_start().strip_prefix("inet ")) {
+            let addr = rest.split_whitespace().next().unwrap_or("").to_string();
+            if let Some(e) = v.iter_mut().rev().find(|(n, a)| n == c && a.is_empty()) {
+                e.1 = addr;
+            }
+        }
+    }
+    v
+}
+
+fn ppp_addrs() -> Vec<(String, String)> {
+    let mut cmd = Command::new("/sbin/ifconfig");
+    clean(&mut cmd);
+    match cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+        Ok(o) => parse_ppp_addrs(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Bu tünelin IP'sini taşıyan öbür ppp arayüzleri: rotası yanlışlıkla
+/// oraya düşebilecek olanlar. Yalnızca bunlardan rota taşınır.
+fn same_ip_ifaces(addrs: &[(String, String)], iface: &str) -> Vec<String> {
+    let Some(ip) = addrs
+        .iter()
+        .find(|(n, a)| n == iface && !a.is_empty())
+        .map(|(_, a)| a)
+    else {
+        return Vec::new();
+    };
+    addrs
+        .iter()
+        .filter(|(n, a)| n != iface && a == ip)
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+fn read_ppp_routes() -> Vec<PppRoute> {
+    let mut cmd = Command::new("/usr/sbin/netstat");
+    clean(&mut cmd).args(["-rn", "-f", "inet"]);
+    match cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+        Ok(o) => ppp_routes(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Motor başladıktan sonra eklenen ve aynı IP'li başka bir ppp arayüzüne
+/// düşmüş rotalar.
+fn misplaced(
+    before: &[PppRoute],
+    after: &[PppRoute],
+    iface: &str,
+    suspects: &[String],
+) -> Vec<PppRoute> {
+    after
+        .iter()
+        .filter(|r| r.iface != iface && suspects.contains(&r.iface))
+        .filter(|r| {
+            !before
+                .iter()
+                .any(|b| b.addr == r.addr && b.prefix == r.prefix)
+        })
+        .cloned()
+        .collect()
+}
+
+fn dotted(v: u32) -> String {
+    std::net::Ipv4Addr::from(v).to_string()
+}
+
+fn pin_routes(routes: &[PppRoute], iface: &str) -> usize {
+    let mut moved = 0;
+    for r in routes {
+        let mask = if r.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - r.prefix as u32)
+        };
+        let mut cmd = Command::new("/sbin/route");
+        clean(&mut cmd).args([
+            "-n",
+            "change",
+            "-net",
+            &dotted(r.addr & mask),
+            "-netmask",
+            &dotted(mask),
+            "-interface",
+            iface,
+            "-ifp",
+            iface,
+        ]);
+        let ok = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            moved += 1;
+        } else {
+            say!(
+                "MULTIGATE-INFO: rota {}/{} {iface} arayüzüne taşınamadı",
+                dotted(r.addr),
+                r.prefix
+            );
+        }
+    }
+    moved
+}
+
+/// Bütün Fortinet bağlantılarının paylaştığı kısa süreli kilit: motorun
+/// başlamasından tünelin açılmasına kadar, en çok 45 sn tutulur (en çok 30 sn beklenir).
+fn routes_lock() -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    // "_" profil kimliklerinde geçemez, dolayısıyla hiçbir profilin kilidiyle çakışmaz.
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(Path::new(RUN_DIR).join("_routes.lock"))
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(f);
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// openfortivpn'in kendi bilgi satırı mı? Düzey öneki soyulmuş metni döner.
+/// Sunucudan gelen metinler (ör. sertifika alanları) başka öneklerle ya da
+/// satırın ortasında görünür; tam eşleşme bunları dışarıda bırakır.
+fn info_text(line: &str) -> Option<&str> {
+    Some(line.strip_prefix("INFO:")?.trim())
+}
+
+fn up_iface(line: &str) -> Option<&str> {
+    info_text(line)?
+        .strip_prefix("Interface ")?
+        .strip_suffix(" is UP.")
+        .filter(|n| is_ppp(n))
+}
+
+/// openfortivpn çıktısını izleyip tünel açılınca rotaları sabitleyen kanca.
+///
+/// Motorun çıktısında sunucudan gelen metinler de bulunabilir; kötü niyetli
+/// bir ağ geçidi sahte satır üretmeye çalışabilir. Bu yüzden: yalnızca tam
+/// eşleşen INFO satırları sayılır; kanca bir kez ve en çok 45 saniye
+/// çalışır; arayüz motor başlamadan önce var olmamalıdır; yalnızca bu
+/// tünelle aynı IP'yi taşıyan arayüzlerdeki rotalar taşınır; paylaşılan
+/// kilit alınamadıysa hiçbir rota taşınmaz.
+fn route_pinner() -> LineHook {
+    use std::sync::Mutex;
+    struct St {
+        lock: Option<fs::File>,
+        before: Vec<PppRoute>,
+        old_ifaces: Vec<String>,
+        iface: Option<String>,
+        done: bool,
+    }
+    let lock = routes_lock();
+    if lock.is_none() {
+        say!("MULTIGATE-INFO: rota kilidi alınamadı, rotalar sabitlenmeyecek");
+    }
+    let st = Arc::new(Mutex::new(St {
+        done: lock.is_none(),
+        lock,
+        before: read_ppp_routes(),
+        old_ifaces: ppp_addrs().into_iter().map(|(n, _)| n).collect(),
+        iface: None,
+    }));
+    {
+        // Motor 45 sn içinde açılmazsa kilit bırakılır, kanca kapanır.
+        let st = st.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(45));
+            if let Ok(mut st) = st.lock() {
+                st.done = true;
+                st.lock = None;
+            }
+        });
+    }
+    Arc::new(move |line: &str| {
+        let Ok(mut st) = st.lock() else { return };
+        if st.done {
+            return;
+        }
+        if line.starts_with("ERROR") {
+            st.done = true;
+            st.lock = None;
+        } else if let Some(name) = up_iface(line) {
+            // İlk geçerli satır kazanır; motor başlamadan var olan arayüz bizim değildir.
+            if st.iface.is_none() && !st.old_ifaces.iter().any(|o| o == name) {
+                st.iface = Some(name.to_string());
+            }
+        } else if info_text(line) == Some("Tunnel is up and running.") {
+            if let Some(iface) = st.iface.clone() {
+                let suspects = same_ip_ifaces(&ppp_addrs(), &iface);
+                if !suspects.is_empty() {
+                    let wrong = misplaced(&st.before, &read_ppp_routes(), &iface, &suspects);
+                    if !wrong.is_empty() {
+                        let n = pin_routes(&wrong, &iface);
+                        say!("MULTIGATE-INFO: {n} rota {iface} arayüzüne sabitlendi");
+                    }
+                }
+            }
+            st.done = true;
+            st.lock = None;
+        }
+    })
 }
 
 // ---------- komutlar ----------
@@ -627,6 +950,12 @@ fn connect_fortinet(args: &[String]) -> R<u8> {
     let _lock = lock_id(&id)?;
     ensure_not_running(&id)?;
 
+    // Rotaları doğru pppN'e sabitleyecek kanca. Anlık görüntü motor
+    // başlamadan alınır; kilit, aynı anda açılan iki Fortinet tünelinin
+    // rotalarının birbirine karışmasını önler. Kilit beklenirken parola
+    // dosyası henüz diskte olmasın diye bu adım dosyadan önce gelir.
+    let pinner = route_pinner();
+
     // Parola komut satırında görünmesin diye root'a ait, 0600 bir dosyaya
     // yazılır ve openfortivpn okuduktan hemen sonra silinir.
     let conf = Path::new(RUN_DIR).join(format!("{id}.ofv"));
@@ -661,7 +990,7 @@ fn connect_fortinet(args: &[String]) -> R<u8> {
         .stderr(Stdio::piped())
         .spawn()
     {
-        Ok(child) => supervise(&id, child, Some(conf)),
+        Ok(child) => supervise(&id, child, Some(conf), Some(pinner)),
         Err(e) => {
             let _ = fs::remove_file(&conf);
             Err(format!("openfortivpn başlatılamadı: {e}"))
@@ -736,7 +1065,7 @@ fn connect_openconnect(args: &[String]) -> R<u8> {
             let _ = writeln!(si, "{otp}");
         }
     }
-    supervise(&id, child, None)
+    supervise(&id, child, None, None)
 }
 
 fn wg_up(args: &[String]) -> R<u8> {
@@ -885,6 +1214,93 @@ fn disconnect(args: &[String]) -> R<u8> {
 mod tests {
     use super::*;
 
+    const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.0.2.1          UGScg                 en0\ndefault            link#32            UCSIg                ppp0\n10.0.0.2/32        link#32            USc                  ppp0\n10.20/16           link#33            USc                  ppp1\n0/1                169.254.2.1        UGSc                 ppp1\n192.168.50         link#32            USc                  ppp0\n169.254.2.1        10.212.134.200     UH                   ppp0\n172.16.0/24        link#40            UCS                  utun4\n";
+
+    #[test]
+    fn ppp_routes_are_parsed() {
+        let r = ppp_routes(NETSTAT);
+        assert_eq!(
+            r,
+            vec![
+                PppRoute {
+                    addr: 0x0A00_0002,
+                    prefix: 32,
+                    iface: "ppp0".into()
+                },
+                PppRoute {
+                    addr: 0x0A14_0000,
+                    prefix: 16,
+                    iface: "ppp1".into()
+                },
+                PppRoute {
+                    addr: 0xC0A8_3200,
+                    prefix: 24,
+                    iface: "ppp0".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn only_new_routes_on_the_wrong_iface_are_moved() {
+        let before = ppp_routes(NETSTAT);
+        let mut after = before.clone();
+        after.push(PppRoute {
+            addr: 0x0A1E_0000,
+            prefix: 24,
+            iface: "ppp0".into(),
+        });
+        after.push(PppRoute {
+            addr: 0x0A28_0000,
+            prefix: 24,
+            iface: "ppp1".into(),
+        });
+        let wrong = misplaced(&before, &after, "ppp1", &["ppp0".to_string()]);
+        assert!(misplaced(&before, &after, "ppp1", &[]).is_empty());
+        assert_eq!(
+            wrong,
+            vec![PppRoute {
+                addr: 0x0A1E_0000,
+                prefix: 24,
+                iface: "ppp0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn only_exact_info_lines_count() {
+        assert_eq!(up_iface("INFO:   Interface ppp1 is UP."), Some("ppp1"));
+        assert_eq!(up_iface("ERROR:      CN=x Interface ppp0 is UP."), None);
+        assert_eq!(
+            up_iface("INFO:   Found dns suffix x Interface ppp0 is UP."),
+            None
+        );
+        assert_eq!(
+            info_text("INFO:   Tunnel is up and running."),
+            Some("Tunnel is up and running.")
+        );
+        assert_ne!(
+            info_text("ERROR:  Tunnel is up and running."),
+            Some("Tunnel is up and running.")
+        );
+    }
+
+    #[test]
+    fn suspects_share_the_tunnel_ip() {
+        let out = "lo0: flags=8049<UP> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nppp0: flags=8051<UP> mtu 1354\n\tinet 10.212.134.200 --> 169.254.2.1 netmask 0xff000000\nppp1: flags=8051<UP> mtu 1354\n\tinet 10.212.134.200 --> 169.254.2.1 netmask 0xff000000\nppp2: flags=8051<UP> mtu 1354\n\tinet 10.212.135.200 --> 169.254.2.1 netmask 0xff000000\n";
+        let a = parse_ppp_addrs(out);
+        assert_eq!(a.len(), 3);
+        assert_eq!(same_ip_ifaces(&a, "ppp1"), vec!["ppp0".to_string()]);
+        assert!(same_ip_ifaces(&a, "ppp2").is_empty());
+        assert!(same_ip_ifaces(&a, "ppp9").is_empty());
+    }
+
+    #[test]
+    fn ppp_names_are_strict() {
+        assert!(is_ppp("ppp0") && is_ppp("ppp12"));
+        assert!(!is_ppp("ppp") && !is_ppp("ppp0;x") && !is_ppp("utun3") && !is_ppp("ppp12345"));
+    }
+
     const WG: &str = "[Interface]\nPrivateKey = aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd28=\nAddress = 10.8.0.2/24\nDNS = 1.1.1.1\n\n[Peer]\n# yorum\nPublicKey = d29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGU=\nAllowedIPs = 10.8.0.0/24, 192.168.50.0/24\nEndpoint = vpn.example.com:51820\nPersistentKeepalive = 25\n";
 
     #[test]
@@ -950,7 +1366,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let done = relay(&mut child);
+        let done = relay(&mut child, None);
         assert!(child.wait().unwrap().success());
         let deadline = Instant::now() + Duration::from_secs(5);
         while done.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {

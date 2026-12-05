@@ -556,17 +556,80 @@ fn dh_name(g: &str) -> Option<&'static str> {
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub server: String,
-    pub user: String,
+    /// XAuth/EAP kullanıcısı. IKEv2'de yalnız PSK ile kimlik doğrulanırken yok.
+    pub user: Option<String>,
     pub ike: u8,
     pub dh: &'static str,
     pub pfs: bool,
     pub aggressive: bool,
     pub local_id: Option<String>,
+    /// Tünelden geçecek ağlar (remote_ts). Boşsa 0.0.0.0/0 istenir ve ağ
+    /// geçidi daraltır.
+    pub nets: Vec<String>,
+}
+
+/// En çok bu kadar `--net`.
+const MAX_NETS: usize = 16;
+
+/// Sıkı IPv4 CIDR: dört sekizli, önek 1-32, ana makine bitleri sıfır.
+/// Biçim yeniden kurulur; charon'a yalnızca sayılardan üretilmiş metin gider.
+fn canonical_net(s: &str) -> Option<String> {
+    let (a, p) = s.split_once('/')?;
+    let ip: Ipv4Addr = a.parse().ok()?;
+    if a.split('.').any(|o| o.len() > 1 && o.starts_with('0')) {
+        return None;
+    }
+    let p: u8 = p.parse().ok().filter(|p| (1..=32).contains(p))?;
+    if p.to_string().len() != s.len() - a.len() - 1 {
+        return None;
+    }
+    let mask = u32::MAX << (32 - p as u32);
+    let v = u32::from(ip);
+    // 0/8, geri döngü, link-local, çoklu yayın ve ayrılmış bloklara değen ağlar tünelden geçmez.
+    let reserved = [
+        (0x0000_0000u32, 8u8),
+        (0x7F00_0000, 8),
+        (0xA9FE_0000, 16),
+        (0xE000_0000, 3),
+    ];
+    if reserved.iter().any(|(b, bp)| net_overlaps(v, p, *b, *bp)) {
+        return None;
+    }
+    (v & !mask == 0).then(|| format!("{ip}/{p}"))
+}
+
+fn net_overlaps(a: u32, ap: u8, b: u32, bp: u8) -> bool {
+    let p = ap.min(bp);
+    let m = if p == 0 {
+        0
+    } else {
+        u32::MAX << (32 - p as u32)
+    };
+    a & m == b & m
+}
+
+/// Ağ geçidinin kendi adresini kapsayan bir ağ, IKE/ESP trafiğini tünele çekerdi.
+fn covers(nets: &[String], ip: &str) -> Option<String> {
+    let ip = u32::from(ip.parse::<Ipv4Addr>().ok()?);
+    nets.iter()
+        .find(|n| {
+            n.split_once('/')
+                .and_then(|(a, p)| {
+                    Some((
+                        u32::from(a.parse::<Ipv4Addr>().ok()?),
+                        p.parse::<u8>().ok()?,
+                    ))
+                })
+                .is_some_and(|(a, p)| net_overlaps(a, p, ip, 32))
+        })
+        .cloned()
 }
 
 pub fn parse_opts(args: &[String]) -> R<Opts> {
     let (mut server, mut user, mut local_id) = (None, None, None);
     let (mut ike, mut dh, mut pfs, mut aggressive) = (1u8, "modp1536", true, true);
+    let mut psk_only = false;
+    let mut nets: Vec<String> = Vec::new();
     for (flag, val) in parse_flags(args)? {
         match flag.as_str() {
             // IPsec'te port yok: ana makine adı ya da IPv4.
@@ -577,17 +640,40 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
             "--dh" if dh_name(&val).is_some() => dh = dh_name(&val).unwrap_or("modp1536"),
             "--pfs" if val == "on" || val == "off" => pfs = val == "on",
             "--mode" if val == "aggressive" || val == "main" => aggressive = val == "aggressive",
+            // psk: yalnız ön paylaşımlı anahtar (IKEv2). eap: PSK + EAP-MSCHAPv2.
+            "--auth" if val == "psk" || val == "eap" => psk_only = val == "psk",
+            "--net" if nets.len() < MAX_NETS && canonical_net(&val).is_some() => {
+                let n = canonical_net(&val).unwrap_or_default();
+                if !nets.contains(&n) {
+                    nets.push(n);
+                }
+            }
             _ => return Err(format!("geçersiz seçenek ya da değer: {flag}")),
         }
     }
+    // strongSwan, IKEv1'de yalnızca ilk seçiciyi kullanır; öbür ağlar sessizce açıkta kalırdı.
+    if ike == 1 && nets.len() > 1 {
+        return Err("IKEv1'de yalnızca bir --net verilebilir".into());
+    }
+    if psk_only {
+        if ike != 2 {
+            return Err("--auth psk yalnızca --ike 2 ile kullanılabilir".into());
+        }
+        if user.is_some() {
+            return Err("--auth psk ile --user verilmez".into());
+        }
+    } else if user.is_none() {
+        return Err("--user eksik".into());
+    }
     Ok(Opts {
         server: server.ok_or("--server eksik")?,
-        user: user.ok_or("--user eksik")?,
+        user,
         ike,
         dh,
         pfs,
         aggressive,
         local_id,
+        nets,
     })
 }
 
@@ -620,30 +706,50 @@ pub fn resolve(server: &str) -> R<String> {
 
 /// charon'a yüklenecek bağlantı tanımı.
 pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
-    let ike: Vec<String> = [
-        "aes128-sha1",
-        "aes256-sha256",
-        "aes256-sha1",
-        "aes128-sha256",
-    ]
-    .iter()
-    .map(|p| format!("{p}-{}", o.dh))
-    .collect();
-    let esp: Vec<String> = [
-        "aes128-sha1",
-        "aes256-sha1",
-        "aes256-sha256",
-        "aes128-sha256",
-    ]
-    .iter()
-    .map(|p| {
-        if o.pfs {
-            format!("{p}-{}", o.dh)
-        } else {
-            p.to_string()
-        }
-    })
-    .collect();
+    // IKEv1 listesi gerçek ağ geçitlerinde denendi; değiştirilmez. IKEv2'de
+    // IKE için önce AES-GCM (hızlı, IKEv1'de yok), SHA-1 yok. ESP'de GCM
+    // önerilmez: macOS çekirdeğine (PF_KEY) kurulabildiği henüz doğrulanmadı.
+    let ike_list: &[&str] = if o.ike == 1 {
+        &[
+            "aes128-sha1",
+            "aes256-sha256",
+            "aes256-sha1",
+            "aes128-sha256",
+        ]
+    } else {
+        &[
+            "aes128gcm16-prfsha256",
+            "aes256gcm16-prfsha384",
+            "aes128-sha256",
+            "aes256-sha256",
+        ]
+    };
+    let esp_list: &[&str] = if o.ike == 1 {
+        &[
+            "aes128-sha1",
+            "aes256-sha1",
+            "aes256-sha256",
+            "aes128-sha256",
+        ]
+    } else {
+        &[
+            "aes128-sha256",
+            "aes256-sha256",
+            "aes128-sha1",
+            "aes256-sha1",
+        ]
+    };
+    let ike: Vec<String> = ike_list.iter().map(|p| format!("{p}-{}", o.dh)).collect();
+    let esp: Vec<String> = esp_list
+        .iter()
+        .map(|p| {
+            if o.pfs {
+                format!("{p}-{}", o.dh)
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
 
     let mut conn = Msg::default()
         .kv("version", o.ike.to_string())
@@ -651,10 +757,10 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
         .list("vips", &["0.0.0.0".to_string()])
         .list("proposals", &ike)
         .kv("dpd_delay", "20s")
-        .kv("rekey_time", "23h")
         .kv("fragmentation", "yes")
         .kv("send_certreq", "no");
     if o.ike == 1 {
+        conn = conn.kv("rekey_time", "23h");
         let mut psk = Msg::default().kv("auth", "psk");
         if let Some(l) = &o.local_id {
             psk = psk.kv("id", format!("fqdn:{l}"));
@@ -664,24 +770,47 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
             .sec("local-1", psk)
             .sec(
                 "local-2",
-                Msg::default()
-                    .kv("auth", "xauth")
-                    .kv("xauth_id", format!("fqdn:{}", o.user)),
+                Msg::default().kv("auth", "xauth").kv(
+                    "xauth_id",
+                    format!("fqdn:{}", o.user.as_deref().unwrap_or("")),
+                ),
             );
     } else {
-        let mut eap = Msg::default()
-            .kv("auth", "eap-mschapv2")
-            .kv("eap_id", format!("fqdn:{}", o.user));
+        let mut local = match &o.user {
+            Some(u) => Msg::default()
+                .kv("auth", "eap-mschapv2")
+                .kv("eap_id", format!("fqdn:{u}")),
+            None => Msg::default().kv("auth", "psk"),
+        };
         if let Some(l) = &o.local_id {
-            eap = eap.kv("id", format!("fqdn:{l}"));
+            local = local.kv("id", format!("fqdn:{l}"));
         }
-        conn = conn.kv("mobike", "no").sec("local-1", eap);
+        // Yeniden anahtarlamayı hep istemci, ağ geçidinin ömründen (FortiGate
+        // varsayılanı IKE 24 sa, ESP 12 sa) önce başlatır: iki uç aynı anda
+        // başlatıp çakışmaz. reauth yok: parola yeniden sorulmaz, IP değişmez.
+        conn = conn
+            .kv("mobike", "no")
+            .kv("encap", "yes")
+            .kv("rekey_time", "18h")
+            .kv("rand_time", "1h")
+            .kv("reauth_time", "0")
+            .sec("local-1", local);
     }
-    let child = Msg::default()
-        .list("remote_ts", &["0.0.0.0/0".to_string()])
+    let mut child = Msg::default()
+        .list(
+            "remote_ts",
+            &if o.nets.is_empty() {
+                vec!["0.0.0.0/0".to_string()]
+            } else {
+                o.nets.clone()
+            },
+        )
         .list("esp_proposals", &esp)
         .kv("dpd_action", "clear")
         .kv("start_action", "none");
+    if o.ike == 2 {
+        child = child.kv("rekey_time", "8h").kv("rand_time", "1h");
+    }
     conn = conn
         // Karşı tarafın kimliği bağlanılan IP'ye sabit: başka bir kimlik
         // gönderen sunucuya bu profilin gizli bilgileri sunulmaz.
@@ -706,14 +835,16 @@ fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &st
             .kv("data", psk)
             .list("owners", &owners),
     ))?;
-    ok(v.simple(
-        "load-shared",
-        Msg::default()
-            .kv("id", format!("{id}-user"))
-            .kv("type", if o.ike == 1 { "xauth" } else { "eap" })
-            .kv("data", password)
-            .list("owners", &owners),
-    ))?;
+    if o.user.is_some() {
+        ok(v.simple(
+            "load-shared",
+            Msg::default()
+                .kv("id", format!("{id}-user"))
+                .kv("type", if o.ike == 1 { "xauth" } else { "eap" })
+                .kv("data", password)
+                .list("owners", &owners),
+        ))?;
+    }
     ok(v.simple("load-conn", conn_msg(id, o, remote)))?;
     Ok(())
 }
@@ -808,14 +939,18 @@ fn catch_signals() {
 pub fn up(args: &[String]) -> R<u8> {
     let id = take_id(args)?;
     let o = parse_opts(&args[1..])?;
-    // stdin: XAuth/EAP parolası, sonra ön paylaşımlı anahtar.
+    // stdin: XAuth/EAP parolası, sonra ön paylaşımlı anahtar. Yalnız PSK
+    // kipinde ilk satır boş gelir.
     let (password, psk) = {
         let mut stdin = io::stdin().lock();
         (read_line(&mut stdin)?, read_line(&mut stdin)?)
     };
     input_done();
-    if !valid_value(&password, 256) {
+    if o.user.is_some() && !valid_value(&password, 256) {
         return Err("parola boş ya da geçersiz karakter içeriyor".into());
+    }
+    if o.user.is_none() && !password.is_empty() {
+        return Err("yalnız PSK kipinde parola verilmez".into());
     }
     if !valid_value(&psk, 256) {
         return Err("ön paylaşımlı anahtar boş ya da geçersiz karakter içeriyor".into());
@@ -828,6 +963,11 @@ pub fn up(args: &[String]) -> R<u8> {
         return Err("bu profil zaten bağlı".into());
     }
     let remote = resolve(&o.server)?;
+    if let Some(n) = covers(&o.nets, &remote) {
+        return Err(format!(
+            "{n} ağ geçidinin kendi adresini ({remote}) kapsıyor"
+        ));
+    }
     catch_signals();
 
     // Yükleme başarısız olursa (hangi adımda olursa olsun) charon boşta kalmasın.
@@ -1044,6 +1184,152 @@ mod tests {
             let mut a = s(&["--server", "vpn.example.com", "--user", "ali"]);
             a.extend(s(&bad));
             assert!(parse_opts(&a).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn split_nets_are_strict_cidrs() {
+        assert_eq!(
+            canonical_net("192.0.2.0/24").as_deref(),
+            Some("192.0.2.0/24")
+        );
+        assert_eq!(canonical_net("10.0.0.7/32").as_deref(), Some("10.0.0.7/32"));
+        for bad in [
+            "192.0.2.1/24",
+            "192.0.2.0/0",
+            "192.0.2.0/33",
+            "192.0.2.0",
+            "192.0.2.0/024",
+            "192.000.2.0/24",
+            "%any/24",
+            "0.0.0.0/0",
+            "192.0.2.0/24,10.0.0.0/8",
+            "-1.0.0.0/8",
+            "::1/128",
+            " 192.0.2.0/24",
+            "127.0.0.0/8",
+            "169.254.1.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+            "0.0.0.0/8",
+            "0.0.0.0/1",
+        ] {
+            assert_eq!(canonical_net(bad), None, "{bad}");
+        }
+        let o = parse_opts(&s(&[
+            "--server",
+            "203.0.113.7",
+            "--user",
+            "ali",
+            "--ike",
+            "2",
+            "--net",
+            "192.0.2.0/24",
+            "--net",
+            "198.51.100.0/25",
+        ]))
+        .unwrap();
+        let m = conn_msg("acme", &o, "203.0.113.7");
+        let Some(V::M(c)) = m.get("acme") else {
+            panic!()
+        };
+        let Some(V::M(ch)) = c.get("children").and_then(|x| match x {
+            V::M(m) => m.get("acme"),
+            _ => None,
+        }) else {
+            panic!()
+        };
+        assert_eq!(
+            ch.strs("remote_ts"),
+            vec!["192.0.2.0/24", "198.51.100.0/25"]
+        );
+        let mut many = s(&["--server", "203.0.113.7", "--user", "ali", "--ike", "2"]);
+        for i in 0..17 {
+            many.extend(s(&["--net", &format!("10.{i}.0.0/16")]));
+        }
+        assert!(parse_opts(&many).is_err());
+        // IKEv1'de tek ağ.
+        assert!(parse_opts(&s(&[
+            "--server",
+            "203.0.113.7",
+            "--user",
+            "ali",
+            "--ike",
+            "1",
+            "--net",
+            "192.0.2.0/24",
+            "--net",
+            "198.51.100.0/25",
+        ]))
+        .is_err());
+        assert_eq!(
+            covers(&o.nets, "192.0.2.9").as_deref(),
+            Some("192.0.2.0/24")
+        );
+        assert_eq!(covers(&o.nets, "203.0.113.7"), None);
+    }
+
+    #[test]
+    fn ikev2_psk_only() {
+        let o = parse_opts(&s(&[
+            "--server",
+            "203.0.113.7",
+            "--ike",
+            "2",
+            "--auth",
+            "psk",
+            "--dh",
+            "14",
+        ]))
+        .unwrap();
+        assert_eq!(o.user, None);
+        let m = conn_msg("acme", &o, "203.0.113.7");
+        let Some(V::M(c)) = m.get("acme") else {
+            panic!()
+        };
+        let Some(V::M(l1)) = c.get("local-1") else {
+            panic!()
+        };
+        assert_eq!(l1.str("auth").as_deref(), Some("psk"));
+        assert_eq!(l1.str("eap_id"), None);
+        assert!(c.get("local-2").is_none());
+        assert_eq!(
+            c.strs("proposals").first().map(String::as_str),
+            Some("aes128gcm16-prfsha256-modp2048")
+        );
+        assert!(c
+            .strs("proposals")
+            .iter()
+            .all(|p| p.ends_with("-modp2048") && !p.contains("sha1")));
+        assert_eq!(c.str("reauth_time").as_deref(), Some("0"));
+        let Some(V::M(ch)) = c.get("children").and_then(|x| match x {
+            V::M(m) => m.get("acme"),
+            _ => None,
+        }) else {
+            panic!()
+        };
+        // ESP'de GCM yok (macOS çekirdeğinde doğrulanmadı), PFS grubu IKE ile aynı.
+        assert!(ch
+            .strs("esp_proposals")
+            .iter()
+            .all(|p| !p.contains("gcm") && p.ends_with("-modp2048")));
+        // PSK yalnız IKEv2'de, kullanıcı adıyla birlikte verilmez; EAP kullanıcı ister.
+        for bad in [
+            &["--server", "203.0.113.7", "--auth", "psk"][..],
+            &[
+                "--server",
+                "203.0.113.7",
+                "--ike",
+                "2",
+                "--auth",
+                "psk",
+                "--user",
+                "ali",
+            ],
+            &["--server", "203.0.113.7", "--ike", "2", "--auth", "eap"],
+            &["--server", "203.0.113.7", "--ike", "2", "--auth", "cert"],
+        ] {
+            assert!(parse_opts(&s(bad)).is_err(), "{bad:?}");
         }
     }
 

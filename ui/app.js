@@ -90,7 +90,12 @@ function applyKind() {
   }
   f.host.required = kind !== "wireguard";
   f.port.required = kind === "fortinet";
-  f.username.required = kind !== "wireguard";
+  // IKEv2 yalnız PSK: kullanıcı adı ve parola yok.
+  const pskOnly = kind === "ipsec" && f.ike_version.value === "2psk";
+  f.username.required = kind !== "wireguard" && !pskOnly;
+  for (const n of f.querySelectorAll("[data-user]")) {
+    if (pskOnly) n.hidden = true;
+  }
   // Agresif/ana mod yalnızca IKEv1'de anlamlı.
   for (const n of f.querySelectorAll("[data-ike]")) {
     if (kind === "ipsec") n.hidden = n.dataset.ike !== f.ike_version.value;
@@ -122,11 +127,12 @@ function fillForm(v) {
   f.password.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "Parola";
   f.psk.value = "";
   f.psk.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "FortiGate'teki ön paylaşımlı anahtar";
-  f.ike_version.value = String(p.ike_version || 1);
+  f.ike_version.value = p.ike_version === 2 && p.psk_only ? "2psk" : String(p.ike_version || 1);
   f.dh_group.value = String(p.dh_group || 5);
   f.pfs.checked = p.pfs !== false;
   f.aggressive.checked = p.aggressive !== false;
   f.local_id.value = p.local_id || "";
+  f.split_nets.value = (p.split_nets || []).join("\n");
   f.realm.value = p.realm || "";
   f.ask_otp.checked = !!p.ask_otp;
   f.trusted_certs.value = (p.trusted_certs || []).join("\n");
@@ -172,7 +178,7 @@ function renderDetail() {
   $("d-name").textContent = p.name;
   const kindText = p.kind === "openconnect" ? `OpenConnect · ${OC_LABEL[p.oc_protocol] || p.oc_protocol}`
     : p.kind === "wireguard" ? "WireGuard"
-    : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}` : "Fortinet SSL VPN";
+    : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}${p.psk_only ? " · yalnız PSK" : ""}` : "Fortinet SSL VPN";
   $("d-host").textContent = [kindText, hostText(p), p.username].filter(Boolean).join(" · ");
 
   const eng = ENGINE[p.kind] || ENGINE.fortinet;
@@ -301,22 +307,24 @@ async function save(e) {
     ask_otp: f.ask_otp.checked,
     oc_protocol: f.oc_protocol.value,
     authgroup: f.authgroup.value.trim(),
-    ike_version: Number(f.ike_version.value),
+    ike_version: f.ike_version.value === "1" ? 1 : 2,
+    psk_only: kind === "ipsec" && f.ike_version.value === "2psk",
     dh_group: Number(f.dh_group.value),
     pfs: f.pfs.checked,
     aggressive: f.aggressive.checked,
     local_id: f.local_id.value.trim(),
+    split_nets: kind === "ipsec" ? f.split_nets.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
     // Fortinet özetleri onaltılık; OpenConnect pinleri base64 (büyük/küçük harf önemli).
     trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim()).filter(Boolean),
   };
   const password = (kind === "wireguard" ? f.wgconf.value : f.password.value) || null;
   const psk = kind === "ipsec" ? f.psk.value || null : null;
-  if (!v && !password) {
+  if (!v && !password && !profile.psk_only) {
     toast(kind === "wireguard" ? "WireGuard yapılandırması gerekli." : "Yeni profil için parola gerekli.");
     return;
   }
-  if (kind === "ipsec" && (!v || !v.has_password) && (!password || !psk)) {
-    toast("IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli.");
+  if (kind === "ipsec" && (!v || !v.has_password) && (!psk || (!password && !profile.psk_only))) {
+    toast(profile.psk_only ? "IPsec için ön paylaşımlı anahtar gerekli." : "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli.");
     return;
   }
   const saved = await call("save_profile", { profile, password, psk });

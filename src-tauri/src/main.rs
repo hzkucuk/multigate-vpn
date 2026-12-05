@@ -94,11 +94,23 @@ async fn save_profile(
             };
             let old = old.as_deref().and_then(profiles::split_ipsec);
             let psk = psk.as_deref().or(old.map(|o| o.0));
-            let pw = secret.as_deref().or(old.map(|o| o.1));
-            let (Some(psk), Some(pw)) = (psk, pw) else {
-                return Err("IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli".into());
+            let psk_only = profile.psk_only && profile.ike_version == 2;
+            let pw = if psk_only {
+                Some("")
+            } else {
+                secret
+                    .as_deref()
+                    .or(old.map(|o| o.1))
+                    .filter(|p| !p.is_empty())
             };
-            secret = Some(profiles::ipsec_secret(psk, pw)?);
+            let (Some(psk), Some(pw)) = (psk, pw) else {
+                return Err(if psk_only {
+                    "IPsec için ön paylaşımlı anahtar gerekli".into()
+                } else {
+                    "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli".into()
+                });
+            };
+            secret = Some(profiles::ipsec_secret(psk, pw, psk_only)?);
         }
     }
     if profile.kind == profiles::Kind::Wireguard {
@@ -201,7 +213,16 @@ async fn setup_status() -> Result<SetupStatus, String> {
         .output()
     {
         Ok(o) if o.status.success() => {
-            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") {
+            // Sürüm aynı olsa da içerik farklıysa (aynı sürümle yeniden derlenmiş
+            // yardımcı) güncelleme gerekir: kurulu kopyanın özeti, pakete giren
+            // yardımcının derleme anında gömülen özetiyle karşılaştırılır.
+            let sha = env!("HELPER_SHA256");
+            let same_bits = sha.is_empty()
+                || Command::new("/sbin/sha256")
+                    .args(["-q", vpn::HELPER])
+                    .output()
+                    .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).trim() == sha);
+            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") && same_bits {
                 "ok"
             } else {
                 "outdated"

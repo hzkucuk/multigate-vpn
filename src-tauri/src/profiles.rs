@@ -67,6 +67,35 @@ pub struct Profile {
     /// IPsec: yerel kimlik (FortiClient'taki "Local ID"), çoğu zaman boş.
     #[serde(default)]
     pub local_id: String,
+    /// IPsec (IKEv2): yalnız ön paylaşımlı anahtar, kullanıcı adı/parola yok.
+    #[serde(default)]
+    pub psk_only: bool,
+    /// IPsec: tünelden geçecek ağlar (CIDR). Boşsa ağ geçidinin seçtiği ağlar.
+    #[serde(default)]
+    pub split_nets: Vec<String>,
+}
+
+/// IPsec split ağı: ana makine bitleri sıfır IPv4 CIDR, önek 1-32.
+pub fn valid_split_net(s: &str) -> bool {
+    let Some((a, p)) = s.split_once('/') else {
+        return false;
+    };
+    let (Ok(ip), Ok(p)) = (a.parse::<std::net::Ipv4Addr>(), p.parse::<u8>()) else {
+        return false;
+    };
+    let v = u32::from(ip);
+    let first = v >> 24;
+    // 0/8, geri döngü, link-local, çoklu yayın ve ayrılmış bloklar (yardımcıyla aynı).
+    let reserved = p < 3
+        || first == 0
+        || first == 127
+        || first >= 224
+        || (v >> 16) == 0xA9FE
+        || (p < 8 && (first >> (8 - p)) == 0);
+    (1..=32).contains(&p)
+        && format!("{ip}/{p}") == s
+        && v & !(u32::MAX << (32 - p as u32)) == 0
+        && !reserved
 }
 
 fn default_port() -> u16 {
@@ -262,6 +291,8 @@ impl Store {
                     } else {
                         String::new()
                     },
+                    psk_only: false,
+                    split_nets: Vec::new(),
                 };
                 if self.upsert(p).is_ok() {
                     added += 1;
@@ -308,6 +339,8 @@ impl Store {
                 pfs: true,
                 aggressive: true,
                 local_id: String::new(),
+                psk_only: false,
+                split_nets: Vec::new(),
             };
             if self.upsert(p).is_ok() {
                 added += 1;
@@ -326,6 +359,26 @@ fn normalize(p: &mut Profile) {
     p.local_id = p.local_id.trim().to_string();
     if p.kind != Kind::Ipsec {
         p.local_id.clear();
+    }
+    if p.kind != Kind::Ipsec || p.ike_version != 2 {
+        p.psk_only = false;
+    }
+    if p.kind != Kind::Ipsec {
+        p.split_nets.clear();
+    }
+    p.split_nets = p
+        .split_nets
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .fold(Vec::new(), |mut v, n| {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+            v
+        });
+    if p.psk_only {
+        p.username.clear();
     }
     match p.kind {
         Kind::Fortinet => {
@@ -484,6 +537,17 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             if !DH_GROUPS.contains(&p.dh_group) {
                 return Err("Desteklenmeyen DH grubu".into());
             }
+            if p.split_nets.len() > 16 {
+                return Err("En çok 16 ağ yazılabilir".into());
+            }
+            if p.ike_version == 1 && p.split_nets.len() > 1 {
+                return Err("IKEv1'de yalnızca bir ağ yazılabilir".into());
+            }
+            if let Some(bad) = p.split_nets.iter().find(|n| !valid_split_net(n)) {
+                return Err(format!(
+                    "Geçersiz ağ: {bad} (ör. 192.168.10.0/24; ana makine bitleri sıfır olmalı)"
+                ));
+            }
             if !p.local_id.is_empty() && !valid_ident(&p.local_id) {
                 return Err(
                     "Yerel kimlik yalnızca harf, rakam ve . @ _ - içerebilir; IP adresi olamaz"
@@ -492,7 +556,7 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             }
         }
     }
-    if !plain(&p.username, 128) {
+    if !(p.psk_only && p.username.is_empty()) && !plain(&p.username, 128) {
         return Err("Kullanıcı adı geçersiz".into());
     }
     Ok(())
@@ -580,22 +644,25 @@ pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
 }
 
 /// IPsec gizli bilgisi: Anahtar Zinciri'nde tek kayıt (tek izin sorusu).
-pub fn ipsec_secret(psk: &str, password: &str) -> Result<String, String> {
+/// Yalnız PSK kipinde parola boştur.
+pub fn ipsec_secret(psk: &str, password: &str, psk_only: bool) -> Result<String, String> {
     if !plain(psk, 256) {
         return Err(
             "Ön paylaşımlı anahtar boş olamaz; satır sonu ya da baş/son boşluk içeremez".into(),
         );
     }
-    if !plain(password, 256) {
+    let password = if psk_only { "" } else { password };
+    if !psk_only && !plain(password, 256) {
         return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
     }
     Ok(format!("{psk}\n{password}"))
 }
 
-/// "PSK\nparola" kaydını (psk, parola) olarak ayırır.
+/// "PSK\nparola" kaydını (psk, parola) olarak ayırır. Parola, yalnız PSK
+/// kipinde boştur.
 pub fn split_ipsec(secret: &str) -> Option<(&str, &str)> {
     let (psk, pw) = secret.split_once('\n')?;
-    (plain(psk, 256) && plain(pw, 256)).then_some((psk, pw))
+    (plain(psk, 256) && (pw.is_empty() || plain(pw, 256))).then_some((psk, pw))
 }
 
 pub fn get_secret(id: &str) -> Option<String> {
@@ -646,16 +713,48 @@ mod tests {
         p.dh_group = 14;
         p.username = "CN=x".into();
         assert!(validate(p).is_err());
+        // IKEv2 yalnız PSK: kullanıcı adı temizlenir, boş kullanıcı adı geçerli.
+        p.ike_version = 2;
+        p.psk_only = true;
+        normalize(p);
+        assert!(p.username.is_empty());
+        assert!(validate(p).is_ok());
+        p.split_nets = vec!["192.0.2.0/24".into()];
+        assert!(validate(p).is_ok());
+        for bad in [
+            "192.0.2.1/24",
+            "192.0.2.0",
+            "0.0.0.0/0",
+            "192.0.2.0/24 x",
+            "127.0.0.0/8",
+            "224.0.0.0/4",
+            "169.254.0.0/16",
+            "0.0.0.0/1",
+        ] {
+            p.split_nets = vec![bad.into()];
+            assert!(validate(p).is_err(), "{bad}");
+        }
+        p.split_nets.clear();
+        // IKEv1'de yalnız PSK olmaz.
+        p.ike_version = 1;
+        normalize(p);
+        assert!(!p.psk_only);
+        assert!(validate(p).is_err());
+        p.username = "CN=x".into();
         p.username = "*".into();
         assert!(validate(p).is_err());
         p.username = "ali".into();
         p.local_id = "0.0.0.0".into();
         assert!(validate(p).is_err());
 
-        let s = ipsec_secret("psk with spaces", "pw").unwrap();
+        let s = ipsec_secret("psk with spaces", "pw", false).unwrap();
         assert_eq!(split_ipsec(&s), Some(("psk with spaces", "pw")));
-        assert!(ipsec_secret("a\nb", "pw").is_err());
-        assert!(ipsec_secret("", "pw").is_err());
+        assert!(ipsec_secret("a\nb", "pw", false).is_err());
+        assert!(ipsec_secret("", "pw", false).is_err());
+        assert!(ipsec_secret("psk", "", false).is_err());
+        // Yalnız PSK: parola yok sayılır, kayıt "psk\n" olur.
+        let s = ipsec_secret("psk", "ignored", true).unwrap();
+        assert_eq!(split_ipsec(&s), Some(("psk", "")));
     }
 
     #[test]

@@ -33,7 +33,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
   - a tunnel overlaps your local LAN,
   - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic.
 - **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user) and IPsec profiles that use a pre-shared key (name, gateway, user, IKE version, DH group, PFS, mode, local ID). FortiClient stores the pre-shared key encrypted, so you type it in once yourself.
-- **Fortinet IPsec through strongSwan.** IKEv1 aggressive mode (main mode optional) with a pre-shared key and XAuth, a virtual IP through mode-config, and the split-tunnel networks the gateway sends. IKEv2 with EAP is available as an option. You can set the DH group (2, 5, 14, 15, 16, 19, 20, 21), PFS and the local ID. New in 0.3. IKEv1 with XAuth has been tested against a real FortiGate; IKEv2 with EAP has not yet.
+- **Fortinet IPsec through strongSwan.** IKEv1 aggressive mode (main mode optional) with a pre-shared key and XAuth, a virtual IP through mode-config, and the split-tunnel networks the gateway sends. IKEv2 is available as an option, with EAP or with the pre-shared key alone (0.3.1). You can set the DH group (2, 5, 14, 15, 16, 19, 20, 21), PFS, the local ID and, if needed, the networks that go through the tunnel. New in 0.3. IKEv1 with XAuth and IKEv2 with the pre-shared key alone have been tested against real FortiGates; IKEv2 with EAP has not yet.
 - **Secrets stay in the macOS Keychain.** Passwords and IPsec pre-shared keys are never written to the profile file.
 - **Certificate trust on first use** (SSL VPN and OpenConnect). An unknown gateway certificate is shown with its SHA-256 digest, and you approve it with one click.
 - **FortiToken / OTP support** for SSL VPN and OpenConnect profiles. Turn it on per profile and the app asks for the code before connecting. IPsec profiles do not support it yet.
@@ -46,7 +46,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**. It does not implement VPN protocols itself. It drives proven open-source engines, one per profile, and shows their state in a native menu:
 
 - **[openfortivpn](https://github.com/adrienverge/openfortivpn)** for the **Fortinet FortiGate SSL VPN protocol**
-- **[strongSwan](https://www.strongswan.org/)** (`charon`) for **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth or IKEv2 EAP)
+- **[strongSwan](https://www.strongswan.org/)** (`charon`) for **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth, IKEv2 EAP or IKEv2 PSK only)
 - **[OpenConnect](https://www.infradead.org/openconnect/)** for Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 and Array
 - **[WireGuard](https://www.wireguard.com/)** (`wg-quick` and `wireguard-go`)
 
@@ -69,8 +69,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 | Platform | Status |
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Available |
-| Linux | 🛠 Planned, next. openfortivpn, strongSwan, OpenConnect and WireGuard already run there, so most of the work is packaging. |
-| Windows | 🛠 Planned, after Linux. The Rust/Tauri app ports directly, but openfortivpn does not run on Windows, so this needs a native tunnel engine (see the [roadmap](docs/ROADMAP.md)). |
+| Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect and WireGuard already run there, so most of the work is packaging. |
+| Windows | 🛠 Planned, next, with Fortinet **IPsec** as the focus. Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
 
 All platforms will share one version number.
@@ -78,7 +78,7 @@ All platforms will share one version number.
 | VPN protocol | Status |
 |---|---|
 | Fortinet FortiGate **SSL VPN** | ✅ via openfortivpn, tested against real gateways |
-| Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 EAP) | ✅ via strongSwan, new in 0.3. IKEv1 XAuth tested against a real FortiGate; 🧪 IKEv2 EAP not yet tested, field reports welcome. |
+| Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 EAP, IKEv2 PSK only) | ✅ via strongSwan, new in 0.3. IKEv1 XAuth and IKEv2 PSK only tested against real FortiGates; 🧪 IKEv2 EAP not yet tested, field reports welcome. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 via OpenConnect. New in 0.2, not yet tested against real servers; field reports welcome. |
 | WireGuard | 🧪 via wg-quick. New in 0.2, not yet tested against real servers; field reports welcome. |
 | OpenVPN | 🛠 Planned |
@@ -118,12 +118,13 @@ Move the app to `/Applications` if you want to keep it.
 - **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. For gateways on those releases, use a **Fortinet IPsec** profile. IPsec support is new in 0.3. IKEv1 with XAuth has been tested against a real FortiGate; IKEv2 with EAP has not yet. Please report what works and what does not.
 - **IPsec limits in 0.3:**
   - no FortiToken / OTP yet,
-  - no certificate authentication: only a pre-shared key plus XAuth (IKEv1) or EAP-MSCHAPv2 (IKEv2), so a username and password are always needed,
+  - no certificate authentication: only a pre-shared key, with XAuth (IKEv1), with EAP-MSCHAPv2 (IKEv2), or alone (IKEv2, "PSK only"). PSK only means everyone who has the key can connect, with no per-user login; use it only where the gateway is set up that way,
   - if FortiClient's own IPsec connection is up at the same time, both want UDP 500 and 4500 and the connection fails. Disconnect it in FortiClient first,
   - DNS servers pushed by the gateway are not applied (the same as the other engines),
   - the gateway is reached over IPv4 only,
   - the gateway must identify itself with the address you connect to. A FortiGate behind NAT, or one with its own local ID set, is not supported yet,
-  - one IPsec connection per gateway at a time.
+  - one IPsec connection per gateway at a time,
+  - with IKEv2, FortiGate sends its split-tunnel networks in a way strongSwan does not read, so the tunnel becomes a full tunnel unless either the gateway's phase 2 local selector is set to those networks (`set src-subnet …` in `phase2-interface`) or you list them in the profile under **Networks through the tunnel** (with IKEv1 only one network can be listed there).
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
 

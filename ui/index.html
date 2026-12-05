@@ -89,14 +89,15 @@
             <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.example.com ya da IP"></label>
             <label class="port" data-kinds="fortinet">Port<input name="port" type="number" min="1" max="65535" class="mono"></label>
           </div>
-          <label data-kinds="fortinet openconnect ipsec">Kullanıcı adı<input name="username"></label>
-          <label data-kinds="fortinet openconnect ipsec">Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="fortinet openconnect ipsec" data-user>Kullanıcı adı<input name="username"></label>
+          <label data-kinds="fortinet openconnect ipsec" data-user>Parola<input name="password" type="password" placeholder=""></label>
           <label data-kinds="ipsec">Ön paylaşımlı anahtar (PSK)<input name="psk" type="password"></label>
           <div class="row" data-kinds="ipsec">
             <label class="grow">IKE sürümü
               <select name="ike_version">
                 <option value="1">IKEv1 (XAuth)</option>
                 <option value="2">IKEv2 (EAP)</option>
+                <option value="2psk">IKEv2 (yalnız PSK)</option>
               </select>
             </label>
             <label class="grow">DH grubu
@@ -117,6 +118,10 @@
             <label class="check"><input name="pfs" type="checkbox"> PFS</label>
             <label class="check" data-ike="1"><input name="aggressive" type="checkbox"> Agresif mod</label>
           </div>
+          <label data-kinds="ipsec">Tünelden geçecek ağlar <span class="muted">(boşsa ağ geçidi belirler)</span>
+            <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="192.168.10.0/24"></textarea>
+            <span class="hint">Her satıra bir ağ (IKEv1'de yalnızca bir). Ağ geçidi bütün trafiği isterse (tam tünel) buraya şirket ağlarını yazın; yalnızca bunlar tünelden geçer.</span>
+          </label>
           <label data-kinds="wireguard">WireGuard yapılandırması
             <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.example.com:51820"></textarea>
             <span class="hint">Anahtar Zinciri'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>

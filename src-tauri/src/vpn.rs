@@ -425,14 +425,22 @@ impl Manager {
                 format!("{secret}\n{}\n", otp.unwrap_or(""))
             }
             Kind::Ipsec => {
-                let Some((psk, password)) = crate::profiles::split_ipsec(secret) else {
+                let psk_only = p.psk_only && p.ike_version == 2;
+                let Some((psk, password)) = crate::profiles::split_ipsec(secret)
+                    .filter(|(_, pw)| psk_only || !pw.is_empty())
+                else {
                     let msg = "Kayıtlı IPsec bilgisi eksik; PSK ve parolayı yeniden kaydet";
                     self.fail(&p.id, msg.into());
                     return Err(msg.into());
                 };
+                let password = if psk_only { "" } else { password };
                 args.extend(["ipsec-up".into(), p.id.clone()]);
                 args.extend(["--server".into(), p.host.clone()]);
-                args.extend(["--user".into(), p.username.clone()]);
+                if psk_only {
+                    args.extend(["--auth".into(), "psk".into()]);
+                } else {
+                    args.extend(["--user".into(), p.username.clone()]);
+                }
                 args.extend(["--ike".into(), p.ike_version.to_string()]);
                 args.extend(["--dh".into(), p.dh_group.to_string()]);
                 args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
@@ -442,6 +450,9 @@ impl Manager {
                 ]);
                 if !p.local_id.is_empty() {
                     args.extend(["--localid".into(), p.local_id.clone()]);
+                }
+                for n in &p.split_nets {
+                    args.extend(["--net".into(), n.clone()]);
                 }
                 format!("{password}\n{psk}\n")
             }
@@ -697,23 +708,30 @@ impl Manager {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
+        let addrs = inet_addrs(&ifcfg);
+        // İki FortiGate aynı tünel IP'sini verebilir: bir arayüz yalnızca bir
+        // bağlantıya eşlenir, yoksa iki tünel aynı rotaları "paylaşır" görünür.
+        let mut used: Vec<String> = conns
+            .values()
+            .filter(|c| c.info.state == State::Connected)
+            .filter_map(|c| c.info.iface.clone())
+            .collect();
         for c in conns.values_mut() {
             if c.info.state != State::Connected {
                 continue;
             }
-            let mut cur = String::new();
-            for l in ifcfg.lines() {
-                if !l.starts_with(['\t', ' ']) {
-                    cur = l.split(':').next().unwrap_or("").to_string();
-                } else if let Some(rest) = l.trim_start().strip_prefix("inet ") {
-                    let addr = rest.split_whitespace().next().unwrap_or("");
-                    if c.info.iface.is_none() && c.info.ip.as_deref() == Some(addr) {
-                        c.info.iface = Some(cur.clone());
+            if c.info.iface.is_none() {
+                if let Some(ip) = c.info.ip.as_deref() {
+                    if let Some((i, _)) = addrs.iter().find(|(i, a)| a == ip && !used.contains(i)) {
+                        c.info.iface = Some(i.clone());
+                        used.push(i.clone());
                     }
-                    // Önceki oturumdan kalan tünelin IP'sini arayüzden doldur.
-                    if c.info.ip.is_none() && c.info.iface.as_deref() == Some(cur.as_str()) {
-                        c.info.ip = Some(addr.to_string());
-                    }
+                }
+            }
+            // Önceki oturumdan kalan tünelin IP'sini arayüzden doldur.
+            if c.info.ip.is_none() {
+                if let Some(cur) = c.info.iface.as_deref() {
+                    c.info.ip = addrs.iter().find(|(i, _)| i == cur).map(|(_, a)| a.clone());
                 }
             }
         }
@@ -747,14 +765,21 @@ impl Manager {
                 if other_id == id {
                     continue;
                 }
+                let who = names
+                    .get(other_id)
+                    .cloned()
+                    .unwrap_or_else(|| other_id.clone());
+                if *other_iface == iface {
+                    warnings.push(format!(
+                        "{who} ile aynı arayüzde ({iface}) görünüyor; iki tünelin trafiği karışabilir. \
+                         Bağlantıları kapatıp yeniden aç."
+                    ));
+                    continue;
+                }
                 let theirs = table.by_iface.get(other_iface).cloned().unwrap_or_default();
                 for a in mine.iter().filter(|n| !n.is_default_like()) {
                     for b in theirs.iter().filter(|n| !n.is_default_like()) {
                         if a.overlaps(b) {
-                            let who = names
-                                .get(other_id)
-                                .cloned()
-                                .unwrap_or_else(|| other_id.clone());
                             warnings.push(format!(
                                 "{who} ile çakışan ağ: {a} ↔ {b}. Bu adreslere giden trafik yalnızca birinden geçer."
                             ));
@@ -777,9 +802,38 @@ impl Manager {
     }
 }
 
+/// `ifconfig` çıktısından (arayüz, IPv4) çiftleri, göründükleri sırayla.
+fn inet_addrs(ifcfg: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut cur = String::new();
+    for l in ifcfg.lines() {
+        if !l.starts_with(['\t', ' ']) {
+            cur = l.split(':').next().unwrap_or("").to_string();
+        } else if let Some(rest) = l.trim_start().strip_prefix("inet ") {
+            if let Some(addr) = rest.split_whitespace().next() {
+                v.push((cur.clone(), addr.to_string()));
+            }
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ifconfig_keeps_duplicate_addresses_apart() {
+        let out = "ppp0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1354\n\tinet 10.212.134.200 --> 169.254.2.1 netmask 0xff000000\nen0: flags=8863<UP> mtu 1500\n\tinet6 fe80::1%en0 prefixlen 64\n\tinet 192.0.2.10 netmask 0xffffff00\nppp1: flags=8051<UP> mtu 1354\n\tinet 10.212.134.200 --> 169.254.2.1 netmask 0xff000000\n";
+        assert_eq!(
+            inet_addrs(out),
+            vec![
+                ("ppp0".to_string(), "10.212.134.200".to_string()),
+                ("en0".to_string(), "192.0.2.10".to_string()),
+                ("ppp1".to_string(), "10.212.134.200".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn parsers() {
