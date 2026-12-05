@@ -1,0 +1,115 @@
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="128" alt="MultiGate VPN icon">
+</p>
+
+<h1 align="center">MultiGate VPN</h1>
+
+<p align="center">
+  <b>Connect to several VPN gateways at the same time, from your menu bar.</b><br>
+  Open source · Written in Rust · Built with Tauri · MIT licensed
+</p>
+
+<p align="center">
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/SECURITY.md">Security</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a>
+</p>
+
+---
+
+## Why
+
+If you support several companies, each behind its own FortiGate, the official client lets you keep **one tunnel open at a time**. To work on a second customer's network you disconnect from the first one, then reconnect when you go back.
+
+MultiGate VPN removes that limit. Each profile gets its own tunnel and its own network interface, so you can RDP into one customer while an SSH session to another stays up. You click a customer's name in the menu bar to connect, and click it again to disconnect.
+
+## Features
+
+- **Several tunnels at once.** Each connection runs in its own process on its own `ppp` interface.
+- **Menu bar first.** Connect and disconnect from the menu bar. A checkmark shows which tunnels are up, and the icon shows how many.
+- **Network conflict detection.** The app reads the routing table and warns you when:
+  - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
+  - a tunnel overlaps your local LAN,
+  - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic.
+- **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user).
+- **Passwords stay in the macOS Keychain.** They are never written to the profile file.
+- **Certificate trust on first use.** An unknown gateway certificate is shown with its SHA-256 digest, and you approve it with one click.
+- **FortiToken / OTP support.** Turn it on per profile and the app asks for the code before connecting.
+- **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks.
+- **Survives restarts.** Tunnels that were still open when the app quit are found again the next time it starts.
+
+## How it works
+
+MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**. The tunnels themselves are created by **[openfortivpn](https://github.com/adrienverge/openfortivpn)**, a mature open-source client that speaks the **Fortinet FortiGate SSL VPN protocol**. MultiGate VPN starts and supervises one openfortivpn process per profile and shows their state in a native menu.
+
+```
+ menu bar / window (Tauri, HTML)
+            │
+   multigate-vpn (Rust)  ── Keychain, profiles, route analysis
+            │ sudo (one rule, one binary)
+   multigate-helper (Rust, root)  ── validates every argument
+            │
+   openfortivpn ×N  ──  ppp0, ppp1, …  ──  FortiGate A, B, …
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
+
+## Platform support
+
+| Platform | Status |
+|---|---|
+| macOS 12+ (Apple Silicon, Intel) | ✅ Works today |
+| Windows | 🛠 Planned. The Rust/Tauri app ports directly, but openfortivpn does not run on Windows, so this needs a native tunnel engine (see the [roadmap](docs/ROADMAP.md)). |
+| Linux | 🛠 Planned. openfortivpn runs there already, so most of the work is packaging. |
+
+| VPN protocol | Status |
+|---|---|
+| Fortinet FortiGate **SSL VPN** | ✅ via openfortivpn |
+| Fortinet **IPsec** | 🛠 Planned |
+| Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) | 🛠 Planned via OpenConnect |
+| OpenVPN | 🛠 Planned |
+| WireGuard | 🛠 Planned |
+
+## Install (from source)
+
+Requirements: macOS 12+, [Homebrew](https://brew.sh), [Rust](https://rustup.rs), and the Tauri CLI.
+
+```bash
+brew install openfortivpn
+cargo install tauri-cli --version "^2"
+
+git clone https://github.com/hzkucuk/multigate-vpn.git
+cd multigate-vpn
+cargo build --release -p multigate-helper   # the root helper is bundled into the app
+cd src-tauri && cargo tauri build
+open ../target/release/bundle/macos/"MultiGate VPN.app"
+```
+
+Move the app to `/Applications` if you want to keep it.
+
+## First run
+
+1. Click the shield icon in the menu bar and choose **Manage profiles…**.
+2. Click **Install helper**. macOS asks for your administrator password **once**. This installs a small root helper and a single `sudoers` rule. [Here is exactly what it does.](docs/SECURITY.md)
+3. Enter each profile's password and click **Save**.
+4. Connect. On the first connection to a gateway you are shown its certificate digest. Check it, then trust it.
+
+## Good to know
+
+- **Ask for split tunnelling.** Two tunnels can only coexist if neither gateway pushes a default route. MultiGate VPN warns you when one does.
+- **Overlapping customer networks** cannot be reached through two tunnels at once. The app shows which subnets clash, and only one tunnel can carry traffic to them.
+- **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. Gateways on those releases need the planned IPsec support.
+- SAML / SSO login is not supported yet.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE). openfortivpn is a separate program under GPLv3. It is installed by the user, not bundled, and MultiGate VPN only runs it as an external process.
+
+## Disclaimer
+
+MultiGate VPN is an independent open-source project. It is **not affiliated with, endorsed by, or supported by Fortinet, Inc.** Fortinet, FortiGate, FortiClient and FortiToken are trademarks of Fortinet, Inc. They are used here only to describe compatibility.

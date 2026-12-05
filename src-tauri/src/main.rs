@@ -1,0 +1,451 @@
+// MultiGate VPN: birden çok FortiGate SSL VPN'ine aynı anda bağlanan menü çubuğu uygulaması.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod profiles;
+mod routes;
+mod vpn;
+
+use profiles::{Profile, Store};
+use serde::Serialize;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager as _, State as TState, WindowEvent};
+use vpn::{ConnInfo, Manager, State};
+
+const TRAY_ID: &str = "multigate-vpn";
+const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray.png");
+const TRAY_ON: &[u8] = include_bytes!("../icons/tray-on.png");
+
+struct App {
+    store: Mutex<Store>,
+    mgr: Arc<Manager>,
+}
+
+#[derive(Serialize)]
+struct ProfileView {
+    profile: Profile,
+    has_password: bool,
+    conn: ConnInfo,
+}
+
+#[derive(Serialize)]
+struct SetupStatus {
+    openfortivpn: bool,
+    helper: &'static str, // "ok" | "missing" | "outdated"
+}
+
+fn refresh_names(app: &App) {
+    let names = app
+        .store
+        .lock()
+        .unwrap()
+        .profiles
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    app.mgr.set_names(names);
+}
+
+// ---------- komutlar ----------
+
+#[tauri::command]
+fn list_profiles(app: TState<App>) -> Vec<ProfileView> {
+    let store = app.store.lock().unwrap();
+    store
+        .profiles
+        .iter()
+        .map(|p| ProfileView {
+            profile: p.clone(),
+            has_password: profiles::has_password(&p.id),
+            conn: app.mgr.info(&p.id),
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn save_profile(
+    app: TState<App>,
+    handle: AppHandle,
+    profile: Profile,
+    password: Option<String>,
+) -> Result<Profile, String> {
+    let saved = app.store.lock().unwrap().upsert(profile)?;
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        profiles::set_password(&saved.id, &pw)?;
+    }
+    refresh_names(&app);
+    rebuild_tray(&handle);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn delete_profile(app: TState<App>, handle: AppHandle, id: String) -> Result<(), String> {
+    app.mgr.disconnect(&id);
+    app.store.lock().unwrap().remove(&id)?;
+    refresh_names(&app);
+    rebuild_tray(&handle);
+    Ok(())
+}
+
+#[tauri::command]
+fn connect(app: TState<App>, id: String, otp: Option<String>) -> Result<(), String> {
+    let p = app
+        .store
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or("Profil bulunamadı")?;
+    let pw = profiles::get_password(&id).ok_or("Bu profil için kayıtlı parola yok")?;
+    app.mgr.connect(&p, &pw, otp.as_deref())
+}
+
+#[tauri::command]
+fn disconnect(app: TState<App>, id: String) {
+    app.mgr.disconnect(&id);
+}
+
+#[tauri::command]
+fn get_log(app: TState<App>, id: String) -> Vec<String> {
+    app.mgr.log(&id)
+}
+
+#[tauri::command]
+fn trust_cert(app: TState<App>, id: String, digest: String) -> Result<(), String> {
+    let digest = digest.to_ascii_lowercase();
+    {
+        let mut store = app.store.lock().unwrap();
+        let mut p = store.get(&id).cloned().ok_or("Profil bulunamadı")?;
+        if !p.trusted_certs.contains(&digest) {
+            p.trusted_certs.push(digest);
+        }
+        store.upsert(p)?;
+    }
+    app.mgr.clear_error(&id);
+    Ok(())
+}
+
+#[tauri::command]
+fn import_forticlient(app: TState<App>, handle: AppHandle) -> Result<usize, String> {
+    let n = app.store.lock().unwrap().import_forticlient()?;
+    refresh_names(&app);
+    rebuild_tray(&handle);
+    Ok(n)
+}
+
+#[tauri::command]
+fn setup_status() -> SetupStatus {
+    let openfortivpn = [
+        "/opt/homebrew/bin/openfortivpn",
+        "/usr/local/bin/openfortivpn",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file());
+    let helper = match Command::new("/usr/bin/sudo")
+        .args(["-n", vpn::HELPER, "version"])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") {
+                "ok"
+            } else {
+                "outdated"
+            }
+        }
+        _ => "missing",
+    };
+    SetupStatus {
+        openfortivpn,
+        helper,
+    }
+}
+
+/// Yardımcıyı /usr/local/libexec'e kopyalar ve tek bir sudoers kuralı ekler.
+/// macOS yönetici parolasını bir kez sorar.
+#[tauri::command]
+fn install_helper(handle: AppHandle) -> Result<(), String> {
+    let mut src = handle
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("multigate-helper");
+    if !src.is_file() {
+        src = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../target/release/multigate-helper"
+        ));
+    }
+    if !src.is_file() {
+        return Err("Yardımcı dosyası paketin içinde bulunamadı".into());
+    }
+    let src = src.to_string_lossy().to_string();
+    let user = std::env::var("USER").unwrap_or_default();
+    if src.contains(['\'', '"', '\\'])
+        || user.is_empty()
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err("Beklenmeyen dosya yolu ya da kullanıcı adı".into());
+    }
+    let script = format!(
+        "set -e; mkdir -p /usr/local/libexec; \
+         install -o root -g wheel -m 755 '{src}' {helper}; \
+         T=$(mktemp); printf '%s ALL=(root) NOPASSWD: {helper}\\n' '{user}' > \"$T\"; \
+         /usr/sbin/visudo -cf \"$T\" >/dev/null; \
+         install -o root -g wheel -m 440 \"$T\" /etc/sudoers.d/multigate-vpn; rm -f \"$T\"",
+        helper = vpn::HELPER
+    );
+    let apple = format!(
+        "do shell script \"{}\" with administrator privileges with prompt \"MultiGate VPN, VPN yardımcısını kurmak istiyor.\"",
+        script.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &apple])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        if err.contains("-128") {
+            Err("Kurulum iptal edildi".into())
+        } else {
+            Err(format!("Kurulum başarısız: {}", err.trim()))
+        }
+    }
+}
+
+#[tauri::command]
+fn quit(handle: AppHandle, app: TState<App>) {
+    app.mgr.disconnect_all_blocking();
+    handle.exit(0);
+}
+
+// ---------- menü çubuğu ----------
+
+fn show_window(handle: &AppHandle, focus_id: Option<&str>) {
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        if let Some(id) = focus_id {
+            let _ = handle.emit("focus-profile", id.to_string());
+        }
+    }
+}
+
+fn rebuild_tray(handle: &AppHandle) {
+    let Some(app) = handle.try_state::<App>() else {
+        return;
+    };
+    let Some(tray) = handle.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let profiles = app.store.lock().unwrap().profiles.clone();
+
+    let build = || -> tauri::Result<Menu<tauri::Wry>> {
+        let menu = Menu::new(handle)?;
+        if profiles.is_empty() {
+            menu.append(&MenuItem::with_id(
+                handle,
+                "noop",
+                "Profil yok",
+                false,
+                None::<&str>,
+            )?)?;
+        }
+        for p in &profiles {
+            let info = app.mgr.info(&p.id);
+            let suffix = match info.state {
+                State::Connected => match &info.ip {
+                    Some(ip) => format!("  —  {ip}"),
+                    None => "  —  bağlı".into(),
+                },
+                State::Connecting => "  —  bağlanıyor…".into(),
+                State::Disconnecting => "  —  kesiliyor…".into(),
+                State::Error => "  —  ⚠︎ hata".into(),
+                State::Disconnected => String::new(),
+            };
+            let warn = if info.warnings.is_empty() {
+                ""
+            } else {
+                "  ⚠︎"
+            };
+            let label = format!("{}{}{}", p.name, suffix, warn);
+            let enabled = info.state != State::Disconnecting;
+            let checked = info.state == State::Connected;
+            menu.append(&CheckMenuItem::with_id(
+                handle,
+                format!("toggle:{}", p.id),
+                label,
+                enabled,
+                checked,
+                None::<&str>,
+            )?)?;
+        }
+        menu.append(&PredefinedMenuItem::separator(handle)?)?;
+        let any = !app.mgr.active_ids().is_empty();
+        menu.append(&MenuItem::with_id(
+            handle,
+            "disconnect-all",
+            "Tümünü kes",
+            any,
+            None::<&str>,
+        )?)?;
+        menu.append(&MenuItem::with_id(
+            handle,
+            "open",
+            "Profilleri yönet…",
+            true,
+            Some("CmdOrCtrl+,"),
+        )?)?;
+        menu.append(&PredefinedMenuItem::separator(handle)?)?;
+        menu.append(&MenuItem::with_id(
+            handle,
+            "quit",
+            "Çık (bağlantıları keser)",
+            true,
+            Some("CmdOrCtrl+Q"),
+        )?)?;
+        Ok(menu)
+    };
+    if let Ok(menu) = build() {
+        let _ = tray.set_menu(Some(menu));
+    }
+
+    let connected = profiles
+        .iter()
+        .filter(|p| app.mgr.info(&p.id).state == State::Connected)
+        .count();
+    let icon = if connected > 0 { TRAY_ON } else { TRAY_IDLE };
+    if let Ok(img) = Image::from_bytes(icon) {
+        let _ = tray.set_icon_templated(Some(img));
+    }
+    let _ = tray.set_title(if connected > 1 {
+        Some(connected.to_string())
+    } else {
+        None
+    });
+    let tip = if connected == 0 {
+        "MultiGate VPN: bağlantı yok".to_string()
+    } else {
+        format!("MultiGate VPN: {connected} bağlantı")
+    };
+    let _ = tray.set_tooltip(Some(tip));
+}
+
+fn on_menu(handle: &AppHandle, id: &str) {
+    let Some(app) = handle.try_state::<App>() else {
+        return;
+    };
+    match id {
+        "open" => show_window(handle, None),
+        "disconnect-all" => {
+            for id in app.mgr.active_ids() {
+                app.mgr.disconnect(&id);
+            }
+        }
+        "quit" => {
+            app.mgr.disconnect_all_blocking();
+            handle.exit(0);
+        }
+        other => {
+            let Some(pid) = other.strip_prefix("toggle:") else {
+                return;
+            };
+            let info = app.mgr.info(pid);
+            match info.state {
+                State::Connected | State::Connecting => app.mgr.disconnect(pid),
+                State::Disconnecting => {}
+                State::Error | State::Disconnected => {
+                    let p = app.store.lock().unwrap().get(pid).cloned();
+                    let Some(p) = p else { return };
+                    // Parola yoksa, OTP gerekiyorsa ya da sertifika onayı bekliyorsa pencereyi aç.
+                    if p.ask_otp || info.pending_cert.is_some() || !profiles::has_password(pid) {
+                        show_window(handle, Some(pid));
+                    } else if let Some(pw) = profiles::get_password(pid) {
+                        if app.mgr.connect(&p, &pw, None).is_err() {
+                            show_window(handle, Some(pid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rebuild_tray(handle);
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let dir = app.path().app_config_dir()?;
+            let mut store = Store::load(&dir);
+            if !store.exists() {
+                // İlk açılış: FortiClient'taki SSL profillerini içeri al.
+                let _ = store.import_forticlient();
+                let _ = store.save();
+            }
+            let mgr = Manager::new();
+            let known: Vec<String> = store.profiles.iter().map(|p| p.id.clone()).collect();
+            app.manage(App {
+                store: Mutex::new(store),
+                mgr: mgr.clone(),
+            });
+            refresh_names(&app.state::<App>());
+
+            let handle = app.handle().clone();
+            mgr.set_notify(Arc::new(move || {
+                let h = handle.clone();
+                let h2 = handle.clone();
+                let _ = handle.run_on_main_thread(move || rebuild_tray(&h));
+                let _ = h2.emit("vpn-changed", ());
+            }));
+
+            TrayIconBuilder::with_id(TRAY_ID)
+                .icon_templated(Image::from_bytes(TRAY_IDLE)?)
+                .show_menu_on_left_click(true)
+                .on_menu_event(|h, e| on_menu(h, e.id().as_ref()))
+                .build(app)?;
+            rebuild_tray(app.handle());
+
+            std::thread::spawn(move || mgr.reconcile(&known));
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_profiles,
+            save_profile,
+            delete_profile,
+            connect,
+            disconnect,
+            get_log,
+            trust_cert,
+            import_forticlient,
+            setup_status,
+            install_helper,
+            quit
+        ])
+        .build(tauri::generate_context!())
+        .expect("MultiGate VPN başlatılamadı")
+        .run(|handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                // Pencere kapanınca uygulama kapanmasın; yalnızca "Çık" ile kapanır.
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+            let _ = handle;
+        });
+}

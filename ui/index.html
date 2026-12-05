@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <title>MultiGate VPN</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <aside class="side">
+    <div class="drag" data-tauri-drag-region></div>
+    <div class="side-head">
+      <h1>MultiGate VPN</h1>
+      <span id="count" class="count"></span>
+    </div>
+    <ul id="list" class="list"></ul>
+    <div class="side-foot">
+      <button id="btn-new" class="ghost">+ Yeni profil</button>
+      <button id="btn-import" class="ghost">FortiClient'tan al</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="drag" data-tauri-drag-region></div>
+    <div id="setup" class="banner" hidden></div>
+    <div id="toast" class="toast" hidden></div>
+
+    <section id="empty" class="empty">
+      <p>Soldan bir profil seç.</p>
+    </section>
+
+    <section id="detail" hidden>
+      <header class="head">
+        <div>
+          <h2 id="d-name"></h2>
+          <p id="d-host" class="muted mono"></p>
+        </div>
+        <div class="actions">
+          <span id="d-pill" class="pill"></span>
+          <input id="d-otp" class="otp" placeholder="Doğrulama kodu" inputmode="numeric" autocomplete="one-time-code" hidden>
+          <button id="d-toggle" class="primary"></button>
+        </div>
+      </header>
+
+      <div id="d-error" class="box error" hidden>
+        <p id="d-error-text"></p>
+        <div id="d-cert" hidden>
+          <p class="muted">Sunucunun sertifika özeti (SHA-256). Müşterinin FortiGate'indekiyle aynı olduğundan eminsen güven:</p>
+          <code id="d-cert-hash" class="hash"></code>
+          <button id="d-trust" class="primary small">Bu sertifikaya güven ve bağlan</button>
+        </div>
+      </div>
+      <div id="d-warn" class="box warn" hidden><ul id="d-warn-list"></ul></div>
+
+      <dl id="d-stats" class="stats" hidden>
+        <div><dt>Tünel IP</dt><dd id="s-ip" class="mono"></dd></div>
+        <div><dt>Arayüz</dt><dd id="s-if" class="mono"></dd></div>
+        <div><dt>Süre</dt><dd id="s-time" class="mono"></dd></div>
+        <div class="wide"><dt>Bu tünelden giden ağlar</dt><dd id="s-routes" class="mono"></dd></div>
+      </dl>
+
+      <details class="card" id="settings">
+        <summary>Ayarlar</summary>
+        <form id="form" autocomplete="off">
+          <label>Ad<input name="name" required maxlength="64"></label>
+          <div class="row">
+            <label class="grow">Sunucu<input name="host" required class="mono" placeholder="vpn.musteri.com ya da IP"></label>
+            <label class="port">Port<input name="port" type="number" min="1" max="65535" required class="mono"></label>
+          </div>
+          <label>Kullanıcı adı<input name="username" required></label>
+          <label>Parola<input name="password" type="password" placeholder=""></label>
+          <div class="row">
+            <label class="grow">Realm <span class="muted">(çoğu zaman boş)</span><input name="realm" class="mono"></label>
+            <label class="check"><input name="ask_otp" type="checkbox"> Doğrulama kodu (FortiToken) iste</label>
+          </div>
+          <label>Güvenilen sertifika özetleri <span class="muted">(her satıra bir tane)</span>
+            <textarea name="trusted_certs" rows="2" class="mono" spellcheck="false"></textarea>
+          </label>
+          <div class="form-actions">
+            <button type="button" id="btn-delete" class="danger">Profili sil</button>
+            <button type="submit" class="primary">Kaydet</button>
+          </div>
+        </form>
+      </details>
+
+      <details class="card" id="logbox" open>
+        <summary>Günlük</summary>
+        <pre id="log" class="log"></pre>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,17 @@
+[package]
+name = "multigate-vpn"
+version = "0.1.0"
+description = "Connect to several VPN gateways at once from the macOS menu bar"
+license = "MIT"
+repository = "https://github.com/hzkucuk/multigate-vpn"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = { version = "3", features = ["apple-native"] }
+plist = "1"
