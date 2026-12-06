@@ -71,16 +71,21 @@ fn charon_pid_path() -> String {
     format!("{}/charon.pid", dir())
 }
 
-/// charon'un ayarları. Yalnızca PSK + XAuth/EAP-MSCHAPv2 için gerekenler
-/// yüklenir. updown (kabuk betiği çalıştırır), osx-attr (bütün sistemin
-/// DNS'ini değiştirir), sertifika ayrıştırıcıları ve parolayı düz metin
-/// gönderen EAP yöntemleri bilerek yüklenmez.
+/// charon'un ayarları. Yalnızca PSK + XAuth/EAP-MSCHAPv2 ve ağ geçidi
+/// sertifikasının doğrulanması için gerekenler yüklenir. x509, pubkey, pkcs1
+/// ve constraints yalnız sertifika ayrıştırır ve zinciri denetler; pem,
+/// vici'nin sertifika verisini (PEM ya da DER) çözmesi için gerekir ve
+/// kendiliğinden dosya okumaz. Güven kökleri yardımcının içine gömülü Let's
+/// Encrypt kökleridir (CA_CERTS). updown (kabuk betiği çalıştırır), osx-attr
+/// (bütün sistemin DNS'ini değiştirir), revocation/curl (ağdan dosya çeker),
+/// pkcs8 (özel anahtar okur) ve parolayı düz metin gönderen EAP yöntemleri
+/// bilerek yüklenmez.
 fn charon_conf() -> String {
     format!(
         "charon {{\n\
          \x20 load_modular = no\n\
          \x20 load = nonce openssl kdf kernel-pfkey kernel-pfroute socket-default vici \
-         xauth-generic unity eap-identity eap-mschapv2\n\
+         xauth-generic unity eap-identity eap-mschapv2 x509 pubkey pkcs1 pem constraints\n\
          \x20 cisco_unity = yes\n\
          \x20 install_virtual_ip = yes\n\
          \x20 retransmit_tries = 3\n\
@@ -469,8 +474,42 @@ fn reap_orphans(v: &mut Vici, except: &str) {
     }
 }
 
-/// Aynı ağ geçidine (aynı uzak adres) yüklü başka bir bağlantı.
-fn same_gateway(v: &mut Vici, id: &str, remote: &str) -> R<Option<String>> {
+/// Sertifika kipinde sunucu adı: noktalı etiketler, sonda nokta yok, son
+/// etikette en az bir harf (IP ya da sayıya çözülen yazımlar olmaz).
+fn is_dns_name(h: &str) -> bool {
+    !h.ends_with('.')
+        && h.split('.').all(|l| !l.is_empty())
+        && h.rsplit('.')
+            .next()
+            .is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+/// Karşılaştırma için kimlik: "fqdn:" öneki atılır, küçük harfe çevrilir
+/// (charon list-conns'ta kimlikleri öneksiz yazar). Sertifika kipindeki
+/// "CN=..." kimliği '=' içerdiğinden hiçbir kullanıcı adına ya da yerel
+/// kimliğe eşit olamaz.
+fn ident_key(s: &str) -> String {
+    s.strip_prefix("fqdn:").unwrap_or(s).to_ascii_lowercase()
+}
+
+/// Bağlantının yerel kimlikleri (id, eap_id, xauth_id) ve ağ geçidi kimliği.
+fn conn_idents(o: &Opts, remote: &str) -> (Vec<String>, String) {
+    let mut locals: Vec<String> = [&o.user, &o.local_id]
+        .into_iter()
+        .flatten()
+        .map(|s| ident_key(s))
+        .collect();
+    locals.sort();
+    locals.dedup();
+    (locals, ident_key(&remote_id(o, remote)))
+}
+
+/// Yüklü başka bir bağlantıyla çakışma: aynı ağ geçidi adresi ya da kimlik
+/// karışması. Gizli bilgiler sahiplerine (ağ geçidi kimliğine) göre seçilir;
+/// bir bağlantının yerel kimliği başka bir bağlantının ağ geçidi kimliğine
+/// eşitse charon o bağlantının parolasını yanlış sunucuya sunabilir.
+fn conflict(v: &mut Vici, id: &str, o: &Opts, remote: &str) -> R<Option<String>> {
+    let (locals, gw) = conn_idents(o, remote);
     v.register("list-conn")?;
     let mut clash = None;
     v.call("list-conns", Msg::default(), &mut |name, m| {
@@ -478,10 +517,43 @@ fn same_gateway(v: &mut Vici, id: &str, remote: &str) -> R<Option<String>> {
             return;
         }
         for (conn, val) in &m.0 {
-            if let V::M(c) = val {
-                if conn != id && c.strs("remote_addrs").iter().any(|a| a == remote) {
-                    clash = Some(conn.clone());
+            let V::M(c) = val else { continue };
+            if conn == id {
+                continue;
+            }
+            if c.strs("remote_addrs").iter().any(|a| a == remote) {
+                clash = Some(format!(
+                    "{remote} ağ geçidine başka bir IPsec profili ({conn}) zaten bağlı"
+                ));
+                continue;
+            }
+            let mut their_local = Vec::new();
+            let mut their_remote = Vec::new();
+            for (sec, sv) in &c.0 {
+                let V::M(a) = sv else { continue };
+                let keys: &[&str] = if sec.starts_with("local") {
+                    &["id", "eap_id", "xauth_id"]
+                } else if sec.starts_with("remote") {
+                    &["id"]
+                } else {
+                    continue;
+                };
+                for k in keys {
+                    if let Some(x) = a.str(k) {
+                        let x = ident_key(&x);
+                        if sec.starts_with("local") {
+                            their_local.push(x);
+                        } else {
+                            their_remote.push(x);
+                        }
+                    }
                 }
+            }
+            if locals.iter().any(|l| their_remote.contains(l)) || their_local.contains(&gw) {
+                clash = Some(format!(
+                    "kimlik çakışması: bu profilin kullanıcı adı ya da kimliği başka bir \
+                     IPsec profilinin ({conn}) ağ geçidi kimliğiyle aynı"
+                ));
             }
         }
     })?;
@@ -566,7 +638,19 @@ pub struct Opts {
     /// Tünelden geçecek ağlar (remote_ts). Boşsa 0.0.0.0/0 istenir ve ağ
     /// geçidi daraltır.
     pub nets: Vec<String>,
+    /// IKEv2: ağ geçidi pre-shared key yerine sertifikasıyla doğrulanır
+    /// (gömülü Let's Encrypt köklerine zincirlenmeli, adı sunucu adı olmalı);
+    /// kullanıcı EAP-MSCHAPv2 ile. PSK yok.
+    pub gw_cert: bool,
 }
+
+/// Ağ geçidi sertifikası için güven kökleri: ISRG Root X1 (RSA) ve X2
+/// (ECDSA), Let's Encrypt'in kökleri. macOS'un sistem kök deposundan
+/// alındı; SHA-256 parmak izleri testte denetlenir.
+pub const CA_CERTS: [&[u8]; 2] = [
+    include_bytes!("../certs/isrg-root-x1.der"),
+    include_bytes!("../certs/isrg-root-x2.der"),
+];
 
 /// En çok bu kadar `--net`.
 const MAX_NETS: usize = 16;
@@ -629,6 +713,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
     let (mut server, mut user, mut local_id) = (None, None, None);
     let (mut ike, mut dh, mut pfs, mut aggressive) = (1u8, "modp1536", true, true);
     let mut psk_only = false;
+    let mut gw_cert = false;
     let mut nets: Vec<String> = Vec::new();
     for (flag, val) in parse_flags(args)? {
         match flag.as_str() {
@@ -641,7 +726,11 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
             "--pfs" if val == "on" || val == "off" => pfs = val == "on",
             "--mode" if val == "aggressive" || val == "main" => aggressive = val == "aggressive",
             // psk: yalnız ön paylaşımlı anahtar (IKEv2). eap: PSK + EAP-MSCHAPv2.
-            "--auth" if val == "psk" || val == "eap" => psk_only = val == "psk",
+            // cert: ağ geçidi sertifikası + EAP-MSCHAPv2 (IKEv2), PSK yok.
+            "--auth" if val == "psk" || val == "eap" || val == "cert" => {
+                psk_only = val == "psk";
+                gw_cert = val == "cert";
+            }
             "--net" if nets.len() < MAX_NETS && canonical_net(&val).is_some() => {
                 let n = canonical_net(&val).unwrap_or_default();
                 if !nets.contains(&n) {
@@ -665,6 +754,26 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
     } else if user.is_none() {
         return Err("--user eksik".into());
     }
+    if gw_cert {
+        if ike != 2 {
+            return Err("--auth cert yalnızca --ike 2 ile kullanılabilir".into());
+        }
+        // Sertifikadaki ad sunucu adıyla karşılaştırılır; IP ile olmaz. Son
+        // etikette harf şartı "3405803783", "203.0.113.7." gibi IP'ye
+        // çözülen yazımları da dışarıda bırakır.
+        if !server.as_deref().is_some_and(is_dns_name) {
+            return Err("--auth cert ile sunucu bir alan adı olmalı, IP değil".into());
+        }
+        // Yerel kimlik ağ geçidinin kimliğiyle aynı olamaz.
+        let srv = server.as_deref().unwrap_or("");
+        if [&user, &local_id]
+            .into_iter()
+            .flatten()
+            .any(|u| u.eq_ignore_ascii_case(srv))
+        {
+            return Err("kullanıcı adı ya da yerel kimlik sunucu adıyla aynı olamaz".into());
+        }
+    }
     Ok(Opts {
         server: server.ok_or("--server eksik")?,
         user,
@@ -674,6 +783,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
         aggressive,
         local_id,
         nets,
+        gw_cert,
     })
 }
 
@@ -758,7 +868,8 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
         .list("proposals", &ike)
         .kv("dpd_delay", "20s")
         .kv("fragmentation", "yes")
-        .kv("send_certreq", "no");
+        // Sertifika kipinde ağ geçidinin sertifikasını göndermesi istenir.
+        .kv("send_certreq", if o.gw_cert { "yes" } else { "no" });
     if o.ike == 1 {
         conn = conn.kv("rekey_time", "23h");
         let mut psk = Msg::default().kv("auth", "psk");
@@ -811,30 +922,57 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
     if o.ike == 2 {
         child = child.kv("rekey_time", "8h").kv("rand_time", "1h");
     }
-    conn = conn
+    let remote_auth = if o.gw_cert {
+        // Ağ geçidi, sunucu adını taşıyan ve yalnızca gömülü köklere
+        // zincirlenen bir sertifikayla kendini kanıtlamalı.
+        let mut r = Msg::default()
+            .kv("auth", "pubkey")
+            .kv("id", remote_id(o, remote));
+        r.0.push((
+            "cacerts".into(),
+            V::L(CA_CERTS.iter().map(|c| c.to_vec()).collect()),
+        ));
+        r
+    } else {
         // Karşı tarafın kimliği bağlanılan IP'ye sabit: başka bir kimlik
         // gönderen sunucuya bu profilin gizli bilgileri sunulmaz.
-        .sec(
-            "remote-1",
-            Msg::default().kv("auth", "psk").kv("id", remote),
-        )
+        Msg::default().kv("auth", "psk").kv("id", remote)
+    };
+    conn = conn
+        .sec("remote-1", remote_auth)
         .sec("children", Msg::default().sec(id, child));
     Msg::default().sec(id, conn)
 }
 
+/// Ağ geçidinin beklenen kimliği: PSK kiplerinde IP, sertifika kipinde
+/// sertifikanın konusu "CN=<sunucu adı>". FortiGate (localid boşken)
+/// kimlik olarak sertifikanın konusunu (DN) gönderir; vici'de SAN'a karşı
+/// gevşek eşleştirme yok, bu yüzden DN birebir beklenir. Sunucu adı yalnız
+/// [a-z0-9.-] içerir, DN'e başka alan ekleyemez.
+fn remote_id(o: &Opts, remote: &str) -> String {
+    if o.gw_cert {
+        format!("CN={}", o.server.to_ascii_lowercase())
+    } else {
+        remote.to_string()
+    }
+}
+
 fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &str) -> R<()> {
-    // Sahip yalnızca ağ geçidinin kimliği (IP). Yerel kimlik ya da kullanıcı
-    // adı eklenmez: eklenirse bu kimliği kullanan başka bir bağlantı da
-    // eşleşip bu gizli bilgiyi kendi sunucusuna sunabilirdi.
-    let owners = [remote.to_string()];
-    ok(v.simple(
-        "load-shared",
-        Msg::default()
-            .kv("id", format!("{id}-psk"))
-            .kv("type", "ike")
-            .kv("data", psk)
-            .list("owners", &owners),
-    ))?;
+    // Sahip yalnızca ağ geçidinin kimliği (IP ya da sertifikadaki ad). Yerel
+    // kimlik ya da kullanıcı adı eklenmez: eklenirse bu kimliği kullanan
+    // başka bir bağlantı da eşleşip bu gizli bilgiyi kendi sunucusuna
+    // sunabilirdi.
+    let owners = [remote_id(o, remote)];
+    if !o.gw_cert {
+        ok(v.simple(
+            "load-shared",
+            Msg::default()
+                .kv("id", format!("{id}-psk"))
+                .kv("type", "ike")
+                .kv("data", psk)
+                .list("owners", &owners),
+        ))?;
+    }
     if o.user.is_some() {
         ok(v.simple(
             "load-shared",
@@ -952,7 +1090,11 @@ pub fn up(args: &[String]) -> R<u8> {
     if o.user.is_none() && !password.is_empty() {
         return Err("yalnız PSK kipinde parola verilmez".into());
     }
-    if !valid_value(&psk, 256) {
+    if o.gw_cert {
+        if !psk.is_empty() {
+            return Err("sertifika kipinde ön paylaşımlı anahtar verilmez".into());
+        }
+    } else if !valid_value(&psk, 256) {
         return Err("ön paylaşımlı anahtar boş ya da geçersiz karakter içeriyor".into());
     }
     charon_bin()?;
@@ -976,10 +1118,8 @@ pub fn up(args: &[String]) -> R<u8> {
         ensure_charon()?;
         let mut v = Vici::open()?;
         reap_orphans(&mut v, &id);
-        if let Some(other) = same_gateway(&mut v, &id, &remote)? {
-            return Err(format!(
-                "{remote} ağ geçidine başka bir IPsec profili ({other}) zaten bağlı"
-            ));
+        if let Some(why) = conflict(&mut v, &id, &o, &remote)? {
+            return Err(why);
         }
         let mut v = Vici::open()?;
         load(&mut v, &id, &o, &remote, &password, &psk).map_err(|e| {
@@ -1330,6 +1470,135 @@ mod tests {
             &["--server", "203.0.113.7", "--ike", "2", "--auth", "cert"],
         ] {
             assert!(parse_opts(&s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ikev2_gateway_certificate_with_eap() {
+        let o = parse_opts(&s(&[
+            "--server",
+            "VPN.example.com",
+            "--ike",
+            "2",
+            "--auth",
+            "cert",
+            "--user",
+            "ali",
+            "--dh",
+            "14",
+        ]))
+        .unwrap();
+        assert!(o.gw_cert);
+        let m = conn_msg("acme", &o, "203.0.113.7");
+        let Some(V::M(c)) = m.get("acme") else {
+            panic!()
+        };
+        assert_eq!(c.str("send_certreq").as_deref(), Some("yes"));
+        let Some(V::M(l1)) = c.get("local-1") else {
+            panic!()
+        };
+        assert_eq!(l1.str("auth").as_deref(), Some("eap-mschapv2"));
+        assert_eq!(l1.str("eap_id").as_deref(), Some("fqdn:ali"));
+        let Some(V::M(r)) = c.get("remote-1") else {
+            panic!()
+        };
+        // Ağ geçidi PSK ile değil, adı sunucu adı olan bir sertifikayla
+        // ve yalnız gömülü köklere zincirlenerek doğrulanır.
+        assert_eq!(r.str("auth").as_deref(), Some("pubkey"));
+        assert_eq!(r.str("id").as_deref(), Some("CN=vpn.example.com"));
+        let Some(V::L(cas)) = r.get("cacerts") else {
+            panic!()
+        };
+        assert_eq!(cas.len(), CA_CERTS.len());
+        assert_eq!(remote_id(&o, "203.0.113.7"), "CN=vpn.example.com");
+        // Sertifika kipi yalnız IKEv2'de, kullanıcıyla ve alan adıyla.
+        for bad in [
+            &[
+                "--server",
+                "vpn.example.com",
+                "--auth",
+                "cert",
+                "--user",
+                "ali",
+            ][..],
+            &[
+                "--server",
+                "vpn.example.com",
+                "--ike",
+                "2",
+                "--auth",
+                "cert",
+            ],
+            &[
+                "--server",
+                "203.0.113.7",
+                "--ike",
+                "2",
+                "--auth",
+                "cert",
+                "--user",
+                "ali",
+            ],
+        ] {
+            assert!(parse_opts(&s(bad)).is_err(), "{bad:?}");
+        }
+        // IP'ye çözülen yazımlar ve sunucu adıyla aynı kullanıcı/yerel kimlik.
+        for (srv, user, lid) in [
+            ("3405803783", "ali", None),
+            ("203.0.113.7.", "ali", None),
+            ("vpn.example.com.", "ali", None),
+            ("vpn.example.com", "VPN.example.com", None),
+            ("vpn.example.com", "ali", Some("vpn.example.com")),
+        ] {
+            let mut a = vec![
+                "--server", srv, "--ike", "2", "--auth", "cert", "--user", user,
+            ];
+            if let Some(l) = lid {
+                a.extend(["--localid", l]);
+            }
+            assert!(parse_opts(&s(&a)).is_err(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn identities_for_conflict_check() {
+        let o = parse_opts(&s(&[
+            "--server",
+            "VPN.example.com",
+            "--ike",
+            "2",
+            "--auth",
+            "cert",
+            "--user",
+            "Ali",
+        ]))
+        .unwrap();
+        let (locals, gw) = conn_idents(&o, "203.0.113.7");
+        assert_eq!(locals, vec!["ali".to_string()]);
+        assert_eq!(gw, "cn=vpn.example.com");
+        assert_eq!(ident_key("fqdn:VPN.example.com"), "vpn.example.com");
+        assert!(is_dns_name("vpn.example.com"));
+        assert!(!is_dns_name("203.0.113.7"));
+        assert!(!is_dns_name("a..example.com"));
+    }
+
+    #[test]
+    fn embedded_roots_are_the_isrg_roots() {
+        // Herkese açık SHA-256 parmak izleri (letsencrypt.org/certificates).
+        let want = [
+            "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6",
+            "69729b8e15a86efc177a57afb7171dfc64add28c2fca8cf1507e34453ccb1470",
+        ];
+        for (der, fp) in CA_CERTS.iter().zip(want) {
+            let mut child = std::process::Command::new("/usr/bin/shasum")
+                .args(["-a", "256"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(der).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).starts_with(fp));
         }
     }
 

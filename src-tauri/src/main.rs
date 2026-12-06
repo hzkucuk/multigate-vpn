@@ -82,39 +82,8 @@ async fn save_profile(
     psk: Option<String>,
 ) -> Result<Profile, String> {
     let mut profile = profile;
-    let mut secret = password.filter(|p| !p.trim().is_empty());
-    if profile.kind == profiles::Kind::Ipsec {
-        let psk = psk.filter(|p| !p.trim().is_empty());
-        if secret.is_some() || psk.is_some() {
-            // Biri boş bırakıldıysa Anahtar Zinciri'ndeki değeri koru.
-            let old = if profile.id.is_empty() {
-                None
-            } else {
-                profiles::get_secret(&profile.id)
-            };
-            let old = old.as_deref().and_then(profiles::split_ipsec);
-            let psk = psk.as_deref().or(old.map(|o| o.0));
-            let psk_only = profile.psk_only && profile.ike_version == 2;
-            let pw = if psk_only {
-                Some("")
-            } else {
-                secret
-                    .as_deref()
-                    .or(old.map(|o| o.1))
-                    .filter(|p| !p.is_empty())
-            };
-            let (Some(psk), Some(pw)) = (psk, pw) else {
-                return Err(if psk_only {
-                    "IPsec için ön paylaşımlı anahtar gerekli".into()
-                } else {
-                    "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli".into()
-                });
-            };
-            secret = Some(profiles::ipsec_secret(psk, pw, psk_only)?);
-        }
-    }
     if profile.kind == profiles::Kind::Wireguard {
-        if let Some(conf) = &secret {
+        if let Some(conf) = password.as_deref().filter(|c| !c.trim().is_empty()) {
             // Gizli bilgiyi kaydetmeden önce denetle; listede uç noktayı göster.
             profiles::check_wireguard(conf)?;
             profile.host = profiles::wireguard_endpoint(conf).unwrap_or_else(|| "WireGuard".into());
@@ -122,10 +91,43 @@ async fn save_profile(
             profile.host = "WireGuard".into();
         }
     }
+    // Gizli bilgi kararı, kaydedilecek (normalize edilmiş) hâle göre ve
+    // profil yazılmadan önce verilir: hata varsa hiçbir şey değişmez.
+    profiles::prepare(&mut profile)?;
+    let was_prompting = app
+        .store
+        .lock()
+        .unwrap()
+        .get(&profile.id)
+        .is_some_and(|old| old.needs_prompt());
+    let id = profile.id.clone();
+    let action = profiles::plan_secret(
+        &profile,
+        password.as_deref(),
+        psk.as_deref(),
+        was_prompting,
+        || {
+            if id.is_empty() {
+                None
+            } else {
+                profiles::get_secret(&id)
+            }
+        },
+    )?;
     let saved = app.store.lock().unwrap().upsert(profile)?;
-    if let Some(sec) = secret {
-        profiles::set_secret(saved.kind, &saved.id, &sec)?;
-        app.store.lock().unwrap().mark_secret(&saved.id, true);
+    match action {
+        profiles::SecretAction::Keep => {}
+        profiles::SecretAction::Store(sec) => {
+            profiles::set_secret(saved.kind, &saved.id, &sec)?;
+            app.store.lock().unwrap().mark_secret(&saved.id, true);
+        }
+        profiles::SecretAction::Delete => {
+            let had = app.store.lock().unwrap().has_secret(&saved.id);
+            if had {
+                let _ = profiles::delete_secret(&saved.id);
+                app.store.lock().unwrap().mark_secret(&saved.id, false);
+            }
+        }
     }
     refresh_names(&app);
     rebuild_tray(&handle);
@@ -135,14 +137,63 @@ async fn save_profile(
 #[tauri::command]
 async fn delete_profile(app: TState<'_, App>, handle: AppHandle, id: String) -> Result<(), String> {
     app.mgr.disconnect(&id);
+    app.mgr.forget(&id);
     app.store.lock().unwrap().remove(&id)?;
     refresh_names(&app);
     rebuild_tray(&handle);
     Ok(())
 }
 
+/// Bağlanmak için profil ve gizli bilgi. Parola soruluyorsa `session`'daki
+/// kullanıcı adı/parola kullanılır (IPsec'te PSK Anahtar Zinciri'nden);
+/// sorulmuyorsa Anahtar Zinciri'ndeki kayıt.
+fn resolve(
+    app: &App,
+    p: &Profile,
+    session: Option<&vpn::Session>,
+) -> Result<(Profile, String), String> {
+    let mut p = p.clone();
+    if !p.needs_prompt() {
+        let Some(secret) = profiles::get_secret(&p.id) else {
+            app.store.lock().unwrap().mark_secret(&p.id, false);
+            return Err("Bu profil için kayıtlı parola ya da yapılandırma yok".into());
+        };
+        return Ok((p, secret));
+    }
+    let s = session.ok_or("Parola gerekli")?;
+    if !profiles::valid_password(&s.password) {
+        return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
+    }
+    if p.ask_username {
+        p.username = s.username.clone().unwrap_or_default();
+        if p.username.is_empty() {
+            return Err("Kullanıcı adı gerekli".into());
+        }
+        profiles::validate(&p)?;
+    }
+    let secret = if p.kind == profiles::Kind::Ipsec && p.gw_cert {
+        profiles::cert_secret(&s.password)?
+    } else if p.kind == profiles::Kind::Ipsec {
+        let stored = profiles::get_secret(&p.id);
+        let Some((psk, _)) = stored.as_deref().and_then(profiles::split_ipsec) else {
+            app.store.lock().unwrap().mark_secret(&p.id, false);
+            return Err("Ön paylaşımlı anahtar kayıtlı değil; ayarlardan girip kaydet".into());
+        };
+        profiles::ipsec_secret(psk, &s.password, false)?
+    } else {
+        s.password.clone()
+    };
+    Ok((p, secret))
+}
+
 #[tauri::command]
-async fn connect(app: TState<'_, App>, id: String, otp: Option<String>) -> Result<(), String> {
+async fn connect(
+    app: TState<'_, App>,
+    id: String,
+    otp: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<(), String> {
     let p = app
         .store
         .lock()
@@ -150,11 +201,127 @@ async fn connect(app: TState<'_, App>, id: String, otp: Option<String>) -> Resul
         .get(&id)
         .cloned()
         .ok_or("Profil bulunamadı")?;
-    let Some(pw) = profiles::get_secret(&id) else {
-        app.store.lock().unwrap().mark_secret(&id, false);
-        return Err("Bu profil için kayıtlı parola ya da yapılandırma yok".into());
-    };
-    app.mgr.connect(&p, &pw, otp.as_deref())
+    let session = p.needs_prompt().then(|| vpn::Session {
+        username: username
+            .map(|u| u.trim().to_string())
+            .filter(|u| p.ask_username && !u.is_empty()),
+        password: password.unwrap_or_default(),
+    });
+    let (prof, secret) = resolve(&app, &p, session.as_ref())?;
+    app.mgr
+        .connect(&prof, &secret, otp.as_deref(), session, false)
+}
+
+/// Kurulu yardımcının durumu: "ok" | "missing" | "outdated".
+fn helper_state() -> &'static str {
+    match Command::new("/usr/bin/sudo")
+        .args(["-n", vpn::HELPER, "version"])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            // Sürüm aynı olsa da içerik farklıysa (aynı sürümle yeniden derlenmiş
+            // yardımcı) güncelleme gerekir: kurulu kopyanın özeti, pakete giren
+            // yardımcının derleme anında gömülen özetiyle karşılaştırılır.
+            let sha = env!("HELPER_SHA256");
+            let same_bits = sha.is_empty()
+                || Command::new("/sbin/sha256")
+                    .args(["-q", vpn::HELPER])
+                    .output()
+                    .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).trim() == sha);
+            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") && same_bits {
+                "ok"
+            } else {
+                "outdated"
+            }
+        }
+        _ => "missing",
+    }
+}
+
+/// Yeniden bağlanmadan hemen önce: profil hâlâ var ve izin veriyor mu,
+/// yardımcı hazır mı, kimlik bilgisi elde mi?
+fn reconnect_secret(
+    app: &App,
+    id: &str,
+    session: Option<&vpn::Session>,
+) -> Result<(Profile, String), String> {
+    let p = app
+        .store
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or("profil silinmiş")?;
+    if !p.auto_reconnect {
+        return Err("profilde yeniden bağlanma kapalı".into());
+    }
+    if p.ask_otp {
+        return Err("doğrulama kodu gerekiyor".into());
+    }
+    if helper_state() != "ok" {
+        return Err("yardımcı kurulu değil ya da güncel değil".into());
+    }
+    if p.needs_prompt() && session.is_none() {
+        return Err("parola bellekte yok, yeniden girilmeli".into());
+    }
+    resolve(app, &p, session)
+}
+
+/// Açılışta bağlanması istenen profilleri bağlar. Parolası sorulan,
+/// doğrulama kodu isteyen ya da gizli bilgisi kayıtlı olmayanlar atlanır.
+fn connect_on_launch(handle: &AppHandle) {
+    let app = handle.state::<App>();
+    let wanted: Vec<Profile> = app
+        .store
+        .lock()
+        .unwrap()
+        .profiles
+        .iter()
+        .filter(|p| p.connect_on_launch)
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let helper_ok = helper_state() == "ok";
+    for p in wanted {
+        let skip = |why: &str| {
+            app.mgr
+                .note(&p.id, &format!("[açılışta bağlan] atlandı: {why}"))
+        };
+        if matches!(
+            app.mgr.info(&p.id).state,
+            State::Connected | State::Connecting | State::Disconnecting
+        ) {
+            continue;
+        }
+        if !helper_ok {
+            skip("yardımcı kurulu değil ya da güncel değil");
+            continue;
+        }
+        if p.ask_otp {
+            skip("doğrulama kodu gerekiyor");
+            continue;
+        }
+        if p.needs_prompt() {
+            skip("parola (ya da kullanıcı adı) her bağlantıda soruluyor");
+            continue;
+        }
+        if !app.store.lock().unwrap().has_secret(&p.id) {
+            skip("parola ya da yapılandırma kayıtlı değil");
+            continue;
+        }
+        match resolve(&app, &p, None) {
+            Ok((prof, secret)) => {
+                app.mgr.note(&p.id, "[açılışta bağlan] bağlanılıyor");
+                if let Err(e) = app.mgr.connect(&prof, &secret, None, None, true) {
+                    app.mgr
+                        .note(&p.id, &format!("[açılışta bağlan] başarısız: {e}"));
+                }
+            }
+            Err(e) => skip(&e),
+        }
+    }
 }
 
 #[tauri::command]
@@ -208,28 +375,7 @@ async fn setup_status() -> Result<SetupStatus, String> {
     ]
     .iter()
     .any(|p| std::path::Path::new(p).is_file());
-    let helper = match Command::new("/usr/bin/sudo")
-        .args(["-n", vpn::HELPER, "version"])
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            // Sürüm aynı olsa da içerik farklıysa (aynı sürümle yeniden derlenmiş
-            // yardımcı) güncelleme gerekir: kurulu kopyanın özeti, pakete giren
-            // yardımcının derleme anında gömülen özetiyle karşılaştırılır.
-            let sha = env!("HELPER_SHA256");
-            let same_bits = sha.is_empty()
-                || Command::new("/sbin/sha256")
-                    .args(["-q", vpn::HELPER])
-                    .output()
-                    .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).trim() == sha);
-            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") && same_bits {
-                "ok"
-            } else {
-                "outdated"
-            }
-        }
-        _ => "missing",
-    };
+    let helper = helper_state();
     Ok(SetupStatus {
         openfortivpn,
         openconnect,
@@ -366,6 +512,7 @@ fn rebuild_tray(handle: &AppHandle) {
                     Some(ip) => format!("  —  {ip}"),
                     None => "  —  bağlı".into(),
                 },
+                State::Connecting if info.reconnect.is_some() => "  —  yeniden bağlanıyor…".into(),
                 State::Connecting => "  —  bağlanıyor…".into(),
                 State::Disconnecting => "  —  kesiliyor…".into(),
                 State::Error => "  —  ⚠︎ hata".into(),
@@ -474,16 +621,17 @@ fn on_menu(handle: &AppHandle, id: &str) {
                         (store.get(pid).cloned(), store.has_secret(pid))
                     };
                     let Some(p) = p else { return };
-                    // Parola yoksa, OTP gerekiyorsa ya da sertifika onayı bekliyorsa pencereyi aç.
-                    if p.ask_otp || info.pending_cert.is_some() || !has {
+                    // Parola yoksa ya da her seferinde soruluyorsa, OTP
+                    // gerekiyorsa ya da sertifika onayı bekliyorsa pencereyi aç.
+                    if p.ask_otp || p.needs_prompt() || info.pending_cert.is_some() || !has {
                         show_window(handle, Some(pid));
                     } else {
                         // Anahtar Zinciri izin sorabilir: ana iş parçacığını bekletme.
                         let h = handle.clone();
                         std::thread::spawn(move || {
                             let app = h.state::<App>();
-                            let ok = profiles::get_secret(&p.id)
-                                .map(|pw| app.mgr.connect(&p, &pw, None).is_ok())
+                            let ok = resolve(&app, &p, None)
+                                .map(|(p, pw)| app.mgr.connect(&p, &pw, None, None, false).is_ok())
                                 .unwrap_or(false);
                             if !ok {
                                 show_window(&h, Some(&p.id));
@@ -521,6 +669,11 @@ fn main() {
                 mgr: mgr.clone(),
             });
             refresh_names(&app.state::<App>());
+
+            let h = app.handle().clone();
+            mgr.set_resolver(Arc::new(move |id, session| {
+                reconnect_secret(&h.state::<App>(), id, session)
+            }));
 
             let handle = app.handle().clone();
             mgr.set_notify(Arc::new(move || {
@@ -563,7 +716,11 @@ fn main() {
                     let _ = h.emit("vpn-changed", ());
                 });
             }
-            std::thread::spawn(move || mgr.reconcile(&known));
+            let h = app.handle().clone();
+            std::thread::spawn(move || {
+                mgr.reconcile(&known);
+                connect_on_launch(&h);
+            });
             Ok(())
         })
         .on_window_event(|w, e| {

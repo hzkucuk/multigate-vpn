@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,112 @@ pub struct ConnInfo {
     /// "Interface … is UP." satırı onu ezmez.
     #[serde(skip)]
     pub iface_pinned: bool,
+    /// Kendiliğinden düşen tünel yeniden kuruluyor. Durum bu sırada
+    /// `Connecting` kalır; menü çubuğu sayacı yalnız `Connected`'ı sayar.
+    pub reconnect: Option<Reconnect>,
+}
+
+/// Yeniden bağlanma durumu (arayüzde gösterilir).
+#[derive(Clone, Debug, Serialize, Default, PartialEq, Eq)]
+pub struct Reconnect {
+    /// Kaçıncı deneme (1'den başlar).
+    pub attempt: u32,
+    /// Bu denemeden önceki bekleme, saniye.
+    pub delay: u64,
+    /// Bekleniyorsa denemenin başlayacağı an (Unix saniyesi); deneme
+    /// sürüyorsa `None`.
+    pub next_at: Option<u64>,
+}
+
+/// Bağlanırken kullanıcıdan alınan kimlik bilgisi. Yalnızca bellekte,
+/// bağlantı (ve yeniden bağlanma denemeleri) sürdükçe tutulur; diske,
+/// günlüğe ya da arayüze giden duruma yazılmaz. `Debug` bilerek yok.
+#[derive(Clone)]
+pub struct Session {
+    pub username: Option<String>,
+    pub password: String,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // En iyi çaba: bellekteki parolanın üzerine yaz.
+        let mut b = std::mem::take(&mut self.password).into_bytes();
+        b.fill(0);
+        std::hint::black_box(&b);
+    }
+}
+
+/// Yeniden bağlanmadan önceki bekleme: 5, 10, 30, sonra hep 60 saniye.
+pub fn reconnect_delay(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 5,
+        2 => 10,
+        3 => 30,
+        _ => 60,
+    }
+}
+
+/// Tünel bittiğinde bilinenler.
+#[derive(Clone, Copy)]
+struct RetryInput {
+    /// Kullanıcı "Kes"e bastı.
+    user_stopped: bool,
+    /// Uygulama çıkıyor.
+    quitting: bool,
+    /// Profilde açık ve doğrulama kodu istenmiyor.
+    auto_reconnect: bool,
+    /// Tünel bir kez kuruldu, zaten yeniden deneniyordu ya da açılışta
+    /// kalıcı bağlanma istendi.
+    was_up: bool,
+    /// Kimlik doğrulama hatası, sertifika onayı ya da kurulu olmayan yardımcı.
+    fatal: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryDecision {
+    Retry,
+    /// Yeniden bağlanılmaz; varsa günlüğe yazılacak neden.
+    Stop(Option<&'static str>),
+}
+
+fn retry_decision(i: &RetryInput) -> RetryDecision {
+    if i.user_stopped || i.quitting || !i.auto_reconnect || !i.was_up {
+        return RetryDecision::Stop(None);
+    }
+    if i.fatal {
+        return RetryDecision::Stop(Some("kimlik doğrulama ya da sertifika onayı gerekiyor"));
+    }
+    RetryDecision::Retry
+}
+
+/// Satır, yeniden denemekle düzelmeyecek bir kimlik doğrulama sorunu mu
+/// (yanlış parola, PSK, doğrulama kodu isteniyor)? Metinler motorların
+/// kendi iletileri: openfortivpn 1.24, openconnect 9.21 (`strings` ile
+/// doğrulandı), strongSwan için `ipsec_error` ile aynı kalıplar.
+fn auth_failure(kind: Kind, line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    match kind {
+        Kind::Fortinet => {
+            l.contains("could not authenticate to gateway")
+                || l.contains("could not authenticate to the gateway")
+                || l.contains("two-factor authentication token")
+                || l.contains("please enter one-time password")
+        }
+        Kind::Openconnect => {
+            l.contains("login failed")
+                || l.contains("authentication failure")
+                || l.contains("incorrect device id or password")
+                || l.contains("password expired")
+        }
+        Kind::Ipsec => {
+            l.contains("hash does not match")
+                || l.contains("integrity check failed")
+                || l.contains("authentication_failed")
+                || (l.contains("xauth") && l.contains("failed"))
+                || (l.contains("eap method") && l.contains("failed"))
+        }
+        Kind::Wireguard => false,
+    }
 }
 
 #[derive(Default)]
@@ -56,14 +163,37 @@ struct Conn {
     ever_up: bool,
     /// Yardımcının stdin'i. Bırakılınca yardımcı tüneli indirir.
     pipe: Option<ChildStdin>,
+    /// Profilde yeniden bağlanma açık (ve doğrulama kodu istenmiyor).
+    auto_reconnect: bool,
+    /// İlk bağlantı kurulamasa da yeniden denenir (açılışta bağlanma).
+    persistent: bool,
+    /// Bu denemede kimlik doğrulama hatası ya da kurulu olmayan yardımcı
+    /// görüldü: yeniden denemek işe yaramaz.
+    fatal: bool,
+    /// Ardışık yeniden bağlanma denemesi sayısı; bağlanınca sıfırlanır.
+    retry: u32,
+    /// Bekleme zamanlayıcısı kuruldu, deneme henüz başlamadı.
+    waiting: bool,
+    /// Zamanlayıcı kuşağı: iptal edilen beklemeler eski kuşakta kalır.
+    timer: u64,
+    /// Kullanıcının bu bağlantı için girdiği kimlik bilgisi.
+    session: Option<Session>,
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Yeniden bağlanırken güncel profili ve gizli bilgiyi verir. `Err`,
+/// yeniden bağlanmanın durması gerektiğini ve nedenini bildirir.
+pub type Resolver =
+    Arc<dyn Fn(&str, Option<&Session>) -> Result<(Profile, String), String> + Send + Sync>;
 
 pub struct Manager {
     conns: Mutex<HashMap<String, Conn>>,
     notify: Mutex<Option<Notify>>,
     names: Mutex<HashMap<String, String>>,
+    resolver: Mutex<Option<Resolver>>,
+    /// Uygulama çıkıyor: düşen tüneller yeniden kurulmaz.
+    quitting: AtomicBool,
 }
 
 fn now() -> u64 {
@@ -133,11 +263,30 @@ impl Manager {
             conns: Mutex::default(),
             notify: Mutex::default(),
             names: Mutex::default(),
+            resolver: Mutex::default(),
+            quitting: AtomicBool::new(false),
         })
     }
 
     pub fn set_notify(&self, f: Notify) {
         *self.notify.lock().unwrap() = Some(f);
+    }
+
+    pub fn set_resolver(&self, f: Resolver) {
+        *self.resolver.lock().unwrap() = Some(f);
+    }
+
+    /// Uygulamanın kendi notu: pencere günlüğüne ve dosyaya yazılır.
+    pub fn note(&self, id: &str, line: &str) {
+        self.push_log(id, line);
+        self.changed();
+    }
+
+    /// Profil silinirken: bellekteki kimlik bilgisini bırak.
+    pub fn forget(&self, id: &str) {
+        if let Some(c) = self.conns.lock().unwrap().get_mut(id) {
+            c.session = None;
+        }
     }
 
     /// Uyarı metinlerinde profil adlarını gösterebilmek için.
@@ -203,18 +352,23 @@ impl Manager {
     }
 
     fn mark_up(&self, id: &str) {
-        let me_up = {
+        let back = {
             let mut conns = self.conns.lock().unwrap();
             let Some(c) = conns.get_mut(id) else { return };
             c.info.state = State::Connected;
             c.info.since = Some(now());
             c.info.error = None;
+            c.info.reconnect = None;
             c.ever_up = true;
-            true
+            std::mem::take(&mut c.retry)
         };
-        if me_up {
-            self.changed();
+        if back > 0 {
+            self.push_log(
+                id,
+                &format!("[yeniden bağlan] bağlantı geri geldi ({back}. deneme)"),
+            );
         }
+        self.changed();
     }
 
     /// Motorlardan ve yardımcıdan gelen her satırı yorumlar.
@@ -231,6 +385,9 @@ impl Manager {
             let c = conns.entry(id.to_string()).or_default();
             let kind = c.kind;
             let ever_up = c.ever_up;
+            if !ever_up && auth_failure(kind, line) {
+                c.fatal = true;
+            }
             let i = &mut c.info;
 
             // Ortak: yardımcı ve sudo.
@@ -245,7 +402,9 @@ impl Manager {
                 i.error = Some(
                     "Yardımcı kurulu değil. Pencerenin üstündeki “Yardımcıyı kur”a bas.".into(),
                 );
+                c.fatal = true;
             }
+            let i = &mut c.info;
 
             match kind {
                 Kind::Fortinet => {
@@ -380,12 +539,18 @@ impl Manager {
         });
     }
 
-    /// `secret`: Fortinet/OpenConnect için parola, WireGuard için yapılandırma.
+    /// Kullanıcının (ya da açılışta bağlanmanın) başlattığı bağlantı.
+    /// `secret`: Fortinet/OpenConnect için parola, WireGuard için yapılandırma,
+    /// IPsec için "PSK\nparola". `session`: kullanıcıdan alınan kimlik
+    /// bilgisi; yeniden bağlanırken kullanılmak üzere bellekte tutulur.
+    /// `persistent`: ilk deneme başarısız olsa da yeniden denenir.
     pub fn connect(
         self: &Arc<Self>,
         p: &Profile,
         secret: &str,
         otp: Option<&str>,
+        session: Option<Session>,
+        persistent: bool,
     ) -> Result<(), String> {
         {
             let mut conns = self.conns.lock().unwrap();
@@ -396,13 +561,92 @@ impl Manager {
             ) {
                 return Err("Bu profil zaten bağlı ya da bağlanıyor".into());
             }
-            c.kind = p.kind;
             c.info = ConnInfo {
                 state: State::Connecting,
                 ..Default::default()
             };
-            c.ever_up = false;
             c.log.clear();
+            c.retry = 0;
+            c.persistent = persistent;
+            // Kimlik bilgisi yalnız yeniden bağlanmada işe yarar; gerekmiyorsa
+            // bellekte tutulmaz.
+            c.session = session.filter(|_| p.auto_reconnect && !p.ask_otp);
+            c.timer += 1;
+            c.waiting = false;
+        }
+        self.start(p, secret, otp)
+    }
+
+    /// Bekleme bitti: güncel bilgilerle yeniden bağlan.
+    fn retry_now(self: &Arc<Self>, id: &str, gen: u64) {
+        let session = {
+            let conns = self.conns.lock().unwrap();
+            let Some(c) = conns.get(id) else { return };
+            if c.timer != gen || !c.waiting {
+                return;
+            }
+            c.session.clone()
+        };
+        let resolver = self.resolver.lock().unwrap().clone();
+        let resolved = match resolver {
+            Some(r) => r(id, session.as_ref()),
+            None => Err("uygulama hazır değil".into()),
+        };
+        drop(session);
+        // Çözümleme sırasında (Anahtar Zinciri, yardımcı denetimi) kullanıcı
+        // "Kes"e basmış olabilir.
+        let attempt = {
+            let mut conns = self.conns.lock().unwrap();
+            let Some(c) = conns.get_mut(id) else { return };
+            if c.timer != gen || !c.waiting {
+                return;
+            }
+            c.waiting = false;
+            if let Err(why) = &resolved {
+                c.retry = 0;
+                c.session = None;
+                c.info = ConnInfo {
+                    state: State::Error,
+                    error: Some(format!("Bağlantı koptu; yeniden bağlanılmadı: {why}.")),
+                    ..Default::default()
+                };
+            } else if let Some(r) = c.info.reconnect.as_mut() {
+                r.next_at = None;
+            }
+            c.retry
+        };
+        match resolved {
+            Ok((p, secret)) => {
+                self.push_log(id, &format!("[yeniden bağlan] {attempt}. deneme başlıyor"));
+                let _ = self.start(&p, &secret, None);
+            }
+            Err(why) => {
+                self.push_log(id, &format!("[yeniden bağlan] durduruldu: {why}"));
+                self.changed();
+            }
+        }
+    }
+
+    /// Yardımcıyı başlatır. Durum önceden `Connecting` yapılmış olmalı.
+    fn start(self: &Arc<Self>, p: &Profile, secret: &str, otp: Option<&str>) -> Result<(), String> {
+        {
+            let mut conns = self.conns.lock().unwrap();
+            let c = conns.entry(p.id.clone()).or_default();
+            if c.info.state != State::Connecting {
+                // Bu arada kullanıcı kesti.
+                return Err("Bağlantı iptal edildi".into());
+            }
+            c.kind = p.kind;
+            c.ever_up = false;
+            c.fatal = false;
+            // Doğrulama kodu isteyen profil kendiliğinden yeniden bağlanamaz.
+            c.auto_reconnect = p.auto_reconnect && !p.ask_otp;
+            let reconnect = c.info.reconnect.take();
+            c.info = ConnInfo {
+                state: State::Connecting,
+                reconnect,
+                ..Default::default()
+            };
         }
         self.changed();
 
@@ -449,8 +693,11 @@ impl Manager {
             }
             Kind::Ipsec => {
                 let psk_only = p.psk_only && p.ike_version == 2;
-                let Some((psk, password)) = crate::profiles::split_ipsec(secret)
-                    .filter(|(_, pw)| psk_only || !pw.is_empty())
+                let gw_cert = p.gw_cert && p.ike_version == 2;
+                let Some((psk, password)) =
+                    crate::profiles::split_ipsec(secret).filter(|(psk, pw)| {
+                        (psk_only || !pw.is_empty()) && (gw_cert || !psk.is_empty())
+                    })
                 else {
                     let msg = "Kayıtlı IPsec bilgisi eksik; PSK ve parolayı yeniden kaydet";
                     self.fail(&p.id, msg.into());
@@ -462,8 +709,13 @@ impl Manager {
                 if psk_only {
                     args.extend(["--auth".into(), "psk".into()]);
                 } else {
+                    if gw_cert {
+                        args.extend(["--auth".into(), "cert".into()]);
+                    }
                     args.extend(["--user".into(), p.username.clone()]);
                 }
+                // Sertifika kipinde yardımcı PSK satırını boş bekler.
+                let psk = if gw_cert { "" } else { psk };
                 args.extend(["--ike".into(), p.ike_version.to_string()]);
                 args.extend(["--dh".into(), p.dh_group.to_string()]);
                 args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
@@ -536,8 +788,11 @@ impl Manager {
         Ok(())
     }
 
-    /// Süreç tabanlı bir tünel bittiğinde durumu toparlar.
-    fn finish(&self, id: &str) {
+    /// Süreç tabanlı bir tünel bittiğinde durumu toparlar. Tünel kullanıcı
+    /// istemeden düştüyse ve profil izin veriyorsa yeniden bağlanmayı kurar.
+    fn finish(self: &Arc<Self>, id: &str) {
+        let mut retry = None;
+        let mut stopped = None;
         {
             let mut conns = self.conns.lock().unwrap();
             let c = conns.entry(id.to_string()).or_default();
@@ -547,17 +802,64 @@ impl Manager {
             let log = std::mem::take(&mut c.log);
             c.info = ConnInfo::default();
             c.log = log;
-            if !user_stopped {
-                c.info.state = State::Error;
-                c.info.error = if err.is_some() || pending.is_some() {
-                    c.info.pending_cert = pending;
-                    err
-                } else if !c.ever_up {
-                    Some("Bağlantı kurulamadı. Ayrıntı günlükte.".into())
-                } else {
-                    Some("Bağlantı beklenmedik biçimde koptu.".into())
-                };
+            let decision = retry_decision(&RetryInput {
+                user_stopped,
+                quitting: self.quitting.load(Ordering::SeqCst),
+                auto_reconnect: c.auto_reconnect,
+                was_up: c.ever_up || c.retry > 0 || c.persistent,
+                fatal: c.fatal || pending.is_some(),
+            });
+            match decision {
+                RetryDecision::Retry => {
+                    c.retry += 1;
+                    let delay = reconnect_delay(c.retry);
+                    c.info.state = State::Connecting;
+                    c.info.reconnect = Some(Reconnect {
+                        attempt: c.retry,
+                        delay,
+                        next_at: Some(now() + delay),
+                    });
+                    c.waiting = true;
+                    c.timer += 1;
+                    let why = err.unwrap_or_else(|| {
+                        if c.ever_up {
+                            "tünel kapandı".into()
+                        } else {
+                            "bağlantı kurulamadı".into()
+                        }
+                    });
+                    retry = Some((c.timer, c.retry, delay, why));
+                }
+                RetryDecision::Stop(why) => {
+                    c.retry = 0;
+                    c.session = None;
+                    stopped = why;
+                    if !user_stopped {
+                        c.info.state = State::Error;
+                        c.info.error = if err.is_some() || pending.is_some() {
+                            c.info.pending_cert = pending;
+                            err
+                        } else if !c.ever_up {
+                            Some("Bağlantı kurulamadı. Ayrıntı günlükte.".into())
+                        } else {
+                            Some("Bağlantı beklenmedik biçimde koptu.".into())
+                        };
+                    }
+                }
             }
+        }
+        if let Some((gen, attempt, delay, why)) = retry {
+            self.push_log(
+                id,
+                &format!("[yeniden bağlan] {why}; {attempt}. deneme {delay} sn sonra"),
+            );
+            let (me, id) = (self.clone(), id.to_string());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(delay));
+                me.retry_now(&id, gen);
+            });
+        } else if let Some(why) = stopped {
+            self.push_log(id, &format!("[yeniden bağlan] yapılmadı: {why}"));
         }
         self.changed();
         self.analyze();
@@ -567,6 +869,9 @@ impl Manager {
         if let Some(c) = self.conns.lock().unwrap().get_mut(id) {
             c.info.state = State::Error;
             c.info.error = Some(msg);
+            c.info.reconnect = None;
+            c.retry = 0;
+            c.session = None;
         }
         self.changed();
     }
@@ -575,15 +880,33 @@ impl Manager {
         // Kendi başlattığımız tünelde boruyu bırakmak yeter: yardımcı tüneli
         // indirir, bekleyen iş parçacığı da durumu toparlar. Önceki oturumdan
         // kalanlarda yardımcının disconnect komutunu kullanırız.
+        let mut cancelled = false;
         let pipe = {
             let mut conns = self.conns.lock().unwrap();
             let Some(c) = conns.get_mut(id) else { return };
-            if !matches!(c.info.state, State::Connected | State::Connecting) {
-                return;
+            // Kullanıcı kesti: bellekteki kimlik bilgisi bırakılır.
+            c.session = None;
+            if c.waiting {
+                // Yeniden bağlanma beklemesi: süreç yok, zamanlayıcıyı iptal et.
+                c.waiting = false;
+                c.timer += 1;
+                c.retry = 0;
+                c.info = ConnInfo::default();
+                cancelled = true;
+                None
+            } else {
+                if !matches!(c.info.state, State::Connected | State::Connecting) {
+                    return;
+                }
+                c.info.state = State::Disconnecting;
+                c.pipe.take()
             }
-            c.info.state = State::Disconnecting;
-            c.pipe.take()
         };
+        if cancelled {
+            self.push_log(id, "[yeniden bağlan] kullanıcı iptal etti");
+            self.changed();
+            return;
+        }
         self.changed();
         if let Some(pipe) = pipe {
             drop(pipe);
@@ -602,8 +925,18 @@ impl Manager {
         });
     }
 
-    /// Çıkarken: hepsini kes ve bitmesini bekle.
+    /// Çıkarken: hepsini kes ve bitmesini bekle. Bundan sonra düşen
+    /// tüneller yeniden kurulmaz.
     pub fn disconnect_all_blocking(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+        for c in self.conns.lock().unwrap().values_mut() {
+            c.session = None;
+            if c.waiting {
+                c.waiting = false;
+                c.timer += 1;
+                c.info = ConnInfo::default();
+            }
+        }
         let handles: Vec<_> = self
             .active_ids()
             .into_iter()
@@ -964,5 +1297,90 @@ mod tests {
             .contains("DH"));
         assert!(ipsec_error("giving up after 3 retransmits").is_some());
         assert_eq!(ipsec_error("establishing CHILD_SA acme"), None);
+    }
+
+    #[test]
+    fn reconnect_backoff() {
+        let d: Vec<u64> = (1..=7).map(reconnect_delay).collect();
+        assert_eq!(d, vec![5, 10, 30, 60, 60, 60, 60]);
+        assert_eq!(reconnect_delay(u32::MAX), 60);
+    }
+
+    #[test]
+    fn reconnect_only_after_unexpected_drop() {
+        let base = RetryInput {
+            user_stopped: false,
+            quitting: false,
+            auto_reconnect: true,
+            was_up: true,
+            fatal: false,
+        };
+        assert_eq!(retry_decision(&base), RetryDecision::Retry);
+        for i in [
+            RetryInput {
+                user_stopped: true,
+                ..base
+            },
+            RetryInput {
+                quitting: true,
+                ..base
+            },
+            RetryInput {
+                auto_reconnect: false,
+                ..base
+            },
+            // İlk bağlantı hiç kurulamadı.
+            RetryInput {
+                was_up: false,
+                ..base
+            },
+        ] {
+            assert_eq!(retry_decision(&i), RetryDecision::Stop(None));
+        }
+        assert!(matches!(
+            retry_decision(&RetryInput {
+                fatal: true,
+                ..base
+            }),
+            RetryDecision::Stop(Some(_))
+        ));
+    }
+
+    #[test]
+    fn auth_failures_stop_reconnect() {
+        // openfortivpn 1.24
+        assert!(auth_failure(
+            Kind::Fortinet,
+            "ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc."
+        ));
+        assert!(auth_failure(
+            Kind::Fortinet,
+            "Two-factor authentication token: "
+        ));
+        assert!(!auth_failure(
+            Kind::Fortinet,
+            "ERROR:  connect: Operation timed out"
+        ));
+        // openconnect 9.21 (AnyConnect sunucu iletisi ve Pulse)
+        assert!(auth_failure(Kind::Openconnect, "Login failed."));
+        assert!(auth_failure(
+            Kind::Openconnect,
+            "Authentication failure: Account locked out"
+        ));
+        assert!(!auth_failure(
+            Kind::Openconnect,
+            "Failed to connect to host vpn.example.com"
+        ));
+        // strongSwan
+        assert!(auth_failure(
+            Kind::Ipsec,
+            "received AUTHENTICATION_FAILED notify error"
+        ));
+        assert!(auth_failure(
+            Kind::Ipsec,
+            "calculated HASH does not match HASH payload"
+        ));
+        assert!(!auth_failure(Kind::Ipsec, "giving up after 5 retransmits"));
+        assert!(!auth_failure(Kind::Wireguard, "Login failed."));
     }
 }

@@ -66,13 +66,40 @@ function renderList() {
     const name = el("span", "name", v.profile.name);
     name.append(el("span", "tag", KIND_TAG[v.profile.kind] || "SSL"));
     li.append(name);
-    const sub = v.conn.state === "connected" && v.conn.ip ? v.conn.ip : hostText(v.profile);
+    const sub = v.conn.state === "connected" && v.conn.ip ? v.conn.ip
+      : v.conn.reconnect ? "yeniden bağlanıyor…" : hostText(v.profile);
     li.append(el("span", "sub", sub));
     li.onclick = () => select(v.profile.id);
     ul.append(li);
   }
   const n = profiles.filter((v) => v.conn.state === "connected").length;
   $("count").textContent = n ? `${n} bağlı` : "";
+}
+
+/** Kullanıcı adı/parola ile doğrulanıyor mu (WireGuard ve yalnız PSK hayır). */
+function hasUserAuth(p) {
+  return p.kind !== "wireguard" && !(p.kind === "ipsec" && p.psk_only);
+}
+
+/** Bağlanırken parola (ve gerekirse kullanıcı adı) sorulur mu? */
+function needsPrompt(p) {
+  return hasUserAuth(p) && (!!p.ask_username || p.remember_password === false);
+}
+
+/** Bağlanmak için Anahtar Zinciri'nde olması gereken bilgi eksik mi?
+ *  IPsec'te PSK her zaman saklanır; parola sorulsa da PSK gerekir. */
+function missingSecret(v) {
+  if (v.has_password) return false;
+  return v.profile.kind === "ipsec" || !needsPrompt(v.profile);
+}
+
+function pillText(c) {
+  const r = c.reconnect;
+  if (c.state === "connecting" && r) {
+    const left = r.next_at ? Math.max(0, Math.ceil(r.next_at - Date.now() / 1000)) : null;
+    return `Yeniden bağlanıyor (${r.attempt}. deneme${left != null ? `, ${left} sn` : ""})`;
+  }
+  return STATE_TEXT[c.state] + (c.external ? " (önceki oturum)" : "");
 }
 
 function hostText(p) {
@@ -96,10 +123,31 @@ function applyKind() {
   for (const n of f.querySelectorAll("[data-user]")) {
     if (pskOnly) n.hidden = true;
   }
+  // IKEv2 sertifika + EAP: ağ geçidi Let's Encrypt sertifikasıyla doğrulanır, PSK yok.
+  const gwCert = kind === "ipsec" && f.ike_version.value === "2cert";
+  for (const n of f.querySelectorAll("[data-psk]")) if (gwCert) n.hidden = true;
+  f.host.placeholder = gwCert ? "vpn.example.com (sertifikadaki ad, IP değil)" : "vpn.example.com ya da IP";
   // Agresif/ana mod yalnızca IKEv1'de anlamlı.
   for (const n of f.querySelectorAll("[data-ike]")) {
     if (kind === "ipsec") n.hidden = n.dataset.ike !== f.ike_version.value;
   }
+  // Kullanıcı adı soruluyorsa parola da sorulur: "sakla" kapalı ve kilitli.
+  const userAuth = kind !== "wireguard" && !pskOnly;
+  const askUser = userAuth && f.ask_username.checked;
+  if (askUser) f.remember_password.checked = false;
+  f.remember_password.disabled = askUser;
+  const prompt = userAuth && (askUser || !f.remember_password.checked);
+  for (const n of f.querySelectorAll("[data-stored-user]")) if (askUser) n.hidden = true;
+  for (const n of f.querySelectorAll("[data-stored-pass]")) if (prompt) n.hidden = true;
+  f.username.required = userAuth && !askUser;
+  const otp = (kind === "fortinet" || kind === "openconnect") && f.ask_otp.checked;
+  const note = $("opt-note");
+  note.textContent = otp
+    ? "Doğrulama kodu istendiği için kendiliğinden yeniden bağlanma ve açılışta bağlanma yapılmaz."
+    : prompt && f.connect_on_launch.checked
+      ? "Parola her bağlantıda sorulduğu için açılışta bağlanma atlanır."
+      : "";
+  note.hidden = !note.textContent;
 }
 
 // ---------- ayrıntı ----------
@@ -110,7 +158,8 @@ function fillForm(v) {
     ? v.profile
     : { name: "", kind: "fortinet", host: "", port: 443, username: "", realm: "", ask_otp: false,
         trusted_certs: [], oc_protocol: "anyconnect", authgroup: "",
-        ike_version: 1, dh_group: 5, pfs: true, aggressive: true, local_id: "" };
+        ike_version: 1, dh_group: 5, pfs: true, aggressive: true, local_id: "",
+        auto_reconnect: true, connect_on_launch: false, remember_password: true, ask_username: false };
   f.name.value = p.name;
   f.kind.value = p.kind || "fortinet";
   f.kind.disabled = !!v; // tür sonradan değiştirilmez; gizli bilgi biçimi farklı
@@ -127,7 +176,7 @@ function fillForm(v) {
   f.password.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "Parola";
   f.psk.value = "";
   f.psk.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "FortiGate'teki ön paylaşımlı anahtar";
-  f.ike_version.value = p.ike_version === 2 && p.psk_only ? "2psk" : String(p.ike_version || 1);
+  f.ike_version.value = p.ike_version === 2 && p.psk_only ? "2psk" : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
   f.dh_group.value = String(p.dh_group || 5);
   f.pfs.checked = p.pfs !== false;
   f.aggressive.checked = p.aggressive !== false;
@@ -136,6 +185,10 @@ function fillForm(v) {
   f.realm.value = p.realm || "";
   f.ask_otp.checked = !!p.ask_otp;
   f.trusted_certs.value = (p.trusted_certs || []).join("\n");
+  f.auto_reconnect.checked = p.auto_reconnect !== false;
+  f.connect_on_launch.checked = !!p.connect_on_launch;
+  f.remember_password.checked = p.remember_password !== false;
+  f.ask_username.checked = !!p.ask_username;
   $("btn-delete").hidden = !v;
   resetDelete();
   applyKind();
@@ -162,14 +215,16 @@ function renderDetail() {
   if (formFor !== selected) {
     fillForm(v);
     formFor = selected;
-    $("settings").open = isNew || (v && !v.has_password);
+    $("settings").open = isNew || (v && missingSecret(v));
     $("d-otp").value = "";
+    $("d-user").value = "";
+    $("d-pass").value = "";
   }
 
   if (isNew) {
     $("d-name").textContent = "Yeni profil";
     $("d-host").textContent = "";
-    for (const id of ["d-pill", "d-toggle", "d-otp", "d-error", "d-warn", "d-stats", "logbox"]) $(id).hidden = true;
+    for (const id of ["d-pill", "d-toggle", "d-otp", "d-cred", "d-error", "d-warn", "d-stats", "logbox"]) $(id).hidden = true;
     return;
   }
   $("logbox").hidden = false;
@@ -178,7 +233,7 @@ function renderDetail() {
   $("d-name").textContent = p.name;
   const kindText = p.kind === "openconnect" ? `OpenConnect · ${OC_LABEL[p.oc_protocol] || p.oc_protocol}`
     : p.kind === "wireguard" ? "WireGuard"
-    : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}${p.psk_only ? " · yalnız PSK" : ""}` : "Fortinet SSL VPN";
+    : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}${p.psk_only ? " · yalnız PSK" : p.gw_cert ? " · sertifika + EAP" : ""}` : "Fortinet SSL VPN";
   $("d-host").textContent = [kindText, hostText(p), p.username].filter(Boolean).join(" · ");
 
   const eng = ENGINE[p.kind] || ENGINE.fortinet;
@@ -189,7 +244,7 @@ function renderDetail() {
   const pill = $("d-pill");
   pill.hidden = false;
   pill.className = "pill " + c.state;
-  pill.textContent = STATE_TEXT[c.state] + (c.external ? " (önceki oturum)" : "");
+  pill.textContent = pillText(c);
 
   const btn = $("d-toggle");
   btn.hidden = false;
@@ -198,6 +253,8 @@ function renderDetail() {
   btn.classList.toggle("stop", active);
   btn.disabled = c.state === "disconnecting" || (!active && engineMissing);
   $("d-otp").hidden = active || c.state === "disconnecting" || !p.ask_otp;
+  $("d-cred").hidden = active || c.state === "disconnecting" || !needsPrompt(p);
+  $("d-user").hidden = !p.ask_username;
 
   const err = $("d-error");
   err.hidden = !c.error;
@@ -257,15 +314,35 @@ async function toggle() {
   if (s === "connected" || s === "connecting") {
     await call("disconnect", { id: v.profile.id });
   } else {
-    if (!v.has_password) {
+    if (missingSecret(v)) {
       $("settings").open = true;
       const wg = v.profile.kind === "wireguard";
       (wg ? $("form").wgconf : $("form").password).focus();
       const ipsec = v.profile.kind === "ipsec";
       if (ipsec) $("form").psk.focus();
       toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet."
-        : ipsec ? "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet." : "Önce parolayı girip kaydet.");
+        : ipsec ? (needsPrompt(v.profile) ? "Önce ön paylaşımlı anahtarı girip kaydet." : "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet.")
+        : "Önce parolayı girip kaydet.");
       return;
+    }
+    // Parola (ve kullanıcı adı) her bağlantıda soruluyor: yalnız bellekte kalır.
+    let username = null;
+    let password = null;
+    if (needsPrompt(v.profile)) {
+      if (v.profile.ask_username) {
+        username = $("d-user").value.trim();
+        if (!username) {
+          $("d-user").focus();
+          toast("Kullanıcı adını gir.");
+          return;
+        }
+      }
+      password = $("d-pass").value;
+      if (!password) {
+        $("d-pass").focus();
+        toast("Parolayı gir.");
+        return;
+      }
     }
     let otp = null;
     if (v.profile.ask_otp) {
@@ -277,7 +354,8 @@ async function toggle() {
       }
     }
     $("d-otp").value = "";
-    await call("connect", { id: v.profile.id, otp });
+    $("d-pass").value = "";
+    await call("connect", { id: v.profile.id, otp, username, password });
   }
   refresh();
 }
@@ -309,6 +387,7 @@ async function save(e) {
     authgroup: f.authgroup.value.trim(),
     ike_version: f.ike_version.value === "1" ? 1 : 2,
     psk_only: kind === "ipsec" && f.ike_version.value === "2psk",
+    gw_cert: kind === "ipsec" && f.ike_version.value === "2cert",
     dh_group: Number(f.dh_group.value),
     pfs: f.pfs.checked,
     aggressive: f.aggressive.checked,
@@ -316,14 +395,33 @@ async function save(e) {
     split_nets: kind === "ipsec" ? f.split_nets.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
     // Fortinet özetleri onaltılık; OpenConnect pinleri base64 (büyük/küçük harf önemli).
     trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim()).filter(Boolean),
+    auto_reconnect: f.auto_reconnect.checked,
+    connect_on_launch: f.connect_on_launch.checked,
+    remember_password: f.remember_password.checked && !f.ask_username.checked,
+    ask_username: f.ask_username.checked,
   };
-  const password = (kind === "wireguard" ? f.wgconf.value : f.password.value) || null;
-  const psk = kind === "ipsec" ? f.psk.value || null : null;
-  if (!v && !password && !profile.psk_only) {
+  if (profile.ask_username) profile.username = "";
+  // Parola her bağlantıda soruluyorsa formdaki parola gönderilmez.
+  const prompt = needsPrompt(profile);
+  const password = (kind === "wireguard" ? f.wgconf.value : prompt ? "" : f.password.value) || null;
+  const psk = kind === "ipsec" && !profile.gw_cert ? f.psk.value || null : null;
+  if (!v && !password && !profile.psk_only && !prompt) {
     toast(kind === "wireguard" ? "WireGuard yapılandırması gerekli." : "Yeni profil için parola gerekli.");
     return;
   }
-  if (kind === "ipsec" && (!v || !v.has_password) && (!psk || (!password && !profile.psk_only))) {
+  if (v && !prompt && needsPrompt(v.profile) && !password && !v.has_password && (kind === "fortinet" || kind === "openconnect")) {
+    toast("Parolanın saklanması için parolayı gir.");
+    return;
+  }
+  if (kind === "ipsec" && !profile.gw_cert && prompt && (!v || !v.has_password) && !psk) {
+    toast("IPsec için ön paylaşımlı anahtar gerekli.");
+    return;
+  }
+  if (kind === "ipsec" && profile.gw_cert && !prompt && (!v || !v.has_password) && !password) {
+    toast("Parola gerekli.");
+    return;
+  }
+  if (kind === "ipsec" && !profile.gw_cert && !prompt && (!v || !v.has_password) && (!psk || (!password && !profile.psk_only))) {
     toast(profile.psk_only ? "IPsec için ön paylaşımlı anahtar gerekli." : "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli.");
     return;
   }
@@ -403,6 +501,7 @@ $("btn-import").onclick = importFC;
 $("btn-new").onclick = () => select("__new__");
 $("form").kind.onchange = applyKind;
 $("form").ike_version.onchange = applyKind;
+for (const n of ["ask_otp", "ask_username", "remember_password", "connect_on_launch"]) $("form")[n].onchange = applyKind;
 $("form").wgconf.dataset.ph = $("form").wgconf.placeholder;
 $("wg-file").onclick = (e) => {
   e.preventDefault();
@@ -416,7 +515,7 @@ $("wg-file-input").onchange = async (e) => {
   if (!f.name.value) f.name.value = file.name.replace(/\.conf$/i, "");
   e.target.value = "";
 };
-$("d-otp").addEventListener("keydown", (e) => e.key === "Enter" && toggle());
+for (const id of ["d-otp", "d-user", "d-pass"]) $(id).addEventListener("keydown", (e) => e.key === "Enter" && toggle());
 
 let pending = null;
 listen("vpn-changed", () => {
@@ -427,9 +526,11 @@ listen("focus-profile", async (e) => {
   await refresh();
   select(e.payload);
   const v = current();
-  if (v && !v.has_password) {
+  if (v && missingSecret(v)) {
     $("settings").open = true;
-    $("form").password.focus();
+    (v.profile.kind === "ipsec" ? $("form").psk : $("form").password).focus();
+  } else if (v && needsPrompt(v.profile)) {
+    (v.profile.ask_username ? $("d-user") : $("d-pass")).focus();
   } else if (v && v.profile.ask_otp) {
     $("d-otp").focus();
   }
@@ -439,6 +540,8 @@ window.addEventListener("focus", checkSetup);
 setInterval(() => {
   const v = current();
   if (v && v.conn.state === "connected") $("s-time").textContent = fmtDuration(v.conn.since);
+  // Yeniden bağlanma geri sayımı.
+  if (v && v.conn.reconnect) $("d-pill").textContent = pillText(v.conn);
 }, 1000);
 
 refresh();

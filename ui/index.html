@@ -17,6 +17,7 @@
     <div class="side-foot">
       <button id="btn-new" class="ghost">+ Yeni profil</button>
       <button id="btn-import" class="ghost">FortiClient'tan al</button>
+      <a href="guide.html" class="ghost guide-link">FortiGate kurulum rehberi</a>
     </div>
   </aside>
 
@@ -41,6 +42,12 @@
           <button id="d-toggle" class="primary"></button>
         </div>
       </header>
+
+      <div id="d-cred" class="cred" hidden>
+        <input id="d-user" placeholder="Kullanıcı adı" autocomplete="off" spellcheck="false">
+        <input id="d-pass" type="password" placeholder="Parola" autocomplete="off">
+        <span class="hint">Parola saklanmaz; bu bağlantı ve kopunca yeniden bağlanmak için uygulama açık kaldıkça bellekte tutulur.</span>
+      </div>
 
       <div id="d-engine" class="box warn" hidden></div>
       <div id="d-error" class="box error" hidden>
@@ -89,15 +96,16 @@
             <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.example.com ya da IP"></label>
             <label class="port" data-kinds="fortinet">Port<input name="port" type="number" min="1" max="65535" class="mono"></label>
           </div>
-          <label data-kinds="fortinet openconnect ipsec" data-user>Kullanıcı adı<input name="username"></label>
-          <label data-kinds="fortinet openconnect ipsec" data-user>Parola<input name="password" type="password" placeholder=""></label>
-          <label data-kinds="ipsec">Ön paylaşımlı anahtar (PSK)<input name="psk" type="password"></label>
+          <label data-kinds="fortinet openconnect ipsec" data-user data-stored-user>Kullanıcı adı<input name="username"></label>
+          <label data-kinds="fortinet openconnect ipsec" data-user data-stored-pass>Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="ipsec" data-psk>Ön paylaşımlı anahtar (PSK)<input name="psk" type="password"></label>
           <div class="row" data-kinds="ipsec">
             <label class="grow">IKE sürümü
               <select name="ike_version">
                 <option value="1">IKEv1 (XAuth)</option>
                 <option value="2">IKEv2 (EAP)</option>
                 <option value="2psk">IKEv2 (yalnız PSK)</option>
+                <option value="2cert">IKEv2 (sertifika + EAP)</option>
               </select>
             </label>
             <label class="grow">DH grubu
@@ -135,6 +143,30 @@
           <label data-kinds="fortinet openconnect">Güvenilen sertifikalar <span class="muted">(her satıra bir tane)</span>
             <textarea name="trusted_certs" rows="2" class="mono" spellcheck="false"></textarea>
           </label>
+          <fieldset class="opts">
+            <legend>Bağlantı</legend>
+            <label class="opt"><input name="auto_reconnect" type="checkbox">
+              <span>Bağlantı koparsa yeniden bağlan
+                <span class="hint">Bağlıyken düşerse 5, 10, 30 sn, sonra dakikada bir yeniden dener. “Bağlantıyı kes”, çıkış ya da yanlış parola denemeyi durdurur.</span>
+              </span>
+            </label>
+            <label class="opt"><input name="connect_on_launch" type="checkbox">
+              <span>Uygulama açılınca bağlan
+                <span class="hint">Yeniden bağlanmayla birlikte bağlantı hep açık kalır.</span>
+              </span>
+            </label>
+            <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="remember_password" type="checkbox">
+              <span>Parolayı Anahtar Zinciri'nde sakla
+                <span class="hint">Kapalıysa her bağlantıda sorulur<span data-kinds="ipsec">; ön paylaşımlı anahtar yine saklanır</span>.</span>
+              </span>
+            </label>
+            <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="ask_username" type="checkbox">
+              <span>Kullanıcı adını her bağlantıda sor
+                <span class="hint">Kullanıcı adı kaydedilmez; parolayla birlikte sorulur.</span>
+              </span>
+            </label>
+            <p id="opt-note" class="hint" hidden></p>
+          </fieldset>
           <div class="form-actions">
             <button type="button" id="btn-delete" class="danger">Profili sil</button>
             <button type="submit" class="primary">Kaydet</button>

@@ -73,6 +73,157 @@ pub struct Profile {
     /// IPsec: tünelden geçecek ağlar (CIDR). Boşsa ağ geçidinin seçtiği ağlar.
     #[serde(default)]
     pub split_nets: Vec<String>,
+    /// Bağlıyken kendiliğinden düşerse yeniden bağlan.
+    #[serde(default = "yes")]
+    pub auto_reconnect: bool,
+    /// Uygulama açılınca bağlan.
+    #[serde(default)]
+    pub connect_on_launch: bool,
+    /// Kullanıcı parolası Anahtar Zinciri'nde saklanır. Kapalıysa her
+    /// bağlantıda sorulur. IPsec PSK'sı ve WireGuard yapılandırması her
+    /// zaman saklanır.
+    #[serde(default = "yes")]
+    pub remember_password: bool,
+    /// Kullanıcı adı saklanmaz, her bağlantıda (parolayla birlikte) sorulur.
+    #[serde(default)]
+    pub ask_username: bool,
+    /// IPsec (IKEv2): ağ geçidi Let's Encrypt sertifikasıyla, kullanıcı
+    /// EAP-MSCHAPv2 ile doğrulanır. Ön paylaşımlı anahtar yok; sunucu, sertifikadaki
+    /// alan adı olmalı.
+    #[serde(default)]
+    pub gw_cert: bool,
+}
+
+impl Profile {
+    /// Kullanıcı adı/parola ile kimlik doğrulanıyor mu? WireGuard ve IKEv2
+    /// yalnız PSK'da hayır.
+    pub fn has_user_auth(&self) -> bool {
+        match self.kind {
+            Kind::Wireguard => false,
+            Kind::Ipsec => !(self.psk_only && self.ike_version == 2),
+            Kind::Fortinet | Kind::Openconnect => true,
+        }
+    }
+
+    /// Bağlanırken kullanıcıdan parola (ve gerekirse kullanıcı adı) istenir mi?
+    pub fn needs_prompt(&self) -> bool {
+        self.has_user_auth() && (self.ask_username || !self.remember_password)
+    }
+}
+
+/// Profil kaydedilirken Anahtar Zinciri'nde yapılacak iş.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SecretAction {
+    /// Dokunma.
+    Keep,
+    /// Bu değeri yaz.
+    Store(String),
+    /// Kayıtlıysa sil.
+    Delete,
+}
+
+/// Kaydetme sırasında gizli bilgiyle ne yapılacağına karar verir. `p`
+/// normalize edilmiş olmalı. `old`, Anahtar Zinciri'ndeki kaydı yalnızca
+/// gerektiğinde okur (izin sorusu açabilir). `was_prompting`: profilin
+/// önceki hâli parolayı her bağlantıda soruyordu.
+pub fn plan_secret(
+    p: &Profile,
+    password: Option<&str>,
+    psk: Option<&str>,
+    was_prompting: bool,
+    old: impl FnOnce() -> Option<String>,
+) -> Result<SecretAction, String> {
+    let password = password.filter(|s| !s.trim().is_empty());
+    let psk = psk.filter(|s| !s.trim().is_empty());
+    match p.kind {
+        Kind::Wireguard => Ok(match password {
+            Some(conf) => {
+                check_wireguard(conf)?;
+                SecretAction::Store(conf.to_string())
+            }
+            None => SecretAction::Keep,
+        }),
+        Kind::Fortinet | Kind::Openconnect => Ok(if p.needs_prompt() {
+            SecretAction::Delete
+        } else {
+            match password {
+                Some(pw) => SecretAction::Store(pw.to_string()),
+                None => SecretAction::Keep,
+            }
+        }),
+        Kind::Ipsec if p.gw_cert => {
+            // PSK yok: kayıt yalnız parolayı taşır ("\nparola").
+            if p.needs_prompt() {
+                return Ok(SecretAction::Delete);
+            }
+            Ok(match password {
+                Some(pw) => SecretAction::Store(cert_secret(pw)?),
+                None => {
+                    let old = if p.id.is_empty() { None } else { old() };
+                    let has_pw = old
+                        .as_deref()
+                        .and_then(split_ipsec)
+                        .is_some_and(|(_, pw)| !pw.is_empty());
+                    if !has_pw {
+                        return Err("Parolayı gir".into());
+                    }
+                    SecretAction::Keep
+                }
+            })
+        }
+        Kind::Ipsec => {
+            let psk_only = !p.has_user_auth();
+            if p.needs_prompt() {
+                // Yalnız PSK saklanır; kayıtlı bir parola varsa atılır.
+                if let Some(psk) = psk {
+                    return Ok(SecretAction::Store(ipsec_secret(psk, "", true)?));
+                }
+                let old = old();
+                return Ok(match old.as_deref().and_then(split_ipsec) {
+                    Some((psk, pw)) if !pw.is_empty() => {
+                        SecretAction::Store(ipsec_secret(psk, "", true)?)
+                    }
+                    _ => SecretAction::Keep,
+                });
+            }
+            if password.is_none() && psk.is_none() {
+                if was_prompting && !psk_only {
+                    // Parola daha önce saklanmıyordu: kayıtta yalnız PSK var.
+                    let old = old();
+                    let has_pw = old
+                        .as_deref()
+                        .and_then(split_ipsec)
+                        .is_some_and(|(_, pw)| !pw.is_empty());
+                    if !has_pw {
+                        return Err("Parolanın saklanması için parolayı da gir".into());
+                    }
+                }
+                return Ok(SecretAction::Keep);
+            }
+            // Biri boş bırakıldıysa Anahtar Zinciri'ndeki değeri koru.
+            let old = if p.id.is_empty() { None } else { old() };
+            let old = old.as_deref().and_then(split_ipsec);
+            let psk = psk.or(old.map(|o| o.0));
+            let pw = if psk_only {
+                Some("")
+            } else {
+                password.or(old.map(|o| o.1)).filter(|p| !p.is_empty())
+            };
+            let (Some(psk), Some(pw)) = (psk, pw) else {
+                return Err(if psk_only {
+                    "IPsec için ön paylaşımlı anahtar gerekli".into()
+                } else {
+                    "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli".into()
+                });
+            };
+            Ok(SecretAction::Store(ipsec_secret(psk, pw, psk_only)?))
+        }
+    }
+}
+
+/// Bağlanırken sorulan parolanın denetimi (Anahtar Zinciri'ne yazılanla aynı).
+pub fn valid_password(s: &str) -> bool {
+    plain(s, 256)
 }
 
 /// IPsec split ağı: ana makine bitleri sıfır IPv4 CIDR, önek 1-32.
@@ -292,7 +443,12 @@ impl Store {
                         String::new()
                     },
                     psk_only: false,
+                    gw_cert: false,
                     split_nets: Vec::new(),
+                    auto_reconnect: true,
+                    connect_on_launch: false,
+                    remember_password: true,
+                    ask_username: false,
                 };
                 if self.upsert(p).is_ok() {
                     added += 1;
@@ -340,7 +496,12 @@ impl Store {
                 aggressive: true,
                 local_id: String::new(),
                 psk_only: false,
+                gw_cert: false,
                 split_nets: Vec::new(),
+                auto_reconnect: true,
+                connect_on_launch: false,
+                remember_password: true,
+                ask_username: false,
             };
             if self.upsert(p).is_ok() {
                 added += 1;
@@ -350,6 +511,12 @@ impl Store {
         self.save()?;
         Ok(added)
     }
+}
+
+/// Kaydetmeden önce: normalize edip doğrular (`Store::upsert` de aynısını yapar).
+pub fn prepare(p: &mut Profile) -> Result<(), String> {
+    normalize(p);
+    validate(p)
 }
 
 /// Türe göre ilgisiz alanları temizler.
@@ -362,6 +529,11 @@ fn normalize(p: &mut Profile) {
     }
     if p.kind != Kind::Ipsec || p.ike_version != 2 {
         p.psk_only = false;
+        p.gw_cert = false;
+    }
+    if p.gw_cert {
+        p.psk_only = false;
+        p.host = p.host.to_ascii_lowercase();
     }
     if p.kind != Kind::Ipsec {
         p.split_nets.clear();
@@ -412,6 +584,17 @@ fn normalize(p: &mut Profile) {
             p.ask_otp = false;
             p.port = 500;
         }
+    }
+    // Kullanıcı kimliği olmayan türlerde (WireGuard, yalnız PSK) sorulacak
+    // bir şey yok; gizli bilgi her zaman saklanır.
+    if !p.has_user_auth() {
+        p.remember_password = true;
+        p.ask_username = false;
+    }
+    // Kullanıcı adı soruluyorsa parola da sorulur, kullanıcı adı saklanmaz.
+    if p.ask_username {
+        p.remember_password = false;
+        p.username.clear();
     }
 }
 
@@ -556,7 +739,13 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             }
         }
     }
-    if !(p.psk_only && p.username.is_empty()) && !plain(&p.username, 128) {
+    if p.gw_cert && p.host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err(
+            "Sertifikalı bağlantıda sunucu, sertifikadaki alan adı olmalı (ör. vpn.example.com), IP değil"
+                .into(),
+        );
+    }
+    if !((p.psk_only || p.ask_username) && p.username.is_empty()) && !plain(&p.username, 128) {
         return Err("Kullanıcı adı geçersiz".into());
     }
     Ok(())
@@ -658,11 +847,24 @@ pub fn ipsec_secret(psk: &str, password: &str, psk_only: bool) -> Result<String,
     Ok(format!("{psk}\n{password}"))
 }
 
+/// Sertifika kipinin kaydı: PSK yok, yalnız parola ("\nparola").
+pub fn cert_secret(password: &str) -> Result<String, String> {
+    if !plain(password, 256) {
+        return Err("Parola boş olamaz; satır sonu ya da baş/son boşluk içeremez".into());
+    }
+    Ok(format!("\n{password}"))
+}
+
 /// "PSK\nparola" kaydını (psk, parola) olarak ayırır. Parola, yalnız PSK
-/// kipinde boştur.
+/// kipinde boştur; PSK yalnız sertifika kipinde (o zaman parola dolu) boştur.
 pub fn split_ipsec(secret: &str) -> Option<(&str, &str)> {
     let (psk, pw) = secret.split_once('\n')?;
-    (plain(psk, 256) && (pw.is_empty() || plain(pw, 256))).then_some((psk, pw))
+    let ok = match (psk.is_empty(), pw.is_empty()) {
+        (true, true) => false,
+        (true, false) => plain(pw, 256),
+        (false, _) => plain(psk, 256) && (pw.is_empty() || plain(pw, 256)),
+    };
+    ok.then_some((psk, pw))
 }
 
 pub fn get_secret(id: &str) -> Option<String> {
@@ -755,6 +957,145 @@ mod tests {
         // Yalnız PSK: parola yok sayılır, kayıt "psk\n" olur.
         let s = ipsec_secret("psk", "ignored", true).unwrap();
         assert_eq!(split_ipsec(&s), Some(("psk", "")));
+    }
+
+    fn sample(kind: &str) -> Profile {
+        let json = format!(
+            r#"{{"id":"x","name":"X","kind":"{kind}","host":"vpn.example.com","username":"ali"}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn ipsec_gateway_certificate_mode() {
+        let mut p = sample("ipsec");
+        p.ike_version = 2;
+        p.gw_cert = true;
+        p.psk_only = true;
+        p.host = "VPN.Example.com".into();
+        normalize(&mut p);
+        assert!(p.gw_cert && !p.psk_only);
+        assert_eq!(p.host, "vpn.example.com");
+        assert!(p.has_user_auth());
+        assert!(validate(&p).is_ok());
+        // Sertifikadaki adla karşılaştırılacağı için IP olmaz.
+        p.host = "203.0.113.7".into();
+        assert!(validate(&p).is_err());
+        // IKEv1'de sertifika kipi kapanır.
+        p.host = "vpn.example.com".into();
+        p.ike_version = 1;
+        normalize(&mut p);
+        assert!(!p.gw_cert);
+        // Kayıt yalnız parolayı taşır; boş kayıt geçersiz.
+        let sec = cert_secret("pw").unwrap();
+        assert_eq!(split_ipsec(&sec), Some(("", "pw")));
+        assert_eq!(split_ipsec("\n"), None);
+        assert!(cert_secret("").is_err());
+        // Saklama kararı: parola girildiyse yaz, sorulan profilde sil.
+        let mut p = sample("ipsec");
+        p.ike_version = 2;
+        p.gw_cert = true;
+        assert_eq!(
+            plan_secret(&p, Some("pw"), None, false, || None),
+            Ok(SecretAction::Store("\npw".into()))
+        );
+        assert!(plan_secret(&p, None, None, false, || None).is_err());
+        p.remember_password = false;
+        assert_eq!(
+            plan_secret(&p, None, None, false, || None),
+            Ok(SecretAction::Delete)
+        );
+    }
+
+    #[test]
+    fn connection_options_default_for_old_profiles() {
+        let p = sample("fortinet");
+        assert!(p.auto_reconnect && p.remember_password);
+        assert!(!p.connect_on_launch && !p.ask_username);
+        assert!(!p.needs_prompt());
+    }
+
+    #[test]
+    fn connection_options_normalized() {
+        // Kullanıcı adı sorulursa parola da sorulur, kullanıcı adı saklanmaz.
+        let mut p = sample("openconnect");
+        p.ask_username = true;
+        normalize(&mut p);
+        assert!(p.username.is_empty() && !p.remember_password && p.needs_prompt());
+        assert!(validate(&p).is_ok());
+        // Kullanıcı adı sorulmuyorsa boş kullanıcı adı geçersiz.
+        p.ask_username = false;
+        assert!(validate(&p).is_err());
+
+        // WireGuard: sorulacak bir şey yok.
+        let mut w = sample("wireguard");
+        w.ask_username = true;
+        w.remember_password = false;
+        normalize(&mut w);
+        assert!(w.remember_password && !w.ask_username && !w.needs_prompt());
+
+        // Yalnız PSK: aynı.
+        let mut i = sample("ipsec");
+        i.ike_version = 2;
+        i.psk_only = true;
+        i.ask_username = true;
+        normalize(&mut i);
+        assert!(i.remember_password && !i.ask_username && !i.needs_prompt());
+
+        // IKEv1 XAuth: parola sorulabilir.
+        let mut i = sample("ipsec");
+        i.remember_password = false;
+        normalize(&mut i);
+        assert!(i.needs_prompt() && i.username == "ali");
+        assert!(validate(&i).is_ok());
+    }
+
+    #[test]
+    fn secret_plan_respects_remember_password() {
+        let none = || -> Option<String> { None };
+        let mut p = sample("fortinet");
+        assert_eq!(
+            plan_secret(&p, Some("pw"), None, false, none),
+            Ok(SecretAction::Store("pw".into()))
+        );
+        assert_eq!(
+            plan_secret(&p, None, None, false, none),
+            Ok(SecretAction::Keep)
+        );
+        // Parola saklanmıyorsa kayıtlı olan silinir, yazılan yok sayılır.
+        p.remember_password = false;
+        assert_eq!(
+            plan_secret(&p, Some("pw"), None, false, none),
+            Ok(SecretAction::Delete)
+        );
+
+        // IPsec: PSK her zaman saklanır, parola atılır.
+        let mut i = sample("ipsec");
+        i.remember_password = false;
+        let old = || Some("psk\nsecret".to_string());
+        assert_eq!(
+            plan_secret(&i, None, None, false, old),
+            Ok(SecretAction::Store("psk\n".into()))
+        );
+        assert_eq!(
+            plan_secret(&i, Some("pw"), Some("new"), false, none),
+            Ok(SecretAction::Store("new\n".into()))
+        );
+        assert_eq!(
+            plan_secret(&i, None, None, false, || Some("psk\n".into())),
+            Ok(SecretAction::Keep)
+        );
+        // Yeniden saklamaya geçerken kayıtta parola yoksa parola istenir.
+        i.remember_password = true;
+        assert!(plan_secret(&i, None, None, true, || Some("psk\n".into())).is_err());
+        assert_eq!(
+            plan_secret(&i, Some("pw"), None, true, || Some("psk\n".into())),
+            Ok(SecretAction::Store("psk\npw".into()))
+        );
+        assert_eq!(
+            plan_secret(&i, None, None, true, old),
+            Ok(SecretAction::Keep)
+        );
     }
 
     #[test]

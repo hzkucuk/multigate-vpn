@@ -13,6 +13,7 @@
   <a href="README.md">English</a> ·
   <a href="docs/ARCHITECTURE.md">Mimari</a> ·
   <a href="docs/SECURITY.md">Güvenlik</a> ·
+  <a href="docs/FORTIGATE.md">FortiGate kurulumu</a> ·
   <a href="docs/ROADMAP.md">Yol haritası</a>
 </p>
 
@@ -33,7 +34,8 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
   - bir tünel yerel ağınızla çakışıyorsa,
   - bir ağ geçidi bütün trafiği kendi üzerinden geçiriyorsa (full tunnel).
 - **FortiClient'tan profil aktarma.** İlk açılışta mevcut SSL VPN profillerinizi (ad, sunucu, port, kullanıcı) ve ön paylaşımlı anahtar kullanan IPsec profillerinizi (ad, sunucu, kullanıcı, IKE sürümü, DH grubu, PFS, mod, yerel kimlik) içeri alır. FortiClient ön paylaşımlı anahtarı şifreli sakladığı için onu bir kez kendiniz girersiniz.
-- **strongSwan ile Fortinet IPsec.** IKEv1 agresif mod (isteğe bağlı ana mod), ön paylaşımlı anahtar ve XAuth, mode-config ile sanal IP ve ağ geçidinin gönderdiği split-tunnel ağları. Seçenek olarak IKEv2 de var: EAP ile ya da yalnızca ön paylaşımlı anahtarla (0.3.1). DH grubu (2, 5, 14, 15, 16, 19, 20, 21), PFS, yerel kimlik ve gerekirse tünelden geçecek ağlar ayarlanabilir. 0.3'te yeni. IKEv1 XAuth ve IKEv2 yalnız PSK gerçek FortiGate'lerde denendi; IKEv2 EAP henüz denenmedi.
+- **strongSwan ile Fortinet IPsec.** IKEv1 agresif mod (isteğe bağlı ana mod), ön paylaşımlı anahtar ve XAuth, mode-config ile sanal IP ve ağ geçidinin gönderdiği split-tunnel ağları. Seçenek olarak IKEv2 de var: ön paylaşımlı anahtar ve EAP ile, yalnızca ön paylaşımlı anahtarla (0.3.1) ya da ağ geçidi sertifikası ve EAP ile (0.4.0). Sonuncusunda ağ geçidi kendini alan adına verilmiş bir Let's Encrypt sertifikasıyla kanıtlar, kullanıcı adı ve parolayla girilir, ön paylaşımlı anahtar yoktur. DH grubu (2, 5, 14, 15, 16, 19, 20, 21), PFS, yerel kimlik ve gerekirse tünelden geçecek ağlar ayarlanabilir. 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi.
+- **FortiGate kurulum rehberi.** Profil penceresinin kenar çubuğunda **FortiGate kurulum rehberi**'ne tıklayın. Dört dial-up IPsec şablonundan birini seçin (IKEv2 sertifika + EAP, IKEv2 yalnız PSK, IKEv2 PSK + EAP, IKEv1 PSK + XAuth) ve kendi değerlerinizi girin. Sayfa FortiGate CLI komutlarını ve istemcide seçilecek profil ayarlarını üretir, her şablonun hangi platformlarda denendiğini gösterir. Komutlar yerelde üretilir, hiçbir yere gönderilmez. Bkz. [docs/FORTIGATE.md](docs/FORTIGATE.md) (İngilizce).
 - **Gizli bilgiler macOS Anahtar Zinciri'nde durur.** Parolalar ve IPsec ön paylaşımlı anahtarları profil dosyasına asla yazılmaz.
 - **İlk kullanımda sertifika onayı** (SSL VPN ve OpenConnect). Tanınmayan bir sunucu sertifikasının SHA-256 özeti gösterilir, tek tıkla güvenirsiniz.
 - **FortiToken / tek kullanımlık kod desteği** (SSL VPN ve OpenConnect profilleri). Profil başına açılır, bağlanmadan önce kod sorulur. IPsec profillerinde henüz yok.
@@ -46,7 +48,7 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı. VPN protokollerini kendisi uygulamaz. Kendini kanıtlamış açık kaynak motorları her profil için ayrı ayrı çalıştırır ve durumlarını yerel bir menüde gösterir:
 
 - **Fortinet FortiGate SSL VPN protokolü** için **[openfortivpn](https://github.com/adrienverge/openfortivpn)**
-- **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth, IKEv2 EAP ya da IKEv2 yalnız PSK) için **[strongSwan](https://www.strongswan.org/)** (`charon`)
+- **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 sertifika + EAP ya da IKEv2 yalnız PSK) için **[strongSwan](https://www.strongswan.org/)** (`charon`)
 - Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 ve Array için **[OpenConnect](https://www.infradead.org/openconnect/)**
 - **[WireGuard](https://www.wireguard.com/)** (`wg-quick` ve `wireguard-go`)
 
@@ -70,7 +72,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Var |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
-| Windows | 🛠 Planlandı, sıradaki; öncelik Fortinet **IPsec**. Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
+| Windows | 🛠 Geliştiriliyor (prototip); öncelik Fortinet **IPsec**. Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
 
 Bütün platformlar tek bir sürüm numarasını paylaşacak.
@@ -78,7 +80,7 @@ Bütün platformlar tek bir sürüm numarasını paylaşacak.
 | VPN protokolü | Durum |
 |---|---|
 | Fortinet FortiGate **SSL VPN** | ✅ openfortivpn ile, gerçek ağ geçitlerinde denendi |
-| Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 EAP, IKEv2 yalnız PSK) | ✅ strongSwan ile, 0.3'te yeni. IKEv1 XAuth ve IKEv2 yalnız PSK gerçek FortiGate'lerde denendi; 🧪 IKEv2 EAP henüz denenmedi, deneyimlerinizi bekliyoruz. |
+| Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 sertifika + EAP, IKEv2 yalnız PSK) | ✅ strongSwan ile, 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP (0.4'te yeni) gerçek FortiGate'lerde denendi; 🧪 IKEv2 PSK + EAP henüz denenmedi, deneyimlerinizi bekliyoruz. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 OpenConnect ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
 | WireGuard | 🧪 wg-quick ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
 | OpenVPN | 🛠 Planlandı |
@@ -108,22 +110,23 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 
 1. Menü çubuğundaki kalkan simgesine tıklayın ve **Profilleri yönet…**'i seçin.
 2. **Yardımcıyı kur**'a basın. macOS yönetici parolanızı **bir kez** sorar. Bu adım küçük bir root yardımcısı ve tek bir `sudoers` kuralı kurar. [Tam olarak ne yaptığı burada.](docs/SECURITY.md)
-3. Her profilin parolasını girip **Kaydet**'e basın. IPsec profilleri ön paylaşımlı anahtarı da ister.
+3. Her profilin parolasını girip **Kaydet**'e basın. IPsec profilleri ön paylaşımlı anahtarı da ister; "sertifika + EAP" profillerinde ön paylaşımlı anahtar yoktur.
 4. Bağlanın. Bir ağ geçidine ilk SSL VPN ya da OpenConnect bağlantısında sertifika özeti gösterilir. Kontrol edip güvenin.
 
 ## Bilinmesi gerekenler
 
 - **Split tunnel isteyin.** İki tünelin aynı anda çalışabilmesi için ağ geçitlerinden hiçbiri varsayılan yolu (default route) dağıtmamalı. MultiGate VPN bu durumda uyarır.
 - **Çakışan müşteri ağlarına** iki tünelden aynı anda ulaşılamaz. Uygulama hangi alt ağların çakıştığını gösterir; o adreslere giden trafiği tünellerden yalnızca biri taşıyabilir.
-- **FortiOS 7.6.3 ve sonrası** SSL VPN tünel modunu bırakıp IPsec'e geçiyor. Bu sürümlerdeki ağ geçitleri için **Fortinet IPsec** profili kullanın. IPsec desteği 0.3'te yeni. IKEv1 ve XAuth gerçek bir FortiGate'te denendi; IKEv2 ve EAP henüz denenmedi. Neyin çalışıp neyin çalışmadığını bildirirseniz seviniriz.
-- **0.3'te IPsec sınırları:**
+- **FortiOS 7.6.3 ve sonrası** SSL VPN tünel modunu bırakıp IPsec'e geçiyor. Bu sürümlerdeki ağ geçitleri için **Fortinet IPsec** profili kullanın. IPsec desteği 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi. Neyin çalışıp neyin çalışmadığını bildirirseniz seviniriz.
+- **0.4'te IPsec sınırları:**
   - FortiToken / tek kullanımlık kod henüz yok,
-  - sertifikayla kimlik doğrulama yok: yalnızca ön paylaşımlı anahtar var; XAuth (IKEv1) ya da EAP-MSCHAPv2 (IKEv2) ile, ya da tek başına (IKEv2, "yalnız PSK"). Yalnız PSK'da anahtarı bilen herkes bağlanabilir, kişiye özel giriş yoktur; yalnızca ağ geçidi böyle kurulmuşsa kullanın,
+  - istemci sertifikası yok. İstemci ön paylaşımlı anahtar ve XAuth (IKEv1) ya da EAP-MSCHAPv2 (IKEv2) ile, yalnızca ön paylaşımlı anahtarla (IKEv2, "yalnız PSK") ya da kendini sertifikayla kanıtlayan bir ağ geçidine EAP-MSCHAPv2 ile (IKEv2, "sertifika + EAP", 0.4'te yeni) girer. Yalnız PSK'da anahtarı bilen herkes bağlanabilir, kişiye özel giriş yoktur; yalnızca ağ geçidi böyle kurulmuşsa kullanın,
+  - "sertifika + EAP" yalnızca Let's Encrypt sertifikası kabul eder: sertifika, yardımcının içine gömülü ISRG Root X1 ya da X2'ye zincirlenmeli (sistem anahtar zinciri ve başka sertifika makamları kullanılmaz) ve konusu birebir `CN=<sunucu adı>` olmalı (`CN=*.example.com` gibi joker ad eşleşmez). Ağ geçidi IKE kimliği olarak da bu konuyu (DN) göndermeli; FortiGate yerel kimliği (`localid`) boş bırakıldığında (varsayılan) böyle yapar. FortiGate kimlik olarak alan adı gönderiyorsa (`localid` ayarlıysa) bağlantı kurulmaz. Profildeki sunucu IP değil, bu alan adı olmalı; kullanıcı adı ya da yerel kimlik sunucu adıyla aynı olamaz. İptal (CRL/OCSP) denetimi yapılmaz,
   - FortiClient'ın kendi IPsec bağlantısı aynı anda açıksa ikisi de UDP 500 ve 4500'ü ister ve bağlantı kurulamaz. Önce FortiClient'taki bağlantıyı kesin,
   - ağ geçidinin gönderdiği DNS sunucuları uygulanmaz (diğer motorlarda olduğu gibi),
   - ağ geçidine yalnızca IPv4 üzerinden bağlanılır,
-  - ağ geçidi kendini bağlandığınız adresle tanıtmalı. NAT arkasındaki ya da kendi yerel kimliği ayarlı bir FortiGate henüz desteklenmiyor,
-  - bir ağ geçidine aynı anda tek IPsec bağlantısı açılabilir,
+  - ön paylaşımlı anahtarla ağ geçidi kendini bağlandığınız adresle tanıtmalı. NAT arkasındaki ya da kendi yerel kimliği ayarlı bir FortiGate henüz desteklenmiyor. "Sertifika + EAP"ta ağ geçidi kendini bunun yerine sertifikasının konusuyla (`CN=<sunucu adı>`) tanıtır,
+  - bir ağ geçidine aynı anda tek IPsec bağlantısı açılabilir. Ayrıca sunucu adı bu profilin kullanıcı adına ya da yerel kimliğine eşit olan başka bir IPsec profili açıkken (ya da tersi) profil bağlanmaz,
   - IKEv2'de FortiGate split ağlarını strongSwan'ın okumadığı bir biçimde gönderir. Ağ geçidinde phase 2'nin yerel seçicisi bu ağlara ayarlanmazsa (`phase2-interface` içinde `set src-subnet …`) ya da ağlar profilde **Tünelden geçecek ağlar** alanına yazılmazsa tünel tam tünel olur (IKEv1'de bu alana yalnızca bir ağ yazılabilir).
 - SAML / SSO ile giriş henüz desteklenmiyor. Parola ve tek bir koddan fazlasını isteyen OpenConnect girişleri de desteklenmiyor.
 - `wg-quick`, WireGuard yapılandırmasındaki `DNS =` satırını bütün ağ servislerine uygular. Başka tüneller de açık olacaksa bu satırı kaldırın.

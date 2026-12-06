@@ -111,6 +111,8 @@ button.primary.stop { background: var(--card); color: var(--text); border-color:
 button.danger { color: var(--err); }
 button.ghost { background: transparent; border-color: transparent; text-align: left; padding: 6px 10px; color: var(--text); }
 button.ghost:hover { background: var(--line); }
+a.ghost { display: block; padding: 6px 10px; border-radius: 6px; color: var(--accent); text-decoration: none; }
+a.ghost:hover { background: var(--line); }
 button.small { padding: 4px 10px; font-size: 12px; }
 
 .box { border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; -webkit-user-select: text; user-select: text; }
@@ -197,3 +199,15 @@ select {
 .hint a { color: var(--accent); }
 .tag { font-size: 10px; font-weight: 600; letter-spacing: 0.02em; padding: 1px 5px; border-radius: 4px; background: var(--line); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
 .list li.sel .tag { background: rgba(255, 255, 255, 0.22); color: #fff; }
+
+/* ---- bağlanırken kimlik ---- */
+.cred { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -4px 0 14px; }
+.cred input { width: 180px; }
+.cred .hint { flex-basis: 100%; }
+
+/* ---- bağlantı seçenekleri ---- */
+fieldset.opts { border: 1px solid var(--line); border-radius: 8px; margin: 0; padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+fieldset.opts legend { font-size: 12px; font-weight: 600; color: var(--text); padding: 0 4px; }
+label.opt { flex-direction: row; align-items: flex-start; gap: 8px; color: var(--text); font-size: 13px; }
+label.opt input { margin-top: 3px; }
+label.opt > span { display: flex; flex-direction: column; gap: 1px; }
