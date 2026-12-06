@@ -28,7 +28,8 @@ multigate-vpn/
   | Log line | Meaning |
   |---|---|
   | `Tunnel is up and running.` | connected |
-  | `Interface pppN is UP.` | the interface that belongs to this profile |
+  | `MULTIGATE-IFACE: pppN` | the interface that belongs to this profile, as the helper worked it out |
+  | `Interface pppN is UP.` | openfortivpn's own guess, used only if the helper sent no `MULTIGATE-IFACE` line |
   | `Got addresses: [a.b.c.d] …` | tunnel IP |
   | `--trusted-cert <sha256>` | unknown certificate; ask the user |
   | `ERROR: …` / `MULTIGATE-ERROR: …` | the first meaningful error is shown |
@@ -43,7 +44,7 @@ A small Rust binary installed at `/usr/local/libexec/multigate-helper`, owned by
 ### The tunnel engine (`openfortivpn`)
 [openfortivpn](https://github.com/adrienverge/openfortivpn) implements the Fortinet SSL VPN protocol: PPP over TLS, then `pppd` brings up a `pppN` interface. Each profile gets its own openfortivpn process, so tunnels are fully independent. They are always started with `set-dns = 0` and `pppd-use-peerdns = 0`, so that two tunnels never fight over the system resolver.
 
-openfortivpn adds split routes with `route add … -interface pppN`, but macOS picks the route's interface by its IP address. Two FortiGates often hand out the same tunnel IP (the first address of the default pool), and the second tunnel's routes would then land on the first `ppp` interface. So the helper takes a snapshot of the routing table before it starts openfortivpn, and once `Tunnel is up and running.` appears it moves every new `ppp` route that sits on another interface to this tunnel's `pppN` (`route change … -ifp pppN`). A short shared lock keeps two Fortinet tunnels that start at the same time from mixing up their snapshots.
+Two FortiGates often hand out the same tunnel IP (the first address of the default pool). openfortivpn finds its own `ppp` interface by that IP, so the second tunnel believes it is on the first tunnel's interface: it logs `Interface ppp0 is UP.` and adds its split routes there. The helper therefore works the interface out itself. It notes the `ppp` interfaces that exist before it starts openfortivpn, and once `Tunnel is up and running.` appears, the one new `ppp` interface with an address is this tunnel's. It reports it to the app as `MULTIGATE-IFACE: pppN`, which the app trusts over openfortivpn's line, and moves every route added since the start that sits on another interface with the same IP to `pppN`. The `route` tool cannot do that move (it does not turn an `-ifp` name into an interface index, so the kernel picks the first interface with the address again), so the helper sends `RTM_CHANGE` on the routing socket itself, with the interface index and address, and checks each route afterwards with `route get`. A lock shared by all Fortinet tunnels, held from the snapshot until the tunnel is up or its engine has exited, keeps two tunnels that start close together from mixing up their snapshots.
 
 ### The IPsec engine (strongSwan `charon`)
 New in 0.3. IKEv1 with XAuth (aggressive mode, PSK) has been tested against real FortiGates, with split tunnelling and with two IPsec tunnels to different gateways up at the same time through the shared charon; IKEv2 with the pre-shared key alone has been tested against a FortiGate on FortiOS 7.4, with split tunnelling; **IKEv2 with EAP is not yet tested**. The code follows strongSwan's documented vici protocol, and the message encoding is checked in unit tests against the bytes `swanctl` sends, but no field report exists yet.
@@ -61,7 +62,7 @@ Each profile has a `kind`. The connection manager builds the helper call and par
 
 | `kind` | Helper command | Lifetime | Up when | Interface |
 |---|---|---|---|---|
-| `fortinet` | `connect` → openfortivpn | process stays up | `Tunnel is up and running.` | `pppN` (from `Interface pppN is UP.`) |
+| `fortinet` | `connect` → openfortivpn | process stays up | `Tunnel is up and running.` | `pppN` (from `MULTIGATE-IFACE: pppN`) |
 | `openconnect` | `oc-connect` → openconnect | process stays up | `Configured as <ip>…` | `utunN` (from the log, or found by IP) |
 | `wireguard` | `wg-up` → wg-quick | the helper stays up as a watchdog; wireguard-go carries the tunnel | `MULTIGATE-WG-UP: utunN` | `utunN` |
 | `ipsec` | `ipsec-up` → charon (vici) | the helper stays up as a watchdog; the shared charon carries the tunnel | `MULTIGATE-IPSEC-UP: <ip> <iface>` | `utunN` (found by the virtual IP) |

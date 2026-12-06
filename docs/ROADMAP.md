@@ -29,7 +29,7 @@ Every backend gets what the app already does for Fortinet SSL VPN: several simul
 macOS is available today. The other platforms come in this order, and all of them will share one version number.
 
 1. **Windows** (planned, next), **IPsec first**. The Tauri UI and the Rust core port as they are. Fortinet is retiring SSL VPN tunnel mode (FortiOS 7.6.3 and later), and openfortivpn does not run on Windows, so Fortinet SSL VPN is **not planned** for Windows; FortiGate connections there will use IPsec. Whether that goes through Windows' built-in IKEv2 client or a strongSwan build is still open and needs a prototype against a real FortiGate. WireGuard and OpenConnect already have Windows builds and can be supervised the same way as on macOS.
-2. **Android** (under consideration). No work has started.
+2. **Android and iPhone** (under consideration). No work has started. Both systems allow only one active VPN at a time, so the main feature, several tunnels at once, cannot work there; a mobile version would be a companion app that manages the same IPsec profiles and connects one at a time.
 3. **Linux** (planned, last). openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard all run there natively. The work is replacing `netstat`/`ifconfig` parsing with netlink, storing secrets in the Secret Service API, and handling privilege with polkit.
 
 - **Mac App Store.** App Store rules require the sandbox and the Network Extension framework for VPN apps. That would mean a Rust packet-tunnel provider. It shares the protocol work with the Windows port.

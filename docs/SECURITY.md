@@ -44,11 +44,14 @@ Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenCo
   - The gateway address is resolved to IPv4 and must be a concrete unicast address: unspecified, loopback, multicast, broadcast and link-local addresses are rejected, because charon would read some of them as "any".
   - The values reach charon as structured vici messages, never as text in a configuration file, so they cannot add options of their own.
   - One charon serves every IPsec profile, and strongSwan binds secrets to identities, not to connections. So the pre-shared key and the password each have the gateway's IP address as their only owner, the gateway's identity is pinned to that address, and `ipsec-up` refuses to load a second connection to a gateway that already has one loaded. Without these rules, another process could load a connection to a server of its own choosing and have charon offer it a different profile's password.
-- Fortinet SSL: after the tunnel comes up, the helper moves the routes openfortivpn just added to the tunnel's own `pppN` with `route change … -ifp pppN` (needed when two gateways hand out the same tunnel IP). The engine's output can contain text from the server, so this step is narrow:
-  - it reacts only to openfortivpn's own `INFO:` lines, matched exactly, once, and within 45 seconds of the engine starting;
-  - the interface must be a `ppp` followed by digits that did not exist before the engine started;
+- Fortinet SSL: after the tunnel comes up, the helper moves the routes openfortivpn just added to the tunnel's own `pppN` (needed when two gateways hand out the same tunnel IP). The engine's output can contain text from the server, so this step is narrow:
+  - it reacts only to openfortivpn's own `Tunnel is up and running.` line, matched exactly, once, and within 90 seconds of the engine starting;
+  - the interface is not taken from the engine's output: it must be the only `ppp` interface with an address that did not exist before the engine started, and if there is not exactly one, nothing is moved;
+  - routes are changed through the routing socket (`RTM_CHANGE`) with only numbers in the message, and each one is checked with `route get`;
   - it only moves interface routes (not gateway or default routes) that were not in the table before the engine started and that sit on another `ppp` interface carrying the same IP as this tunnel;
-  - a short lock shared by all Fortinet connections covers the time between the snapshot and the tunnel coming up. If the lock cannot be taken within 30 seconds, no route is moved.
+  - at most 256 routes are moved; if more would be, none are;
+  - a lock shared by all Fortinet connections is held from the snapshot until the tunnel comes up or the engine exits, even past the 90 seconds, so a later connection cannot take a slow tunnel's interface for an old one and claim its routes. A connection that cannot take the lock within 30 seconds comes up without moving any route.
+- The app reads the helper's own `MULTIGATE-…` lines only at the start of a line. Engine output can carry text from the server, so the helper prefixes any engine line that starts with `MULTIGATE-` (`motor: …`) before passing it on.
 - `disconnect` only signals a PID recorded in its own `/var/run/multigate-vpn/` directory, and only after it checks that the process really is `openfortivpn` or `openconnect`. For WireGuard it runs `wg-quick down` on the helper's own copy of the config. For IPsec it terminates the SA and unloads the connection and its secrets from charon. charon itself is only stopped through the PID the helper recorded, after checking that the process runs as root from strongSwan's Homebrew path.
 
 - `connect`, `oc-connect`, `wg-up` and `ipsec-up` keep running while the tunnel is up, and watch their stdin. When it closes, they take the tunnel down. `ipsec-up` also takes its tunnel down on SIGTERM, SIGHUP or SIGINT, and IPsec connections left without a watchdog are unloaded the next time an IPsec tunnel starts or stops. This is how tunnels are closed when the app quits or crashes. WireGuard's config therefore arrives length-prefixed instead of being read until EOF.
@@ -56,6 +59,8 @@ Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenCo
 - Every engine runs with an empty environment, a fixed `PATH` and `/` as the working directory. A per-profile lock (`flock`) stops two operations on the same profile from racing.
 
 ## Password handling
+
+- Passwords, keys and one-time codes never appear in the engines' output, so they are not in the log files the app writes to `~/Library/Logs/MultiGate VPN/` (`0600`, your user). Those files do contain gateway addresses, tunnel IPs and routed networks.
 
 - At rest, the password is stored in the macOS Keychain.
 - When connecting, the app passes it to the helper on **stdin**, never as an argument, so it never appears in `ps` output.

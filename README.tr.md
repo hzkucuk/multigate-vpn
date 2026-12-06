@@ -38,7 +38,7 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **İlk kullanımda sertifika onayı** (SSL VPN ve OpenConnect). Tanınmayan bir sunucu sertifikasının SHA-256 özeti gösterilir, tek tıkla güvenirsiniz.
 - **FortiToken / tek kullanımlık kod desteği** (SSL VPN ve OpenConnect profilleri). Profil başına açılır, bağlanmadan önce kod sorulur. IPsec profillerinde henüz yok.
 - **WireGuard yapılandırmaları güvende.** Yapılandırmayı yapıştırın ya da `.conf` dosyasını açın. Anahtar Zinciri'nde saklanır. Root olarak kabuk komutu çalıştıracak `PreUp`/`PostUp` türü satırlar reddedilir.
-- **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar.
+- **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar. Günlük ayrıca `~/Library/Logs/MultiGate VPN/<profil>.log` dosyasına, rota analizi sonuçları ve uyarılarla birlikte yazılır (yaklaşık 1 MiB, artı bir eski dosya).
 - **Sahipsiz tünel kalmaz.** Uygulama nasıl kapanırsa kapansın (Çık, çökme, zorla çıkma, oturumu kapatma), tünelleri de onunla birlikte iner.
 
 ## Nasıl çalışır?

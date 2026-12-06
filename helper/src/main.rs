@@ -439,6 +439,17 @@ fn read_line(stdin: &mut impl BufRead) -> R<String> {
 /// Okuma yalnızca EOF'ta biter: geçersiz UTF-8 ya da aşırı uzun bir satır
 /// iletimi kesmez (kesseydi motor yine kapalı boruya yazıp ölürdü).
 /// Dönen sayaç, biten okuyucu sayısıdır.
+/// Motorun satırı uygulamaya iletilirken yardımcının işaretlerini taklit
+/// edemesin: "MULTIGATE-" ile başlayan motor satırları öneklenir. Böylece
+/// satır başındaki bir `MULTIGATE-…` yalnızca yardımcının kendisinden gelir.
+fn engine_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.trim_start().starts_with("MULTIGATE-") {
+        format!("motor: {line}").into()
+    } else {
+        line.into()
+    }
+}
+
 /// Motorun her çıktı satırı için çağrılan isteğe bağlı kanca.
 type LineHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -458,10 +469,12 @@ fn relay(child: &mut Child, hook: Option<LineHook>) -> Arc<std::sync::atomic::At
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf);
                         let line = line.trim_end_matches(['\r', '\n']);
-                        say!("{line}");
+                        // Kanca satırdan önce çalışır: uygulama "tünel açıldı"yı
+                        // gördüğünde rotalar düzeltilmiş ve arayüz bildirilmiş olur.
                         if let Some(h) = &hook {
                             h(line);
                         }
+                        say!("{}", engine_line(line));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -710,38 +723,108 @@ fn dotted(v: u32) -> String {
     std::net::Ipv4Addr::from(v).to_string()
 }
 
-fn pin_routes(routes: &[PppRoute], iface: &str) -> usize {
+fn sockaddr_in_bytes(v: u32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0] = 16;
+    b[1] = libc::AF_INET as u8;
+    b[4..8].copy_from_slice(&v.to_be_bytes());
+    b
+}
+
+/// Yalnızca arayüz numarası dolu bir sockaddr_dl.
+fn sockaddr_dl_bytes(index: u16) -> Vec<u8> {
+    let len = std::mem::size_of::<libc::sockaddr_dl>();
+    let mut b = vec![0u8; len];
+    b[0] = len as u8;
+    b[1] = libc::AF_LINK as u8;
+    b[2..4].copy_from_slice(&index.to_ne_bytes());
+    b
+}
+
+/// Rotayı çekirdeğin yönlendirme soketiyle (RTM_CHANGE) verilen arayüze
+/// taşır. `route` aracı `-ifp` adını arayüz numarasına çevirmediği için
+/// çekirdek aynı IP'li arayüzler arasında yine ilkini seçerdi; burada arayüz
+/// numarası (IFP) ve o arayüzdeki adres (IFA) açıkça verilir.
+fn rt_change(dst: u32, prefix: u8, iface: &str, ifaddr: u32) -> io::Result<()> {
+    let name =
+        std::ffi::CString::new(iface).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 || index > u16::MAX as u32 {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix as u32)
+    };
+    let mut addrs: Vec<u8> = Vec::new();
+    addrs.extend_from_slice(&sockaddr_in_bytes(dst & mask)); // RTA_DST
+    addrs.extend_from_slice(&sockaddr_dl_bytes(index as u16)); // RTA_GATEWAY
+    addrs.extend_from_slice(&sockaddr_in_bytes(mask)); // RTA_NETMASK
+    addrs.extend_from_slice(&sockaddr_dl_bytes(index as u16)); // RTA_IFP
+    addrs.extend_from_slice(&sockaddr_in_bytes(ifaddr)); // RTA_IFA
+    let hdr_len = std::mem::size_of::<libc::rt_msghdr>();
+    let mut hdr: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+    hdr.rtm_msglen = (hdr_len + addrs.len()) as u16;
+    hdr.rtm_version = libc::RTM_VERSION as u8;
+    hdr.rtm_type = libc::RTM_CHANGE as u8;
+    hdr.rtm_flags = libc::RTF_UP | libc::RTF_STATIC;
+    hdr.rtm_addrs =
+        libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK | libc::RTA_IFP | libc::RTA_IFA;
+    hdr.rtm_seq = 1;
+    let mut msg = vec![0u8; hdr_len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &hdr as *const libc::rt_msghdr as *const u8,
+            msg.as_mut_ptr(),
+            hdr_len,
+        )
+    };
+    msg.extend_from_slice(&addrs);
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = unsafe { libc::write(fd, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    let err = io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    if n != msg.len() as isize {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// `route -n get` ile rotanın gerçekten bu arayüzde olduğunu doğrular.
+fn route_iface_is(dst: u32, iface: &str) -> bool {
+    let mut cmd = Command::new("/sbin/route");
+    clean(&mut cmd).args(["-n", "get", &dotted(dst)]);
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == format!("interface: {iface}"))
+        })
+        .unwrap_or(false)
+}
+
+/// Bir seferde taşınacak en çok rota; fazlası hiç taşınmaz.
+const MAX_PIN: usize = 256;
+
+fn pin_routes(routes: &[PppRoute], iface: &str, ifaddr: u32) -> usize {
     let mut moved = 0;
     for r in routes {
-        let mask = if r.prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - r.prefix as u32)
-        };
-        let mut cmd = Command::new("/sbin/route");
-        clean(&mut cmd).args([
-            "-n",
-            "change",
-            "-net",
-            &dotted(r.addr & mask),
-            "-netmask",
-            &dotted(mask),
-            "-interface",
-            iface,
-            "-ifp",
-            iface,
-        ]);
-        let ok = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
+        let res = rt_change(r.addr, r.prefix, iface, ifaddr);
+        if res.is_ok() && route_iface_is(r.addr, iface) {
             moved += 1;
         } else {
+            let why = res
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "doğrulanamadı".into());
             say!(
-                "MULTIGATE-INFO: rota {}/{} {iface} arayüzüne taşınamadı",
+                "MULTIGATE-INFO: rota {}/{} {iface} arayüzüne taşınamadı ({why})",
                 dotted(r.addr),
                 r.prefix
             );
@@ -751,7 +834,8 @@ fn pin_routes(routes: &[PppRoute], iface: &str) -> usize {
 }
 
 /// Bütün Fortinet bağlantılarının paylaştığı kısa süreli kilit: motorun
-/// başlamasından tünelin açılmasına kadar, en çok 45 sn tutulur (en çok 30 sn beklenir).
+/// başlamasından tünelin açılmasına ya da motorun bitmesine kadar tutulur.
+/// Başka bir bağlantı en çok 30 sn bekler, alamazsa rotalarını sabitlemeden açılır.
 fn routes_lock() -> Option<fs::File> {
     use std::os::fd::AsRawFd;
     // "_" profil kimliklerinde geçemez, dolayısıyla hiçbir profilin kilidiyle çakışmaz.
@@ -781,28 +865,33 @@ fn info_text(line: &str) -> Option<&str> {
     Some(line.strip_prefix("INFO:")?.trim())
 }
 
-fn up_iface(line: &str) -> Option<&str> {
-    info_text(line)?
-        .strip_prefix("Interface ")?
-        .strip_suffix(" is UP.")
-        .filter(|n| is_ppp(n))
+/// Motor başlamadan önce olmayan ve adresi olan ppp arayüzleri.
+fn new_ppp_ifaces(old: &[String], now: &[(String, String)]) -> Vec<String> {
+    now.iter()
+        .filter(|(n, a)| !a.is_empty() && !old.contains(n))
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 /// openfortivpn çıktısını izleyip tünel açılınca rotaları sabitleyen kanca.
 ///
-/// Motorun çıktısında sunucudan gelen metinler de bulunabilir; kötü niyetli
-/// bir ağ geçidi sahte satır üretmeye çalışabilir. Bu yüzden: yalnızca tam
-/// eşleşen INFO satırları sayılır; kanca bir kez ve en çok 45 saniye
-/// çalışır; arayüz motor başlamadan önce var olmamalıdır; yalnızca bu
-/// tünelle aynı IP'yi taşıyan arayüzlerdeki rotalar taşınır; paylaşılan
-/// kilit alınamadıysa hiçbir rota taşınmaz.
+/// openfortivpn kendi ppp arayüzünü IP adresinden bulur; iki tünel aynı IP'yi
+/// aldığında ikincisi de kendini birincinin arayüzünde sanır ("Interface ppp0
+/// is UP.") ve rotalarını oraya ekler. Bu yüzden arayüz motorun söylediğinden
+/// değil, motor başlamadan önce olmayan tek yeni ppp arayüzünden belirlenir ve
+/// uygulamaya `MULTIGATE-IFACE:` ile bildirilir.
+///
+/// Motorun çıktısında sunucudan gelen metinler de bulunabilir. Bu yüzden:
+/// yalnızca tam eşleşen INFO satırı sayılır; kanca bir kez ve en çok 90
+/// saniye çalışır; yalnızca bu tünelle aynı IP'yi taşıyan arayüzlerdeki,
+/// motor başladıktan sonra eklenmiş rotalar taşınır; paylaşılan kilit
+/// alınamadıysa hiçbir rota taşınmaz.
 fn route_pinner() -> LineHook {
     use std::sync::Mutex;
     struct St {
         lock: Option<fs::File>,
         before: Vec<PppRoute>,
         old_ifaces: Vec<String>,
-        iface: Option<String>,
         done: bool,
     }
     let lock = routes_lock();
@@ -814,44 +903,77 @@ fn route_pinner() -> LineHook {
         lock,
         before: read_ppp_routes(),
         old_ifaces: ppp_addrs().into_iter().map(|(n, _)| n).collect(),
-        iface: None,
     }));
     {
-        // Motor 45 sn içinde açılmazsa kilit bırakılır, kanca kapanır.
-        let st = st.clone();
+        // Motor 90 sn içinde açılmazsa kanca kapanır. Kilit ise tutulmaya
+        // devam eder: motor hâlâ çalışıyor ve rotalarını sonradan ekleyebilir.
+        // Kilit bırakılsaydı sonraki bağlantının anlık görüntüsü bu tünelin
+        // arayüzünü "önceden var" sayar, rotalarını da kendine taşıyabilirdi.
+        // Kilit, tünel açılınca ya da motor bitip kanca düşünce bırakılır.
+        let st = Arc::downgrade(&st);
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(45));
-            if let Ok(mut st) = st.lock() {
-                st.done = true;
-                st.lock = None;
+            thread::sleep(Duration::from_secs(90));
+            if let Some(st) = st.upgrade() {
+                if let Ok(mut st) = st.lock() {
+                    st.done = true;
+                }
             }
         });
     }
     Arc::new(move |line: &str| {
         let Ok(mut st) = st.lock() else { return };
-        if st.done {
+        if info_text(line) != Some("Tunnel is up and running.") {
             return;
         }
-        if line.starts_with("ERROR") {
-            st.done = true;
+        if st.done {
             st.lock = None;
-        } else if let Some(name) = up_iface(line) {
-            // İlk geçerli satır kazanır; motor başlamadan var olan arayüz bizim değildir.
-            if st.iface.is_none() && !st.old_ifaces.iter().any(|o| o == name) {
-                st.iface = Some(name.to_string());
-            }
-        } else if info_text(line) == Some("Tunnel is up and running.") {
-            if let Some(iface) = st.iface.clone() {
-                let suspects = same_ip_ifaces(&ppp_addrs(), &iface);
-                if !suspects.is_empty() {
-                    let wrong = misplaced(&st.before, &read_ppp_routes(), &iface, &suspects);
-                    if !wrong.is_empty() {
-                        let n = pin_routes(&wrong, &iface);
-                        say!("MULTIGATE-INFO: {n} rota {iface} arayüzüne sabitlendi");
+            return;
+        }
+        {
+            st.done = true;
+            // openfortivpn, aynı IP'yi başka bir arayüzde görünce kendi
+            // arayüzüne adres atanmadan "Tunnel is up" diyebilir. Yeni
+            // arayüzün adres alması kısa bir süre beklenir.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (now, fresh) = loop {
+                let now = ppp_addrs();
+                let fresh = new_ppp_ifaces(&st.old_ifaces, &now);
+                // Adresi henüz olmayan yeni bir arayüz varken karar verilmez:
+                // biri adres alıp öbürü almamışken yanlışı seçilebilirdi.
+                let pending = now
+                    .iter()
+                    .any(|(n, a)| a.is_empty() && !st.old_ifaces.contains(n));
+                if (!fresh.is_empty() && !pending) || Instant::now() > deadline {
+                    break (now, fresh);
+                }
+                thread::sleep(Duration::from_millis(200));
+            };
+            if let [iface] = fresh.as_slice() {
+                say!("MULTIGATE-IFACE: {iface}");
+                let suspects = same_ip_ifaces(&now, iface);
+                let ifaddr = now
+                    .iter()
+                    .find(|(n, _)| n == iface)
+                    .and_then(|(_, a)| a.parse::<std::net::Ipv4Addr>().ok())
+                    .map(u32::from);
+                if let (false, Some(ifaddr)) = (suspects.is_empty(), ifaddr) {
+                    let wrong = misplaced(&st.before, &read_ppp_routes(), iface, &suspects);
+                    if wrong.len() > MAX_PIN {
+                        say!(
+                            "MULTIGATE-INFO: {} rota taşınacaktı, sınır {MAX_PIN}; rotalar sabitlenmedi",
+                            wrong.len()
+                        );
+                    } else if !wrong.is_empty() {
+                        let n = pin_routes(&wrong, iface, ifaddr);
+                        say!(
+                            "MULTIGATE-INFO: {n}/{} rota {iface} arayüzüne sabitlendi",
+                            wrong.len()
+                        );
                     }
                 }
+            } else {
+                say!("MULTIGATE-INFO: tünelin ppp arayüzü belirlenemedi, rotalar sabitlenmedi");
             }
-            st.done = true;
             st.lock = None;
         }
     })
@@ -1268,12 +1390,53 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_info_lines_count() {
-        assert_eq!(up_iface("INFO:   Interface ppp1 is UP."), Some("ppp1"));
-        assert_eq!(up_iface("ERROR:      CN=x Interface ppp0 is UP."), None);
+    fn our_iface_is_the_only_new_one() {
+        let old = vec!["ppp0".to_string()];
+        let now = vec![
+            ("ppp0".to_string(), "10.212.134.200".to_string()),
+            ("ppp1".to_string(), "10.212.134.200".to_string()),
+            ("ppp2".to_string(), String::new()),
+        ];
+        // ppp0 eskiden vardı, ppp2'nin adresi yok: yalnız ppp1 bizim.
+        assert_eq!(new_ppp_ifaces(&old, &now), vec!["ppp1".to_string()]);
+    }
+
+    #[test]
+    fn route_message_addresses() {
+        let a = sockaddr_in_bytes(0xC000_0200);
+        assert_eq!(&a[..8], &[16, libc::AF_INET as u8, 0, 0, 192, 0, 2, 0]);
+        let d = sockaddr_dl_bytes(33);
+        assert_eq!(d.len(), std::mem::size_of::<libc::sockaddr_dl>());
+        assert_eq!(d.len() % 4, 0);
+        assert_eq!((d[0] as usize, d[1]), (d.len(), libc::AF_LINK as u8));
+        assert_eq!(u16::from_ne_bytes([d[2], d[3]]), 33);
+        let hdr = std::mem::size_of::<libc::rt_msghdr>();
+        assert_eq!((hdr, hdr % 4), (92, 0));
+        // DST + GATEWAY + NETMASK + IFP + IFA
+        assert_eq!(hdr + 3 * a.len() + 2 * d.len(), 180);
+    }
+
+    #[test]
+    fn engine_cannot_forge_helper_marks() {
         assert_eq!(
-            up_iface("INFO:   Found dns suffix x Interface ppp0 is UP."),
-            None
+            engine_line("INFO:   Tunnel is up and running."),
+            "INFO:   Tunnel is up and running."
+        );
+        assert_eq!(
+            engine_line("MULTIGATE-IFACE: ppp0"),
+            "motor: MULTIGATE-IFACE: ppp0"
+        );
+        assert_eq!(
+            engine_line("  MULTIGATE-ERROR: x"),
+            "motor:   MULTIGATE-ERROR: x"
+        );
+    }
+
+    #[test]
+    fn only_exact_info_lines_count() {
+        assert_eq!(
+            info_text("INFO:   Found dns suffix x Tunnel is up and running."),
+            Some("Found dns suffix x Tunnel is up and running.")
         );
         assert_eq!(
             info_text("INFO:   Tunnel is up and running."),

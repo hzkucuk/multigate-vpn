@@ -42,6 +42,10 @@ pub struct ConnInfo {
     pub since: Option<u64>,
     /// Uygulama yeniden açıldığında bulunan, önceki oturumdan kalma tünel.
     pub external: bool,
+    /// Arayüz yardımcının tespitinden geldi (`MULTIGATE-IFACE`); motorun
+    /// "Interface … is UP." satırı onu ezmez.
+    #[serde(skip)]
+    pub iface_pinned: bool,
 }
 
 #[derive(Default)]
@@ -67,6 +71,12 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Yardımcının kendi işareti: yalnızca satır başında sayılır. Yardımcı,
+/// motordan gelen ve "MULTIGATE-" ile başlayan satırları önekler.
+fn helper_mark<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    line.strip_prefix(marker)
 }
 
 fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
@@ -188,6 +198,8 @@ impl Manager {
             c.log.pop_front();
         }
         c.log.push_back(line.to_string());
+        drop(conns);
+        log_to_file(id, line);
     }
 
     fn mark_up(&self, id: &str) {
@@ -222,7 +234,7 @@ impl Manager {
             let i = &mut c.info;
 
             // Ortak: yardımcı ve sudo.
-            if let Some(rest) = after(line, "MULTIGATE-ERROR: ") {
+            if let Some(rest) = helper_mark(line, "MULTIGATE-ERROR: ") {
                 // IPsec'te charon'un satırlarından çıkarılan açıklama daha net.
                 if kind != Kind::Ipsec || i.error.is_none() {
                     i.error = Some(rest.trim().to_string());
@@ -239,12 +251,23 @@ impl Manager {
                 Kind::Fortinet => {
                     if line.contains("Tunnel is up and running") {
                         went_up = true;
+                    } else if let Some(name) = helper_mark(line, "MULTIGATE-IFACE: ")
+                        .filter(|_| !i.iface_pinned)
+                        .map(str::trim)
+                        .filter(|n| is_ppp_name(n))
+                    {
+                        // Yardımcının tespiti openfortivpn'inkinden önce gelir:
+                        // aynı tünel IP'sinde openfortivpn yanlış arayüzü bildirir.
+                        i.iface = Some(name.to_string());
+                        i.iface_pinned = true;
                     } else if let Some(rest) = after(line, "Interface ") {
                         if let Some(name) = rest
                             .strip_suffix(" is UP.")
                             .or_else(|| rest.strip_suffix(" is UP"))
                         {
-                            i.iface = Some(name.trim().to_string());
+                            if !i.iface_pinned {
+                                i.iface = Some(name.trim().to_string());
+                            }
                         }
                     } else if let Some(rest) = after(line, "Got addresses: ") {
                         i.ip = leading_ipv4(rest).or(i.ip.take());
@@ -307,7 +330,7 @@ impl Manager {
                     }
                 }
                 Kind::Ipsec => {
-                    if let Some(rest) = after(line, "MULTIGATE-IPSEC-UP: ") {
+                    if let Some(rest) = helper_mark(line, "MULTIGATE-IPSEC-UP: ") {
                         let mut it = rest.split_whitespace();
                         let known = |v: Option<&str>| v.filter(|x| *x != "-").map(str::to_string);
                         i.ip = known(it.next()).and_then(|v| leading_ipv4(&v));
@@ -318,7 +341,7 @@ impl Manager {
                     }
                 }
                 Kind::Wireguard => {
-                    if let Some(rest) = after(line, "MULTIGATE-WG-UP: ") {
+                    if let Some(rest) = helper_mark(line, "MULTIGATE-WG-UP: ") {
                         i.iface = Some(rest.trim().to_string());
                         went_up = true;
                     } else if let Some(rest) = after(line, "[+] Interface for ") {
@@ -794,12 +817,75 @@ impl Manager {
                     }
                 }
             }
-            c.info.routes = mine.iter().map(|n| n.to_string()).collect();
+            let routes: Vec<String> = mine.iter().map(|n| n.to_string()).collect();
+            // Yalnız değişince dosyaya yazılır; analiz sık çalışır.
+            if routes != c.info.routes || warnings != c.info.warnings {
+                let iface = c.info.iface.clone().unwrap_or_else(|| "?".into());
+                log_to_file(
+                    id,
+                    &format!("[analiz] arayüz {iface}, rotalar: {}", routes.join(" ")),
+                );
+                for w in &warnings {
+                    log_to_file(id, &format!("[uyarı] {w}"));
+                }
+            }
+            c.info.routes = routes;
             c.info.warnings = warnings;
         }
         drop(conns);
         self.changed();
     }
+}
+
+/// Günlük dosyalarının klasörü: `~/Library/Logs/MultiGate VPN/`.
+pub fn log_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::Path::new(&home).join("Library/Logs/MultiGate VPN"))
+}
+
+/// Yerel saat, `2026-12-06 11:39:13` biçiminde.
+fn local_stamp() -> String {
+    let t = now() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return t.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// Bir profilin satırını `<id>.log` dosyasına ekler. Dosya 1 MiB'ı geçince
+/// `<id>.log.1` olarak saklanır ve yenisi açılır. Yazılamazsa sessizce geçer.
+fn log_to_file(id: &str, line: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(dir) = log_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{id}.log"));
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::rename(&path, dir.join(format!("{id}.log.1")));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{} {line}", local_stamp());
+    }
+}
+
+fn is_ppp_name(s: &str) -> bool {
+    s.strip_prefix("ppp")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `ifconfig` çıktısından (arayüz, IPv4) çiftleri, göründükleri sırayla.
@@ -833,6 +919,25 @@ mod tests {
                 ("ppp1".to_string(), "10.212.134.200".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn helper_marks_only_at_line_start() {
+        assert_eq!(
+            helper_mark("MULTIGATE-IFACE: ppp1", "MULTIGATE-IFACE: "),
+            Some("ppp1")
+        );
+        assert_eq!(
+            helper_mark("motor: MULTIGATE-IFACE: ppp0", "MULTIGATE-IFACE: "),
+            None
+        );
+        assert_eq!(
+            helper_mark("INFO: x MULTIGATE-IFACE: ppp0", "MULTIGATE-IFACE: "),
+            None
+        );
+        assert!(is_ppp_name("ppp0") && is_ppp_name("ppp12"));
+        assert!(!is_ppp_name("ppp") && !is_ppp_name("ppp0 ") && !is_ppp_name("utun1"));
+        assert!(!is_ppp_name("ppp12345"));
     }
 
     #[test]
