@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod badge;
+#[cfg(not(windows))]
+mod dnsprobe;
 #[cfg(target_os = "macos")]
 mod helper;
 mod instance;

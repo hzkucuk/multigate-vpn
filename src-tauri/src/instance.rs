@@ -50,9 +50,41 @@ mod unix {
     /// Yeni açılan birincinin soketi dinlemeye başlaması için tanınan süre.
     const STARTUP: Duration = Duration::from_secs(5);
 
+    /// Kullanıcıya özel geçici klasör. macOS'ta ortamdaki $TMPDIR'e değil
+    /// sistemin söylediğine (/var/folders/…/T/, 0700) bakılır: uygulama
+    /// TMPDIR=/tmp gibi ortak bir ortamla başlatılırsa başka bir kullanıcı
+    /// soketi taklit edip uygulamayı açılır açılmaz kapattıramasın.
     fn dir() -> PathBuf {
-        // macOS'ta $TMPDIR kullanıcıya özeldir (/var/folders/…, 0700).
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = vec![0u8; 1024];
+            let n = unsafe {
+                libc::confstr(
+                    libc::_CS_DARWIN_USER_TEMP_DIR,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n > 1 && n <= buf.len() {
+                buf.truncate(n - 1);
+                if let Ok(s) = String::from_utf8(buf) {
+                    let p = PathBuf::from(s);
+                    if private_dir(&p) {
+                        return p;
+                    }
+                }
+            }
+        }
         std::env::temp_dir()
+    }
+
+    /// Bizim, bağlantı olmayan ve başkalarına kapalı bir klasör mü?
+    #[cfg(target_os = "macos")]
+    fn private_dir(p: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p).is_ok_and(|m| {
+            m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0
+        })
     }
 
     fn lock_path() -> PathBuf {

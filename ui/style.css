@@ -253,3 +253,12 @@ fieldset.opts legend { font-size: 12px; font-weight: 600; color: var(--text); pa
 label.opt { flex-direction: row; align-items: flex-start; gap: 8px; color: var(--text); font-size: 13px; }
 label.opt input { margin-top: 3px; }
 label.opt > span { display: flex; flex-direction: column; gap: 1px; }
+
+/* Sağ tık menüsü */
+.ctx { position: fixed; z-index: 20; min-width: 180px; padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; }
+.ctx[hidden] { display: none; }
+.ctx-item { all: unset; box-sizing: border-box; padding: 6px 10px; border-radius: 5px; font-size: 13px; color: var(--text); cursor: default; }
+.ctx-item:hover, .ctx-item:focus-visible { background: var(--accent-bg); color: #fff; }
+.ctx-item.danger { color: var(--err); }
+.ctx-item.danger:hover, .ctx-item.danger:focus-visible { background: var(--err); color: #fff; }
+.ctx-sep { height: 1px; margin: 4px 6px; background: var(--line); }

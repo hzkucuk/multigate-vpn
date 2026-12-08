@@ -648,7 +648,7 @@ async function doSave() {
     selected = saved.id;
     formFor = undefined;
     await refresh();
-    toast(v ? "Kaydedildi." : "Profil eklendi.");
+    toast(savedText(v));
     return;
   }
   if (!v && !password && !profile.psk_only && !prompt) {
@@ -680,7 +680,15 @@ async function doSave() {
   selected = saved.id;
   formFor = undefined;
   await refresh();
-  toast(v ? "Kaydedildi." : "Profil eklendi.");
+  toast(savedText(v));
+}
+
+/** Kayıt iletisi. Açık bir tünelin ayarları ancak yeniden bağlanınca
+ *  (tünel yeniden kurulunca) geçerli olur: bunu söyle. */
+function savedText(v) {
+  if (!v) return "Profil eklendi.";
+  const live = v.conn.state === "connected" || v.conn.state === "connecting";
+  return live ? "Kaydedildi. Yeni ayarlar bağlantıyı kesip yeniden bağlanınca geçerli olur." : "Kaydedildi.";
 }
 
 let deleteTimer = null;
@@ -869,6 +877,103 @@ $("list").addEventListener("keydown", (e) => {
   select(next.dataset.id);
   $("list").querySelector(`.item[aria-current="true"]`)?.focus();
 });
+// ---------- sağ tık menüsü ----------
+// Liste öğesinde sağ tık, Shift+F10 ya da menü tuşu: bağlan/kes, düzenle,
+// yeni profil, sil. Silme menü içinde ikinci tıklamayla onaylanır.
+function closeMenu(refocus) {
+  const m = $("ctx");
+  if (m.hidden) return;
+  m.hidden = true;
+  m.replaceChildren();
+  if (refocus) $("list").querySelector(`.item[aria-current="true"]`)?.focus();
+}
+
+function openMenu(id, x, y) {
+  select(id);
+  const v = current();
+  if (!v) return;
+  const m = $("ctx");
+  m.replaceChildren();
+  const live = v.conn.state === "connected" || v.conn.state === "connecting";
+  const add = (label, run, cls) => {
+    const b = el("button", "ctx-item" + (cls ? " " + cls : ""), label);
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.onclick = run;
+    m.append(b);
+    return b;
+  };
+  add(live ? "Bağlantıyı kes" : "Bağlan", () => {
+    closeMenu(true);
+    toggle();
+  });
+  add("Düzenle", () => {
+    closeMenu(false);
+    $("settings").open = true;
+    $("form").name.focus();
+  });
+  add("Yeni profil", () => {
+    closeMenu(false);
+    newProfile();
+  });
+  m.append(el("div", "ctx-sep"));
+  const del = add("Profili sil", async () => {
+    if (!del.dataset.armed) {
+      del.dataset.armed = "1";
+      del.textContent = live ? "Bağlantı kesilip silinecek: onayla" : "Silmeyi onayla";
+      del.focus();
+      return;
+    }
+    closeMenu(false);
+    const name = v.profile.name;
+    await call("delete_profile", { id: v.profile.id });
+    selected = null;
+    formFor = undefined;
+    await refresh();
+    toast(`“${name}” silindi.`);
+  }, "danger");
+  m.hidden = false;
+  // Pencerenin dışına taşmasın.
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + "px";
+  m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + "px";
+  m.querySelector(".ctx-item").focus();
+}
+
+$("list").addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const item = e.target.closest(".item");
+  if (item) openMenu(item.dataset.id, e.clientX, e.clientY);
+});
+$("list").addEventListener("keydown", (e) => {
+  if (!(e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) return;
+  const item = e.target.closest(".item");
+  if (!item) return;
+  e.preventDefault();
+  const r = item.getBoundingClientRect();
+  openMenu(item.dataset.id, r.left + 24, r.bottom);
+});
+$("ctx").addEventListener("keydown", (e) => {
+  const items = [...$("ctx").querySelectorAll(".ctx-item")];
+  const i = items.indexOf(document.activeElement);
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeMenu(true);
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const n = items.length;
+    items[(i + (e.key === "ArrowDown" ? 1 : n - 1)) % n].focus();
+  } else if (e.key === "Tab") {
+    closeMenu(true);
+  }
+});
+document.addEventListener("mousedown", (e) => {
+  if (!$("ctx").contains(e.target)) closeMenu(false);
+});
+window.addEventListener("blur", () => closeMenu(false));
+window.addEventListener("resize", () => closeMenu(false));
+
 $("form").kind.onchange = applyKind;
 $("form").ike_version.onchange = applyKind;
 for (const n of ["ask_otp", "ask_username", "remember_password", "connect_on_launch"]) $("form")[n].onchange = applyKind;

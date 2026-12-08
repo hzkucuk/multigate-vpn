@@ -7,6 +7,8 @@
 - [x] Privileged helper through `SMAppService` instead of a sudoers rule (0.8.0, macOS 13+; see the [design note](design/0.8.0-privileged-daemon.md))
 - [ ] Helper service: per-user scoping. Today every administrator account can use the service, and `status` and `disconnect` see every user's tunnels. Record the caller's uid with each tunnel and limit both commands to it.
 - [ ] Helper service: field test on macOS 13 and 14 and on an Intel Mac (the tests so far ran on macOS 27.2, Apple Silicon), and an update from 0.8.0 to a later version through the updater
+- [ ] IPsec routes: refuse gateway selectors that fall inside another tunnel's routes or cover another tunnel's gateway (see SECURITY.md, "Routes announced by an IPsec gateway")
+- [ ] Updater: check the installed bundle's version against `latest.json`, so an older signed release cannot be installed as a newer one
 - [ ] 0.9.0: drop the `sudo` path and require macOS 13. First check that the updater does not offer 0.9.0 to macOS 12.
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
 - [ ] Per-profile options: extra routes, a custom `pppd` interface name (DNS servers and domains: done for IPsec on macOS in 0.8.0, see below)

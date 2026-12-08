@@ -196,12 +196,19 @@ struct Conn {
     retry: u32,
     /// OpenVPN: ilk bağlantı kurulmadan görülen iç yeniden başlatmalar.
     soft_restarts: u32,
+    /// OpenVPN: vazgeçmeden önceki deneme sayısı (0: OVPN_FIRST_TRIES).
+    first_tries: u32,
     /// Bekleme zamanlayıcısı kuruldu, deneme henüz başlamadı.
     waiting: bool,
     /// Zamanlayıcı kuşağı: iptal edilen beklemeler eski kuşakta kalır.
     timer: u64,
     /// Kullanıcının bu bağlantı için girdiği kimlik bilgisi.
     session: Option<Session>,
+    /// IPsec tünel DNS'i: tünel kurulunca yanıt verdiği denenecek
+    /// sunucular ve soru için ilk alan.
+    dns_probe: Option<(Vec<String>, String)>,
+    /// Deneme sonucu uyarı (analiz her seferinde uyarılara ekler).
+    dns_warning: Option<String>,
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -323,16 +330,30 @@ fn ovpn_ifconfig(msg: &str) -> Option<(String, String)> {
     Some((iface.to_string(), ip.to_string()))
 }
 
-/// Tünel kuruldu: "Initialization Sequence Completed" (ya da "… With Errors").
 /// openvpn kendi içinde yeniden başlıyor (ping-restart, TLS zaman aşımı,
-/// bağlantı hatası): "SIGUSR1[soft,ping-restart] received, process restarting".
+/// bağlantı ya da ad çözme hatası):
+/// "SIGUSR1[soft,ping-restart] received, process restarting",
+/// "SIGUSR1[connection failed(soft),connection-failed] received, process restarting".
 fn ovpn_soft_restart(msg: &str) -> bool {
-    msg.starts_with("SIGUSR1[soft,")
+    msg.starts_with("SIGUSR1[") && msg.ends_with("received, process restarting")
 }
 
-/// İlk bağlantıda bu kadar iç yeniden başlatmadan sonra vazgeçilir (birden
-/// çok `remote` varsa openvpn her denemede sıradakine geçer).
+/// İlk bağlantıda en az bu kadar iç yeniden başlatmadan sonra vazgeçilir.
 const OVPN_FIRST_TRIES: u32 = 3;
+
+/// Vazgeçmeden önceki deneme sayısı: openvpn her yeniden başlatmada sıradaki
+/// `remote`a geçer, her biri en az bir kez denensin (en çok 32).
+fn ovpn_first_tries(conf: &str) -> u32 {
+    let remotes = conf
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            l.strip_prefix("remote")
+                .is_some_and(|r| r.starts_with([' ', '\t']))
+        })
+        .count() as u32;
+    remotes.clamp(OVPN_FIRST_TRIES, 32)
+}
 
 fn ovpn_up(msg: &str) -> bool {
     msg == "Initialization Sequence Completed"
@@ -501,7 +522,11 @@ impl Manager {
             let mut conns = self.conns.lock().unwrap();
             let Some(c) = conns.get_mut(id) else { return };
             c.info.state = State::Connected;
-            c.info.since = Some(now());
+            // OpenVPN'in kendi içinde yeniden başlaması (ping-restart) aynı
+            // oturumdur: bağlı kalınan süre sıfırlanmaz.
+            if !(c.ever_up && c.info.since.is_some()) {
+                c.info.since = Some(now());
+            }
             c.info.error = None;
             c.info.reconnect = None;
             c.ever_up = true;
@@ -707,9 +732,15 @@ impl Manager {
                         Some("Sunucuyla bağlantı koptu; OpenVPN yeniden bağlanıyor…".into());
                 } else if !ever_up {
                     c.soft_restarts += 1;
-                    if c.soft_restarts >= OVPN_FIRST_TRIES {
+                    let limit = if c.first_tries == 0 {
+                        OVPN_FIRST_TRIES
+                    } else {
+                        c.first_tries
+                    };
+                    if c.soft_restarts >= limit {
                         // openvpn sonsuza dek dener; vazgeçip hatayı göster.
-                        c.fatal = true;
+                        // `fatal` değil: ağ yokken açılışta bağlanan profil
+                        // her zamanki gibi beklemeyle yeniden denenir.
                         if c.info.error.is_none() {
                             c.info.error = Some("Sunucuya bağlanılamadı.".into());
                         }
@@ -721,9 +752,80 @@ impl Manager {
         if went_up {
             self.mark_up(id);
             self.schedule_analyze();
+            #[cfg(not(windows))]
+            self.probe_dns(id);
         } else {
             self.changed();
         }
+    }
+
+    /// Tünel DNS sunucuları yanıt veriyor mu? Vermeyen varsa uyarı.
+    #[cfg(not(windows))]
+    fn probe_dns(self: &Arc<Self>, id: &str) {
+        let Some((servers, domain, iface)) = self.conns.lock().unwrap().get(id).and_then(|c| {
+            c.dns_probe
+                .clone()
+                .map(|(s, d)| (s, d, c.info.iface.clone()))
+        }) else {
+            return;
+        };
+        let me = self.clone();
+        let id = id.to_string();
+        thread::spawn(move || {
+            // Rotalar tünelden biraz sonra yerleşir.
+            thread::sleep(Duration::from_secs(2));
+            // Sunucuya giden yol tünelden geçmiyorsa soru gönderilmez: iç
+            // alan adı tünel dışına açık metin gitmesin.
+            let mut outside = Vec::new();
+            let mut silent = Vec::new();
+            for s in &servers {
+                let Ok(ip) = s.parse() else {
+                    silent.push(s.clone());
+                    continue;
+                };
+                if !iface
+                    .as_deref()
+                    .is_some_and(|i| crate::dnsprobe::via(ip, i))
+                {
+                    outside.push(s.clone());
+                } else if !crate::dnsprobe::answers(ip, &domain, Duration::from_secs(2)) {
+                    silent.push(s.clone());
+                }
+            }
+            let mut parts = Vec::new();
+            if !outside.is_empty() {
+                parts.push(format!(
+                    "Tünel DNS sunucusu tünelin ağlarında değil: {}.",
+                    outside.join(", ")
+                ));
+            }
+            if !silent.is_empty() {
+                parts.push(format!(
+                    "Tünel DNS sunucusu yanıt vermiyor: {}.",
+                    silent.join(", ")
+                ));
+            }
+            let warning = (!parts.is_empty()).then(|| {
+                format!(
+                    "{} {domain} altındaki adlar çözülemez; profilde DNS sunucusunun adresini denetle.",
+                    parts.join(" ")
+                )
+            });
+            {
+                let mut conns = me.conns.lock().unwrap();
+                let Some(c) = conns.get_mut(&id) else {
+                    return;
+                };
+                if c.info.state != State::Connected {
+                    return;
+                }
+                c.dns_warning = warning.clone();
+            }
+            if warning.is_none() {
+                me.push_log(&id, &format!("[dns] {} yanıt veriyor", servers.join(", ")));
+            }
+            me.analyze();
+        });
     }
 
     fn schedule_analyze(self: &Arc<Self>) {
@@ -835,9 +937,22 @@ impl Manager {
                 return Err("Bağlantı iptal edildi".into());
             }
             c.kind = p.kind;
+            c.dns_probe = (p.kind == Kind::Ipsec && !p.dns_servers.is_empty() && !cfg!(windows))
+                .then(|| {
+                    p.dns_domains
+                        .first()
+                        .map(|d| (p.dns_servers.clone(), d.clone()))
+                })
+                .flatten();
+            c.dns_warning = None;
             c.ever_up = false;
             c.fatal = false;
             c.soft_restarts = 0;
+            c.first_tries = if p.kind == Kind::Openvpn {
+                ovpn_first_tries(secret)
+            } else {
+                0
+            };
             // Doğrulama kodu isteyen profil kendiliğinden yeniden bağlanamaz.
             c.auto_reconnect = p.auto_reconnect && !p.ask_otp;
             let reconnect = c.info.reconnect.take();
@@ -1456,6 +1571,9 @@ impl Manager {
                     }
                 }
             }
+            if let Some(w) = &c.dns_warning {
+                warnings.push(w.clone());
+            }
             let routes: Vec<String> = mine.iter().map(|n| n.to_string()).collect();
             // Yalnız değişince dosyaya yazılır; analiz sık çalışır.
             if routes != c.info.routes || warnings != c.info.warnings {
@@ -1656,6 +1774,10 @@ mod tests {
         assert!(ovpn_soft_restart(
             "SIGUSR1[soft,tls-error] received, process restarting"
         ));
+        // TCP bağlantısı ya da ad çözme başarısız.
+        assert!(ovpn_soft_restart(
+            "SIGUSR1[connection failed(soft),connection-failed] received, process restarting"
+        ));
         // Kapanış (SIGTERM) ve sert yeniden başlatma iç yeniden başlatma değil.
         assert!(!ovpn_soft_restart(
             "SIGTERM[hard,] received, process exiting"
@@ -1780,10 +1902,22 @@ mod tests {
         }
         for n in 1..=OVPN_FIRST_TRIES {
             m.handle_line(id, "SIGUSR1[soft,tls-error] received, process restarting");
-            let fatal = m.conns.lock().unwrap()[id].fatal;
-            assert_eq!(fatal, n == OVPN_FIRST_TRIES);
+            let conns = m.conns.lock().unwrap();
+            // Vazgeçmek kimlik doğrulama hatası sayılmaz: yeniden deneme
+            // kararı her zamanki kurallarla verilir.
+            assert!(!conns[id].fatal);
+            assert_eq!(conns[id].info.error.is_some(), n == OVPN_FIRST_TRIES);
         }
-        assert!(m.conns.lock().unwrap()[id].info.error.is_some());
+    }
+
+    #[test]
+    fn openvpn_tries_every_remote() {
+        assert_eq!(ovpn_first_tries("client\nremote vpn.example.com 1194\n"), 3);
+        let four = "remote a.example.com 1194 udp\nremote a.example.com 1195 udp\n\
+                    remote a.example.com 443 tcp\n  remote\ta.example.com 80 tcp\n\
+                    remote-cert-tls server\nremote-random\n";
+        assert_eq!(ovpn_first_tries(four), 4);
+        assert_eq!(ovpn_first_tries(&"remote x 1\n".repeat(40)), 32);
     }
 
     #[test]

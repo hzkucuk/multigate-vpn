@@ -87,7 +87,9 @@ pub async fn install(
     before_install();
     if let Err(e) = update.install(bytes) {
         on_fail();
-        return Err(format!("Güncelleme kurulamadı: {e}"));
+        return Err(format!(
+            "Güncelleme kurulamadı: {e}. Tüneller kurulumdan önce kapatıldı; yeniden bağlan."
+        ));
     }
     handle.restart()
 }
