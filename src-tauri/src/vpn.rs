@@ -157,6 +157,14 @@ fn auth_failure(kind: Kind, line: &str) -> bool {
                 || (l.contains("xauth") && l.contains("failed"))
                 || (l.contains("eap method") && l.contains("failed"))
         }
+        // openvpn 2.7.10: "AUTH: Received control message: AUTH_FAILED[,neden]"
+        // ve ardından "SIGTERM[soft,auth-failure] received, process exiting"
+        // (`strings` ile doğrulandı).
+        Kind::Openvpn => {
+            let m = ovpn_msg(line).to_ascii_lowercase();
+            m.starts_with("auth: received control message: auth_failed")
+                || m.starts_with("sigterm[soft,auth-failure]")
+        }
         Kind::Wireguard => false,
     }
 }
@@ -178,6 +186,8 @@ struct Conn {
     fatal: bool,
     /// Ardışık yeniden bağlanma denemesi sayısı; bağlanınca sıfırlanır.
     retry: u32,
+    /// OpenVPN: ilk bağlantı kurulmadan görülen iç yeniden başlatmalar.
+    soft_restarts: u32,
     /// Bekleme zamanlayıcısı kuruldu, deneme henüz başlamadı.
     waiting: bool,
     /// Zamanlayıcı kuşağı: iptal edilen beklemeler eski kuşakta kalır.
@@ -253,6 +263,116 @@ fn ipsec_error(line: &str) -> Option<String> {
         return None;
     };
     Some(msg.into())
+}
+
+// ---------- OpenVPN çıktısı ----------
+//
+// Biçimler openvpn 2.7.10 ikilisindeki biçim dizgelerinden (`strings`)
+// doğrulandı: "Opened utun device %s", "%s %s %s %s mtu %d netmask
+// 255.255.255.255 up" (net30/p2p), "%s %s %s %s netmask %s mtu %d up"
+// (subnet), "%s With Errors", "AUTH: Received control message: %s".
+// Yardımcı openvpn'i --suppress-timestamps ile çalıştırır; yine de baştaki
+// zaman damgası varsa atılır. Satırlar başından eşleştirilir: sunucunun
+// ittiği metinler ("PUSH: Received control message: '…'") satır ortasında
+// kalır ve bir durum değişikliği taklit edemez.
+
+/// openvpn satırının ileti kısmı: baştaki "YYYY-MM-DD HH:MM:SS " atılır.
+fn ovpn_msg(line: &str) -> &str {
+    let b = line.as_bytes();
+    let stamp = b.len() > 20
+        && b[..19].iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+        && b[19] == b' ';
+    if stamp {
+        &line[20..]
+    } else {
+        line
+    }
+}
+
+fn is_utun_name(s: &str) -> bool {
+    s.strip_prefix("utun")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// "Opened utun device utun8" -> utun8.
+fn ovpn_utun(msg: &str) -> Option<String> {
+    let name = msg.strip_prefix("Opened utun device ")?.trim();
+    is_utun_name(name).then(|| name.to_string())
+}
+
+/// macOS'ta openvpn'in çalıştırdığı ifconfig komutu (günlüğe yazılır):
+/// "/sbin/ifconfig utun8 10.8.0.6 10.8.0.5 mtu 1500 netmask 255.255.255.255 up"
+/// -> (utun8, 10.8.0.6). IPv6 satırı ("… inet6 …") atlanır.
+fn ovpn_ifconfig(msg: &str) -> Option<(String, String)> {
+    let mut it = msg.strip_prefix("/sbin/ifconfig ")?.split_whitespace();
+    let iface = it.next().filter(|n| is_utun_name(n))?;
+    let ip = it.next()?.parse::<std::net::Ipv4Addr>().ok()?;
+    Some((iface.to_string(), ip.to_string()))
+}
+
+/// Tünel kuruldu: "Initialization Sequence Completed" (ya da "… With Errors").
+/// openvpn kendi içinde yeniden başlıyor (ping-restart, TLS zaman aşımı,
+/// bağlantı hatası): "SIGUSR1[soft,ping-restart] received, process restarting".
+fn ovpn_soft_restart(msg: &str) -> bool {
+    msg.starts_with("SIGUSR1[soft,")
+}
+
+/// İlk bağlantıda bu kadar iç yeniden başlatmadan sonra vazgeçilir (birden
+/// çok `remote` varsa openvpn her denemede sıradakine geçer).
+const OVPN_FIRST_TRIES: u32 = 3;
+
+fn ovpn_up(msg: &str) -> bool {
+    msg == "Initialization Sequence Completed"
+        || msg.starts_with("Initialization Sequence Completed With Errors")
+}
+
+/// openvpn satırından kullanıcıya anlaşılır bir hata.
+fn ovpn_error(msg: &str) -> Option<String> {
+    let s = if let Some(rest) = msg.strip_prefix("AUTH: Received control message: AUTH_FAILED") {
+        let why: String = rest
+            .trim_start_matches(',')
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+        if why.is_empty() {
+            "Kullanıcı adı ya da parola kabul edilmedi.".to_string()
+        } else {
+            format!("Kullanıcı adı ya da parola kabul edilmedi ({why}).")
+        }
+    } else if let Some(rest) = msg.strip_prefix("Options error:") {
+        format!("OpenVPN yapılandırma hatası: {}", rest.trim())
+    } else if msg.starts_with("RESOLVE: Cannot resolve host address") {
+        "Sunucu adresi çözülemedi: adresi ve internet bağlantısını kontrol et.".into()
+    } else if msg.starts_with("TLS Error: TLS key negotiation failed") {
+        "Sunucuyla TLS bağlantısı kurulamadı: adres, port, protokol (udp/tcp) ya da tls-auth/tls-crypt anahtarı yanlış olabilir; sunucuya erişim engelleniyor olabilir."
+            .into()
+    } else if msg.starts_with("VERIFY ERROR") {
+        format!("Sunucu sertifikası doğrulanamadı: {msg}")
+    } else if msg.starts_with("OPTIONS ERROR:") {
+        msg.to_string()
+    } else if msg.starts_with("Cannot open TUN/TAP dev")
+        || msg.starts_with("Cannot open utun device")
+    {
+        "Tünel arayüzü (utun) açılamadı.".into()
+    } else if msg.starts_with("Cannot load inline certificate file")
+        || msg.starts_with("Cannot load private key")
+        || msg.starts_with("Private key does not match the certificate")
+    {
+        format!("Yapılandırmadaki sertifika ya da anahtar yüklenemedi: {msg}")
+    } else if msg.starts_with("Error: private key password verification failed") {
+        "Özel anahtar parolalı; parolalı anahtarlar henüz desteklenmiyor.".into()
+    } else if msg.starts_with("Exiting due to fatal error") {
+        "OpenVPN bir hatayla kapandı. Ayrıntı günlükte.".into()
+    } else {
+        return None;
+    };
+    Some(s)
 }
 
 /// Satırdaki ilk "utunN" sözcüğü.
@@ -391,6 +511,7 @@ impl Manager {
             let c = conns.entry(id.to_string()).or_default();
             let kind = c.kind;
             let ever_up = c.ever_up;
+            let mut soft_restart = false;
             if !ever_up && auth_failure(kind, line) {
                 c.fatal = true;
             }
@@ -505,6 +626,26 @@ impl Manager {
                         i.error = ipsec_error(line);
                     }
                 }
+                Kind::Openvpn => {
+                    let m = ovpn_msg(line);
+                    if ovpn_soft_restart(m) {
+                        soft_restart = true;
+                    } else if ovpn_up(m) {
+                        // Yumuşak yeniden başlatmadan (ping-restart) sonra da
+                        // gelir; bağlı kalınan süre sıfırlanmasın.
+                        went_up = i.state != State::Connected;
+                    } else if let Some(u) = ovpn_utun(m) {
+                        i.iface = Some(u);
+                    } else if let Some((u, ip)) = ovpn_ifconfig(m) {
+                        i.iface = Some(u);
+                        i.ip = Some(ip);
+                    } else if m.starts_with("AUTH: Received control message: AUTH_FAILED") {
+                        // Bağlıyken de (yeniden anahtarlamada) gelebilir.
+                        i.error = ovpn_error(m);
+                    } else if !ever_up && i.error.is_none() {
+                        i.error = ovpn_error(m);
+                    }
+                }
                 Kind::Wireguard => {
                     if let Some(rest) = helper_mark(line, "MULTIGATE-WG-UP: ") {
                         i.iface = Some(rest.trim().to_string());
@@ -522,6 +663,24 @@ impl Manager {
                         && i.error.is_none()
                     {
                         i.error = Some(line.trim_start_matches("wg-quick:").trim().to_string());
+                    }
+                }
+            }
+            if soft_restart {
+                if c.info.state == State::Connected {
+                    // Süreç yaşıyor ama tünel çalışmıyor: "Bağlı" görünmesin.
+                    c.info.state = State::Connecting;
+                    c.info.error =
+                        Some("Sunucuyla bağlantı koptu; OpenVPN yeniden bağlanıyor…".into());
+                } else if !ever_up {
+                    c.soft_restarts += 1;
+                    if c.soft_restarts >= OVPN_FIRST_TRIES {
+                        // openvpn sonsuza dek dener; vazgeçip hatayı göster.
+                        c.fatal = true;
+                        if c.info.error.is_none() {
+                            c.info.error = Some("Sunucuya bağlanılamadı.".into());
+                        }
+                        drop(c.pipe.take());
                     }
                 }
             }
@@ -547,7 +706,7 @@ impl Manager {
 
     /// Kullanıcının (ya da açılışta bağlanmanın) başlattığı bağlantı.
     /// `secret`: Fortinet/OpenConnect için parola, WireGuard için yapılandırma,
-    /// IPsec için "PSK\nparola". `session`: kullanıcıdan alınan kimlik
+    /// IPsec için "PSK\nparola", OpenVPN için "parola\nyapılandırma". `session`: kullanıcıdan alınan kimlik
     /// bilgisi; yeniden bağlanırken kullanılmak üzere bellekte tutulur.
     /// `persistent`: ilk deneme başarısız olsa da yeniden denenir.
     pub fn connect(
@@ -645,6 +804,7 @@ impl Manager {
             c.kind = p.kind;
             c.ever_up = false;
             c.fatal = false;
+            c.soft_restarts = 0;
             // Doğrulama kodu isteyen profil kendiliğinden yeniden bağlanamaz.
             c.auto_reconnect = p.auto_reconnect && !p.ask_otp;
             let reconnect = c.info.reconnect.take();
@@ -759,6 +919,25 @@ impl Manager {
                         args.extend(["--net".into(), n.clone()]);
                     }
                     format!("{password}\n{psk}\n")
+                }
+                Kind::Openvpn => {
+                    let Some((password, conf)) = crate::profiles::split_ovpn(secret)
+                        .filter(|(pw, _)| !p.has_user_auth() || !pw.is_empty())
+                    else {
+                        let msg = "Kayıtlı OpenVPN bilgisi eksik; yapılandırmayı (ve parolayı) yeniden kaydet";
+                        self.fail(&p.id, msg.into());
+                        return Err(msg.into());
+                    };
+                    args.extend(["ovpn-up".into(), p.id.clone()]);
+                    let password = if p.has_user_auth() {
+                        args.extend(["--user".into(), p.username.clone()]);
+                        password
+                    } else {
+                        ""
+                    };
+                    // Parola satırı (boş olabilir), sonra uzunluk ön ekli yapılandırma:
+                    // stdin açık kalacağı için EOF'a güvenemeyiz.
+                    format!("{password}\n{}\n{conf}", conf.len())
                 }
                 Kind::Wireguard => {
                     args.extend(["wg-up".into(), p.id.clone()]);
@@ -975,6 +1154,9 @@ impl Manager {
                 c.waiting = false;
                 c.timer += 1;
                 c.info = ConnInfo::default();
+            } else if matches!(c.info.state, State::Connected | State::Connecting) {
+                // Kullanıcının isteğiyle iniyor: "beklenmedik koptu" hatası değil.
+                c.info.state = State::Disconnecting;
             }
         }
         let handles: Vec<_> = self
@@ -985,6 +1167,12 @@ impl Manager {
         for h in handles {
             let _ = h.join();
         }
+    }
+
+    /// `disconnect_all_blocking` sonrası uygulama kapanmadıysa (güncelleme
+    /// kurulamadı) yeniden bağlanma davranışını geri açar.
+    pub fn resume(&self) {
+        self.quitting.store(false, Ordering::SeqCst);
     }
 
     /// Windows: sahibi yaşayan RAS bağlantıları: kimlik -> girdi adı.
@@ -1288,6 +1476,10 @@ fn local_stamp() -> String {
 fn log_to_file(id: &str, line: &str) {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    if cfg!(test) {
+        // Testler kullanıcının günlük klasörüne yazmaz.
+        return;
+    }
     let Some(dir) = log_dir() else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -1387,6 +1579,173 @@ mod tests {
             .contains("DH"));
         assert!(ipsec_error("giving up after 3 retransmits").is_some());
         assert_eq!(ipsec_error("establishing CHILD_SA acme"), None);
+    }
+
+    /// openvpn 2.7.10 satırları. Biçimler ikilideki biçim dizgelerinden
+    /// (`strings`) alındı; gerçek bir sunucuya bağlanılarak görülmedi.
+    #[test]
+    fn openvpn_soft_restart() {
+        assert!(ovpn_soft_restart(ovpn_msg(
+            "SIGUSR1[soft,ping-restart] received, process restarting"
+        )));
+        assert!(ovpn_soft_restart(
+            "SIGUSR1[soft,tls-error] received, process restarting"
+        ));
+        // Kapanış (SIGTERM) ve sert yeniden başlatma iç yeniden başlatma değil.
+        assert!(!ovpn_soft_restart(
+            "SIGTERM[hard,] received, process exiting"
+        ));
+        assert!(!ovpn_soft_restart(
+            "PUSH: Received control message: 'SIGUSR1[soft,x]'"
+        ));
+    }
+
+    #[test]
+    fn openvpn_session_sequence() {
+        let m = Manager::new();
+        let id = "ovpn-seq";
+        let state = |m: &Arc<Manager>| m.conns.lock().unwrap()[id].info.clone();
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry(id.into()).or_default();
+            c.kind = Kind::Openvpn;
+            c.info.state = State::Connecting;
+        }
+        m.handle_line(id, "Opened utun device utun9");
+        m.handle_line(
+            id,
+            "/sbin/ifconfig utun9 10.8.0.6 10.8.0.5 mtu 1500 netmask 255.255.255.255 up",
+        );
+        m.handle_line(id, "Initialization Sequence Completed");
+        let i = state(&m);
+        assert_eq!(i.state, State::Connected);
+        assert_eq!(i.iface.as_deref(), Some("utun9"));
+        assert_eq!(i.ip.as_deref(), Some("10.8.0.6"));
+
+        // Bağlıyken iç yeniden başlatma: Bağlı görünmez, sonra geri gelir.
+        m.handle_line(
+            id,
+            "SIGUSR1[soft,ping-restart] received, process restarting",
+        );
+        let i = state(&m);
+        assert_eq!(i.state, State::Connecting);
+        assert!(i.error.is_some());
+        m.handle_line(id, "Initialization Sequence Completed");
+        let i = state(&m);
+        assert_eq!(i.state, State::Connected);
+        assert!(i.error.is_none());
+
+        // Bağlıyken kimlik hatası gösterilir.
+        m.handle_line(id, "AUTH: Received control message: AUTH_FAILED");
+        assert!(state(&m).error.is_some());
+    }
+
+    #[test]
+    fn openvpn_gives_up_on_first_connect() {
+        let m = Manager::new();
+        let id = "ovpn-first";
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry(id.into()).or_default();
+            c.kind = Kind::Openvpn;
+            c.info.state = State::Connecting;
+        }
+        for n in 1..=OVPN_FIRST_TRIES {
+            m.handle_line(id, "SIGUSR1[soft,tls-error] received, process restarting");
+            let fatal = m.conns.lock().unwrap()[id].fatal;
+            assert_eq!(fatal, n == OVPN_FIRST_TRIES);
+        }
+        assert!(m.conns.lock().unwrap()[id].info.error.is_some());
+    }
+
+    #[test]
+    fn openvpn_lines() {
+        // Zaman damgası (--suppress-timestamps olmadan) atılır.
+        assert_eq!(
+            ovpn_msg("2026-12-08 13:37:47 Initialization Sequence Completed"),
+            "Initialization Sequence Completed"
+        );
+        assert_eq!(
+            ovpn_msg("Opened utun device utun8"),
+            "Opened utun device utun8"
+        );
+        assert!(ovpn_up("Initialization Sequence Completed"));
+        assert!(ovpn_up(
+            "Initialization Sequence Completed With Errors ( see http://openvpn.net/faq.html#dhcpclientserv )"
+        ));
+        assert!(!ovpn_up(
+            "PUSH: Received control message: 'PUSH_REPLY,echo Initialization Sequence Completed'"
+        ));
+        assert_eq!(
+            ovpn_utun("Opened utun device utun8").as_deref(),
+            Some("utun8")
+        );
+        assert_eq!(ovpn_utun("Opened utun device utun8; x"), None);
+        // "%s %s %s %s mtu %d netmask 255.255.255.255 up" (net30/p2p)
+        assert_eq!(
+            ovpn_ifconfig(
+                "/sbin/ifconfig utun8 10.8.0.6 10.8.0.5 mtu 1500 netmask 255.255.255.255 up"
+            ),
+            Some(("utun8".into(), "10.8.0.6".into()))
+        );
+        // "%s %s %s %s netmask %s mtu %d up" (subnet)
+        assert_eq!(
+            ovpn_ifconfig(
+                "/sbin/ifconfig utun3 10.8.0.2 10.8.0.2 netmask 255.255.255.0 mtu 1500 up"
+            ),
+            Some(("utun3".into(), "10.8.0.2".into()))
+        );
+        assert_eq!(
+            ovpn_ifconfig("/sbin/ifconfig utun3 inet6 fd00::2/64 mtu 1500 up"),
+            None
+        );
+        assert_eq!(ovpn_ifconfig("x /sbin/ifconfig utun3 10.8.0.2"), None);
+    }
+
+    #[test]
+    fn openvpn_errors() {
+        assert!(auth_failure(
+            Kind::Openvpn,
+            "AUTH: Received control message: AUTH_FAILED"
+        ));
+        assert!(auth_failure(
+            Kind::Openvpn,
+            "SIGTERM[soft,auth-failure] received, process exiting"
+        ));
+        assert!(!auth_failure(
+            Kind::Openvpn,
+            "PUSH: Received control message: 'AUTH: Received control message: AUTH_FAILED'"
+        ));
+        assert!(!auth_failure(Kind::Openvpn, "Exiting due to fatal error"));
+        assert!(
+            ovpn_error("AUTH: Received control message: AUTH_FAILED,Account expired")
+                .unwrap()
+                .contains("Account expired")
+        );
+        assert!(ovpn_error(
+            "Options error: Unrecognized option or missing or extra parameter(s) in x:3: foo (2.7.10)"
+        )
+        .unwrap()
+        .contains("yapılandırma hatası"));
+        assert!(ovpn_error(
+            "RESOLVE: Cannot resolve host address: vpn.example.com:1194 (nodename nor servname provided, or not known)"
+        )
+        .is_some());
+        assert!(ovpn_error(
+            "TLS Error: TLS key negotiation failed to occur within 60 seconds (check your network connectivity)"
+        )
+        .unwrap()
+        .contains("TLS"));
+        assert!(ovpn_error(
+            "VERIFY ERROR: depth=0, error=certificate has expired: CN=vpn.example.com, serial=1"
+        )
+        .is_some());
+        assert!(ovpn_error("Error: private key password verification failed").is_some());
+        assert!(ovpn_error("Exiting due to fatal error").is_some());
+        assert_eq!(
+            ovpn_error("TCP connection established with [AF_INET]203.0.113.10:443"),
+            None
+        );
     }
 
     #[test]

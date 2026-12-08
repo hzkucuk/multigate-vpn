@@ -12,6 +12,9 @@
 //!        OpenConnect. stdin: parola, isteğe bağlı ikinci satır doğrulama kodu.
 //!   multigate-helper wg-up      <id>
 //!        WireGuard (wg-quick). stdin: yapılandırma dosyasının tamamı.
+//!   multigate-helper ovpn-up    <id> [--user U]
+//!        OpenVPN. stdin: parola satırı (kullanıcı yoksa boş), yapılandırmanın bayt
+//!        sayısı, sonra yapılandırma (izin listesinden geçer, bkz. ovpn.rs).
 //!   multigate-helper ipsec-up   <id> --server S --user U [--ike 1|2] [--dh N] [--pfs on|off]
 //!                                 [--mode aggressive|main] [--localid L]
 //!   multigate-helper ipsec-up   <id> --server S --ike 2 --auth psk [--dh N] [--pfs on|off] [--localid L]
@@ -20,13 +23,14 @@
 //!        (sertifika kipinde boş satır: ağ geçidi Let's Encrypt sertifikasıyla doğrulanır).
 //!   multigate-helper disconnect <id>
 //!
-//! Bekçi: connect, oc-connect, wg-up ve ipsec-up, tünel açık kaldıkça çalışmayı sürdürür
+//! Bekçi: connect, oc-connect, ovpn-up, wg-up ve ipsec-up, tünel açık kaldıkça çalışmayı sürdürür
 //! ve stdin'i izler. Uygulama hangi yolla kapanırsa kapansın (Çık, çökme,
 //! kill, oturum kapatma) stdin kapanır ve yardımcı tüneli indirir.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,14 +56,22 @@ macro_rules! say_err {
 }
 
 mod ipsec;
+mod ovpn;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN_DIR: &str = "/var/run/multigate-vpn";
 const BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+/// Homebrew openvpn'i sbin altına kurar (bağlantısı yoksa formül dizininde).
+const OVPN_DIRS: [&str; 4] = [
+    "/opt/homebrew/sbin",
+    "/usr/local/sbin",
+    "/opt/homebrew/opt/openvpn/sbin",
+    "/usr/local/opt/openvpn/sbin",
+];
 /// wg-quick, wg ve wireguard-go'yu bulabilsin; sudo PATH'i sıfırlar.
 const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const OC_PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "f5", "fortinet", "array"];
-const TUNNEL_PROCS: [&str; 2] = ["openfortivpn", "openconnect"];
+const TUNNEL_PROCS: [&str; 3] = ["openfortivpn", "openconnect", "openvpn"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,10 +85,11 @@ fn main() -> ExitCode {
         Some("connect") => with_input_deadline(|| connect_fortinet(rest)),
         Some("oc-connect") => with_input_deadline(|| connect_openconnect(rest)),
         Some("wg-up") => with_input_deadline(|| wg_up(rest)),
+        Some("ovpn-up") => with_input_deadline(|| ovpn_up(rest)),
         Some("ipsec-up") => with_input_deadline(|| ipsec::up(rest)),
         Some("disconnect") => disconnect(rest),
         _ => Err(
-            "kullanım: multigate-helper version|status|connect|oc-connect|wg-up|ipsec-up|disconnect"
+            "kullanım: multigate-helper version|status|connect|oc-connect|ovpn-up|wg-up|ipsec-up|disconnect"
                 .into(),
         ),
     };
@@ -365,8 +378,11 @@ pub fn wg_name(id: &str) -> String {
 // ---------- yardımcılar ----------
 
 fn find_bin(name: &str) -> R<PathBuf> {
-    BIN_DIRS
-        .iter()
+    find_in(&BIN_DIRS, name)
+}
+
+fn find_in(dirs: &[&str], name: &str) -> R<PathBuf> {
+    dirs.iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
         .ok_or_else(|| format!("{name} bulunamadı (Homebrew ile kur)"))
@@ -513,14 +529,36 @@ fn watch_stdin() -> Arc<AtomicBool> {
     closed
 }
 
+/// SIGTERM/SIGHUP/SIGINT gelince yardımcı ölmesin: işleyici yalnız bayrak
+/// koyar, bekçi döngüsü bayrağı stdin'in kapanması gibi görüp tüneli indirir.
+/// Motorlar ayrı süreç grubunda olabilir (openvpn); yardımcı sessizce ölseydi
+/// tünel yetim kalırdı.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    // Sinyal işleyicisinde yalnız atomik yazma (async-signal-safe).
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// Sinyal işleyicilerini kurar. exec ile başlayan motorlarda işleyiciler
+/// varsayılana döner; motorun kendi sinyal davranışı değişmez.
+fn catch_signals() {
+    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        unsafe { libc::signal(sig, h) };
+    }
+}
+
+/// Yardımcıya sonlandırma sinyali geldi mi.
+fn signalled() -> bool {
+    SIGNALLED.load(Ordering::SeqCst)
+}
+
 /// Tünel sürecini izler: pid dosyasını yazar, bitince temizler. Uygulama
-/// kapanırsa (stdin kapanır) tüneli indirir.
-fn supervise(
-    id: &str,
-    mut child: Child,
-    cleanup: Option<PathBuf>,
-    hook: Option<LineHook>,
-) -> R<u8> {
+/// kapanırsa (stdin kapanır) ya da yardımcıya SIGTERM/SIGHUP/SIGINT gelirse
+/// tüneli indirir.
+fn supervise(id: &str, mut child: Child, cleanup: Vec<PathBuf>, hook: Option<LineHook>) -> R<u8> {
+    catch_signals();
     let relayed = relay(&mut child, hook);
     let pid = child.id() as i32;
     let _ = fs::write(pid_file(id), format!("{pid}\n"));
@@ -528,31 +566,34 @@ fn supervise(
     let _ = io::stdout().flush();
 
     let closed = watch_stdin();
-    if let Some(path) = cleanup.clone() {
-        // Parola dosyası: motor okuduktan hemen sonra sil.
+    if !cleanup.is_empty() {
+        // Parola ve yapılandırma dosyaları: motor okuduktan hemen sonra sil.
+        let paths = cleanup.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(3));
-            let _ = fs::remove_file(path);
+            for p in paths {
+                let _ = fs::remove_file(p);
+            }
         });
     }
     // Sinyal ana iş parçacığından ve süreç henüz toplanmamışken gönderilir:
     // try_wait None dönerken pid hâlâ bu çocuğa aittir, başka sürece geçemez.
-    let mut signalled = false;
+    let mut term_sent = false;
     let code = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(1),
             Ok(None) => {}
             Err(_) => break 1,
         }
-        if !signalled && closed.load(Ordering::SeqCst) {
+        if !term_sent && (closed.load(Ordering::SeqCst) || signalled()) {
             say!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
             let _ = io::stdout().flush();
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            signalled = true;
+            term_sent = true;
         }
         thread::sleep(Duration::from_millis(200));
     };
-    if let Some(path) = cleanup {
+    for path in cleanup {
         let _ = fs::remove_file(path);
     }
     if read_pid(id) == Some(pid) {
@@ -1000,7 +1041,11 @@ fn status() -> R<u8> {
                     let _ = fs::remove_file(e.path());
                 }
             }
-        } else if let Some(id) = name.strip_suffix(".ofv") {
+        } else if let Some(id) = name
+            .strip_suffix(".ofv")
+            .or_else(|| name.strip_suffix(".ovpn"))
+            .or_else(|| name.strip_suffix(".ovpa"))
+        {
             // Yarıda kalmış bir bağlantıdan arta kalan parola dosyası.
             // Kilidi tutulan (bağlanmakta olan) profilinkine dokunma.
             if valid_id(id) && !id_busy(id) && !read_pid(id).is_some_and(is_tunnel) {
@@ -1109,13 +1154,16 @@ fn connect_fortinet(args: &[String]) -> R<u8> {
         // Tek kullanımlık kod: komut satırında görünmesinin sakıncası yok.
         cmd.arg(format!("--otp={o}"));
     }
+    // Sinyal, süreç başlatılıp bekçi kurulana kadar gelse de bayrak kalır;
+    // bekçi onu görüp motoru indirir (yoksa motor pid dosyasız yetim kalırdı).
+    catch_signals();
     match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
     {
-        Ok(child) => supervise(&id, child, Some(conf), Some(pinner)),
+        Ok(child) => supervise(&id, child, vec![conf], Some(pinner)),
         Err(e) => {
             let _ = fs::remove_file(&conf);
             Err(format!("openfortivpn başlatılamadı: {e}"))
@@ -1179,6 +1227,9 @@ fn connect_openconnect(args: &[String]) -> R<u8> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Sinyal, süreç başlatılıp bekçi kurulana kadar gelse de bayrak kalır;
+    // bekçi onu görüp motoru indirir (yoksa motor pid dosyasız yetim kalırdı).
+    catch_signals();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("openconnect başlatılamadı: {e}"))?;
@@ -1190,7 +1241,197 @@ fn connect_openconnect(args: &[String]) -> R<u8> {
             let _ = writeln!(si, "{otp}");
         }
     }
-    supervise(&id, child, None, None)
+    supervise(&id, child, Vec::new(), None)
+}
+
+/// Root'a ait 0700 dizinde, yalnız root'un okuyabileceği (0600) yeni bir dosya.
+fn write_private(path: &Path, text: &str) -> R<()> {
+    let _ = fs::remove_file(path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("dosya yazılamadı: {e}"))
+}
+
+/// `ovpn-up` stdin çerçevesi: parola satırı (kullanıcı yoksa boş),
+/// yapılandırmanın bayt sayısı, ardından tam o kadar yapılandırma. Okuma
+/// çerçevenin sonunda durur; stdin açık kalır ve bekçi onu izler.
+fn read_ovpn_input(r: &mut impl BufRead, has_user: bool) -> R<(String, String)> {
+    let password = read_line(r)?;
+    let len: usize = read_line(r)?
+        .trim()
+        .parse()
+        .map_err(|_| "yapılandırma uzunluğu okunamadı")?;
+    if len == 0 || len > ovpn::MAX_LEN {
+        return Err("OpenVPN yapılandırması boş ya da çok büyük".into());
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)
+        .map_err(|_| "yapılandırma eksik geldi")?;
+    let raw = String::from_utf8(buf).map_err(|_| "yapılandırma UTF-8 değil")?;
+    if has_user {
+        if !valid_value(&password, 256) {
+            return Err("parola boş ya da geçersiz karakter içeriyor".into());
+        }
+    } else if !password.is_empty() {
+        return Err("kullanıcı adı olmadan parola verilemez".into());
+    }
+    Ok((password, raw))
+}
+
+/// openvpn 2.7 öncesi `--dns-updown`'u tanımaz. `openvpn --version` ilk
+/// satırından (ana, alt) sürümü çıkarır: "OpenVPN 2.7.10 aarch64-apple-darwin…",
+/// "OpenVPN 2.7_rc2 …".
+fn ovpn_version(first_line: &str) -> Option<(u32, u32)> {
+    let v = first_line
+        .strip_prefix("OpenVPN ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn ovpn_version_ok(first_line: &str) -> R<()> {
+    match ovpn_version(first_line) {
+        Some(v) if v >= (2, 7) => Ok(()),
+        _ => Err("OpenVPN 2.7 ya da sonrası gerekli (brew upgrade openvpn)".into()),
+    }
+}
+
+fn check_ovpn_version(bin: &Path) -> R<()> {
+    // Eski sürümler --version'da 1 ile çıkar: çıkış koduna bakılmaz.
+    let out = clean(&mut Command::new(bin))
+        .env("OPENSSL_CONF", "/dev/null")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("openvpn çalıştırılamadı: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    ovpn_version_ok(text.lines().next().unwrap_or(""))
+}
+
+/// openvpn'in komut satırı (ikili hariç).
+///
+/// Yapılandırmadan önce: sunucu `verb`/`mute` iterek günlüğü susturamaz ya
+/// da şişiremez (`--pull-filter`'da ilk eşleşen kazanır; yapılandırmadaki
+/// filtreler bunlardan sonra gelir).
+///
+/// Yapılandırmadan sonra gelen seçenekler onu geçersiz kılar:
+/// --script-security 1: yalnız ifconfig/route (macOS'ta tüneli kurmak için gerekli);
+/// --dns-updown disable: 2.7'nin DNS betiği çalışmaz. Betik bölünmüş DNS
+///   kuramazsa birincil servisin çözümleyicisini ezer; aynı anda açık başka
+///   tünelleri bozardı. Bu yüzden itilen DNS ayarları uygulanmaz.
+/// --auth-retry none: yanlış parolada yeniden sormadan çıkar.
+/// --auth-nocache bilerek yok: parola dosyası silindikten sonra yeniden
+///   anahtarlama (reneg-sec) ve yumuşak yeniden başlatma, parolayı
+///   openvpn'in belleğinden alır; nocache ile dosyayı yeniden okumaya
+///   çalışıp tüneli düşürürdü.
+fn ovpn_args(conf: &Path, auth: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = [
+        "--pull-filter",
+        "ignore",
+        "verb",
+        "--pull-filter",
+        "ignore",
+        "mute",
+        "--config",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    v.push(conf.into());
+    v.extend(
+        [
+            "--client",
+            "--dev",
+            "tun",
+            "--script-security",
+            "1",
+            "--dns-updown",
+            "disable",
+            "--auth-retry",
+            "none",
+            "--verb",
+            "3",
+            "--suppress-timestamps",
+        ]
+        .iter()
+        .map(Into::into),
+    );
+    if let Some(a) = auth {
+        v.push("--auth-user-pass".into());
+        v.push(a.into());
+    }
+    v
+}
+
+fn ovpn_up(args: &[String]) -> R<u8> {
+    let id = take_id(args)?;
+    let mut user = None;
+    for (flag, val) in parse_flags(&args[1..])? {
+        match flag.as_str() {
+            "--user" if user.is_none() && valid_value(&val, 128) => user = Some(val),
+            _ => return Err(format!("geçersiz seçenek ya da değer: {flag}")),
+        }
+    }
+    let (password, raw) = read_ovpn_input(&mut io::stdin().lock(), user.is_some())?;
+    input_done();
+    let conf = ovpn::sanitize(&raw)?;
+    if user.is_none() && conf.needs_auth {
+        return Err("bu yapılandırma kullanıcı adı ve parola istiyor".into());
+    }
+
+    let bin = find_in(&OVPN_DIRS, "openvpn")?;
+    check_ovpn_version(&bin)?;
+    run_dir()?;
+    let _lock = lock_id(&id)?;
+    ensure_not_running(&id)?;
+
+    // Yapılandırma (özel anahtar içerir) ve parola, root'a ait 0600 dosyalarda
+    // durur; openvpn başlangıçta okuyup belleğine alır, bekçi 3 sn sonra siler.
+    let conf_path = Path::new(RUN_DIR).join(format!("{id}.ovpn"));
+    let auth_path = Path::new(RUN_DIR).join(format!("{id}.ovpa"));
+    let _ = fs::remove_file(&auth_path);
+    write_private(&conf_path, &conf.text)?;
+    if let Some(u) = &user {
+        if let Err(e) = write_private(&auth_path, &format!("{u}\n{password}\n")) {
+            let _ = fs::remove_file(&conf_path);
+            return Err(e);
+        }
+    }
+
+    // Seçenekler ve sıraları için bkz. `ovpn_args`.
+    let mut cmd = Command::new(bin);
+    clean(&mut cmd)
+        // OpenSSL Homebrew'un openssl.cnf'sini okumasın (sağlayıcı/motor
+        // yükleyebilir); ortam zaten boşaltıldı.
+        .env("OPENSSL_CONF", "/dev/null")
+        .args(ovpn_args(
+            &conf_path,
+            user.is_some().then_some(auth_path.as_path()),
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Kendi süreç grubunda: yardımcıya gelen sinyaller openvpn'e gitmesin;
+        // tüneli yalnız bekçi (SIGTERM) indirir.
+        .process_group(0);
+    // Sinyal, süreç başlatılıp bekçi kurulana kadar gelse de bayrak kalır;
+    // bekçi onu görüp motoru indirir (yoksa motor pid dosyasız yetim kalırdı).
+    catch_signals();
+    match cmd.spawn() {
+        Ok(child) => supervise(&id, child, vec![conf_path, auth_path], None),
+        Err(e) => {
+            let _ = fs::remove_file(&conf_path);
+            let _ = fs::remove_file(&auth_path);
+            Err(format!("openvpn başlatılamadı: {e}"))
+        }
+    }
 }
 
 fn wg_up(args: &[String]) -> R<u8> {
@@ -1237,6 +1478,9 @@ fn wg_up(args: &[String]) -> R<u8> {
     let marker = Path::new(RUN_DIR).join(format!("{}.wgid", wg_name(&id)));
     let _ = fs::write(&marker, &id);
 
+    // wg-quick çalışırken gelen bir sinyal de yardımcıyı öldürmesin; tünel
+    // kurulduysa aşağıdaki bekçi onu indirir.
+    catch_signals();
     // Homebrew bash'i açıkça kullan: wg-quick bash 4+ ister, sistemdeki 3.2'dir.
     let out = Command::new(bash)
         .arg(wgq)
@@ -1263,7 +1507,7 @@ fn wg_up(args: &[String]) -> R<u8> {
         let closed = watch_stdin();
         loop {
             thread::sleep(Duration::from_millis(500));
-            if closed.load(Ordering::SeqCst) {
+            if closed.load(Ordering::SeqCst) || signalled() {
                 say!("MULTIGATE-INFO: uygulama bağlantıyı bıraktı, tünel kapatılıyor");
                 let _ = wg_down(&id);
                 break;
@@ -1562,5 +1806,126 @@ mod tests {
         assert!(valid_group("Employees VPN"));
         assert!(!valid_group("-x"));
         assert!(!valid_host("-oProxyCommand"));
+    }
+
+    #[test]
+    fn ovpn_command_line_order() {
+        let conf = Path::new("/var/run/multigate-vpn/x.ovpn");
+        let auth = Path::new("/var/run/multigate-vpn/x.ovpa");
+        let v: Vec<String> = ovpn_args(conf, Some(auth))
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect();
+        let at = |s: &str| v.iter().position(|a| a == s).unwrap();
+        // Sunucunun verb/mute itmesini engelleyen filtreler yapılandırmadan önce.
+        assert_eq!(
+            v[..7],
+            [
+                "--pull-filter",
+                "ignore",
+                "verb",
+                "--pull-filter",
+                "ignore",
+                "mute",
+                "--config"
+            ]
+        );
+        assert_eq!(v[7], conf.to_str().unwrap());
+        // Güvenlik seçenekleri yapılandırmadan sonra (onu geçersiz kılar).
+        for opt in [
+            "--script-security",
+            "--dns-updown",
+            "--auth-retry",
+            "--verb",
+        ] {
+            assert!(at(opt) > at("--config"), "{opt}");
+        }
+        assert_eq!(v[at("--script-security") + 1], "1");
+        assert_eq!(v[at("--dns-updown") + 1], "disable");
+        assert_eq!(v[at("--auth-retry") + 1], "none");
+        assert_eq!(v[at("--auth-user-pass") + 1], auth.to_str().unwrap());
+        assert!(!v.iter().any(|a| a == "--auth-nocache"));
+        let no_auth = ovpn_args(conf, None);
+        assert!(!no_auth.iter().any(|a| a == "--auth-user-pass"));
+    }
+
+    #[test]
+    fn ovpn_version_parsing() {
+        let line = "OpenVPN 2.7.10 aarch64-apple-darwin27.2.0 [SSL (OpenSSL)] [LZO] [LZ4] [PKCS11] [MH/RECVDA] [AEAD]";
+        assert_eq!(ovpn_version(line), Some((2, 7)));
+        assert!(ovpn_version_ok(line).is_ok());
+        assert_eq!(
+            ovpn_version("OpenVPN 2.7_rc2 x86_64-apple-darwin"),
+            Some((2, 7))
+        );
+        assert_eq!(ovpn_version("OpenVPN 3.0.1 x"), Some((3, 0)));
+        assert!(ovpn_version_ok("OpenVPN 3.0.1 x").is_ok());
+        assert!(ovpn_version_ok("OpenVPN 2.8.0 x").is_ok());
+        let old = ovpn_version_ok("OpenVPN 2.6.14 aarch64-apple-darwin24.0.0 [SSL (OpenSSL)]");
+        assert!(old.unwrap_err().contains("2.7"));
+        for bad in [
+            "",
+            "OpenVPN",
+            "OpenVPN x.y",
+            "openvpn 2.7.1",
+            "Usage: openvpn",
+            "OpenVPN 2",
+        ] {
+            assert!(ovpn_version_ok(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ovpn_stdin_framing() {
+        let conf = "client\nremote vpn.example.com 1194\n";
+        let frame = |pw: &str, len: &str, body: &str| format!("{pw}\n{len}\n{body}");
+        let read = |input: String, user: bool| {
+            let mut r = io::Cursor::new(input.into_bytes());
+            let out = read_ovpn_input(&mut r, user);
+            (out, r)
+        };
+
+        // Kullanıcılı: parola ve tam yapılandırma; sonrasına dokunulmaz.
+        let (out, mut rest) = read(
+            format!("{}SONRA", frame("pw", &conf.len().to_string(), conf)),
+            true,
+        );
+        assert_eq!(out.unwrap(), ("pw".to_string(), conf.to_string()));
+        let mut tail = String::new();
+        rest.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "SONRA");
+
+        // Kullanıcısız: boş parola satırı.
+        let (out, _) = read(frame("", &conf.len().to_string(), conf), false);
+        assert_eq!(out.unwrap().0, "");
+        // CRLF ve boşluklu uzunluk satırı.
+        let (out, _) = read(format!("pw\r\n {} \r\n{conf}", conf.len()), true);
+        assert_eq!(out.unwrap().1, conf);
+
+        // Hatalar.
+        let short = frame("pw", &(conf.len() + 5).to_string(), conf);
+        assert!(read(short, true).0.unwrap_err().contains("eksik"));
+        assert!(read(frame("pw", "0", conf), true).0.is_err());
+        let big = (ovpn::MAX_LEN + 1).to_string();
+        assert!(read(frame("pw", &big, conf), true)
+            .0
+            .unwrap_err()
+            .contains("büyük"));
+        assert!(read(frame("pw", "abc", conf), true).0.is_err());
+        assert!(read(frame("pw", "-1", conf), true).0.is_err());
+        assert!(read(String::new(), true).0.is_err());
+        // Kullanıcı yokken parola; kullanıcı varken boş ya da geçersiz parola.
+        let n = conf.len().to_string();
+        assert!(read(frame("pw", &n, conf), false)
+            .0
+            .unwrap_err()
+            .contains("kullanıcı adı olmadan"));
+        assert!(read(frame("", &n, conf), true).0.is_err());
+        assert!(read(frame(" pw", &n, conf), true).0.is_err());
+        // Geçersiz UTF-8.
+        let mut bad = b"pw\n2\n".to_vec();
+        bad.extend([0xff, 0xfe]);
+        let mut r = io::Cursor::new(bad);
+        assert!(read_ovpn_input(&mut r, true).unwrap_err().contains("UTF-8"));
     }
 }

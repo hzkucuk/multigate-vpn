@@ -1,7 +1,7 @@
 # Roadmap
 
 ## Near term
-- [ ] Field testing: Fortinet IPsec with IKEv2 PSK + EAP, OpenConnect and WireGuard (0.2) have not been tried against real gateways yet. Reports are welcome.
+- [ ] Field testing: Fortinet IPsec with IKEv2 PSK + EAP, OpenConnect and WireGuard (0.2) and OpenVPN (0.6.0) have not been tried against real gateways yet. Reports are welcome.
 - [ ] Signed and notarized `.dmg` release, and a Homebrew cask
 - [ ] Privileged helper through `SMAppService` instead of a sudoers rule
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
@@ -21,7 +21,7 @@ The connection manager will become a pluggable backend (see [ARCHITECTURE.md](AR
 | Fortinet IPsec | FortiGate dial-up IPsec (IKEv1 with PSK + XAuth, IKEv2 with PSK + EAP, certificate + EAP or PSK only) | strongSwan (`charon`) | implemented in 0.3 (certificate + EAP in 0.4); IKEv1 XAuth, IKEv2 PSK only and IKEv2 certificate + EAP tested against real FortiGates, IKEv2 PSK + EAP not yet tested |
 | OpenConnect | Cisco AnyConnect / ASA / FTD, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5, Array | [OpenConnect](https://www.infradead.org/openconnect/) | implemented in 0.2, not yet tested against real servers |
 | WireGuard | `.conf` profiles | `wg-quick` + `wireguard-go` | implemented in 0.2, not yet tested against real servers |
-| OpenVPN | `.ovpn` profiles | OpenVPN 2.6 | planned |
+| OpenVPN | `.ovpn` profiles (inline certificates, client options from an allow-list) | OpenVPN 2.7 (Homebrew) | implemented in 0.6.0 on macOS, not yet tested against real servers; Windows and Linux planned |
 
 Every backend gets what the app already does for Fortinet SSL VPN: several simultaneous tunnels, menu bar control, Keychain secrets, and route-conflict detection.
 
@@ -33,6 +33,7 @@ macOS is available today. The other platforms come in this order, and all of the
    - [ ] Route-conflict analysis on Windows
    - [ ] Signed NSIS installer and the first release
    - [ ] Later: IKEv2 PSK only and IKEv1, OpenConnect and WireGuard (both have Windows builds)
+   - [ ] OpenVPN on Windows. Unlike the built-in IKEv2 client, OpenVPN needs administrator rights to set up its interface and routes, so this needs a privileged service first.
 
    Fortinet is retiring SSL VPN tunnel mode (FortiOS 7.6.3 and later), and openfortivpn does not run on Windows, so Fortinet SSL VPN is **not planned** for Windows; FortiGate connections there use IPsec.
 2. **Android and iPhone** (under consideration). No work has started. Both systems allow only one active VPN at a time, so the main feature, several tunnels at once, cannot work there; a mobile version would be a companion app that manages the same IPsec profiles and connects one at a time.

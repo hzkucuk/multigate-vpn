@@ -2,6 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod badge;
+/// OpenVPN yapılandırma süzgeci: root yardımcısıyla aynı dosya, kaydederken
+/// kullanıcıya aynı hatayı erken göstermek için.
+#[path = "../../helper/src/ovpn.rs"]
+mod ovpn;
 mod profiles;
 mod ras;
 mod routes;
@@ -49,6 +53,7 @@ struct SetupStatus {
     openconnect: bool,
     wireguard: bool,
     strongswan: bool,
+    openvpn: bool,
     helper: &'static str, // "ok" | "missing" | "outdated"
     /// "macos" | "windows": arayüz desteklenen türleri buna göre gösterir.
     platform: &'static str,
@@ -93,8 +98,44 @@ async fn save_profile(
     profile: Profile,
     password: Option<String>,
     psk: Option<String>,
+    config: Option<String>,
 ) -> Result<Profile, String> {
     let mut profile = profile;
+    let config = config.filter(|c| !c.trim().is_empty());
+    // Önceki tür gizli bilgiyi başka biçimde saklıyorsa eski kayıt yeni türe
+    // göre okunmaz (ör. IPsec'in "PSK\nparola"sı OpenVPN yapılandırması sanılmasın).
+    let kind_changed = app
+        .store
+        .lock()
+        .unwrap()
+        .get(&profile.id)
+        .is_some_and(|old| !profiles::same_secret_format(old.kind, profile.kind));
+    if profile.kind == profiles::Kind::Openvpn {
+        // Kimlik doğrulama gereksinimi ve gösterilen sunucu yapılandırmadan
+        // çıkarılır; yapılandırma değişmiyorsa kayıtlı profildeki kalır.
+        if let Some(conf) = config.as_deref() {
+            let s = profiles::check_openvpn(conf)?;
+            profile.host = s.remote;
+            profile.ovpn_user_auth = s.needs_auth;
+        } else if kind_changed {
+            return Err(
+                "Tür OpenVPN'e değişti: OpenVPN yapılandırmasını yapıştır ya da .ovpn dosyasından al"
+                    .into(),
+            );
+        } else if let Some(old) = app.store.lock().unwrap().get(&profile.id) {
+            profile.host = old.host.clone();
+            profile.ovpn_user_auth = old.ovpn_user_auth;
+        } else {
+            profile.host = "OpenVPN".into();
+            profile.ovpn_user_auth = false;
+        }
+    }
+    // OpenVPN'de yapılandırma, plan_secret'e PSK'nın yerinde gider.
+    let psk = if profile.kind == profiles::Kind::Openvpn {
+        config
+    } else {
+        psk
+    };
     if profile.kind == profiles::Kind::Wireguard {
         if let Some(conf) = password.as_deref().filter(|c| !c.trim().is_empty()) {
             // Gizli bilgiyi kaydetmeden önce denetle; listede uç noktayı göster.
@@ -119,6 +160,7 @@ async fn save_profile(
         password.as_deref(),
         psk.as_deref(),
         was_prompting,
+        kind_changed,
         || {
             if id.is_empty() {
                 None
@@ -177,6 +219,7 @@ fn resolve(
             app.store.lock().unwrap().mark_secret(&p.id, false);
             return Err("Bu profil için kayıtlı parola ya da yapılandırma yok".into());
         };
+        check_ovpn_secret(&p, &secret)?;
         return Ok((p, secret));
     }
     let s = session.ok_or("Parola gerekli")?;
@@ -199,10 +242,33 @@ fn resolve(
             return Err("Ön paylaşımlı anahtar kayıtlı değil; ayarlardan girip kaydet".into());
         };
         profiles::ipsec_secret(psk, &s.password, false)?
+    } else if p.kind == profiles::Kind::Openvpn {
+        // Yapılandırma Anahtar Zinciri'nden, parola kullanıcıdan.
+        let stored = profiles::get_secret(&p.id);
+        let Some((_, conf)) = stored.as_deref().and_then(profiles::split_ovpn) else {
+            app.store.lock().unwrap().mark_secret(&p.id, false);
+            return Err(
+                "OpenVPN yapılandırması kayıtlı değil; ayarlardan yapıştırıp kaydet".into(),
+            );
+        };
+        profiles::ovpn_secret(&s.password, conf)?
     } else {
         s.password.clone()
     };
+    check_ovpn_secret(&p, &secret)?;
     Ok((p, secret))
+}
+
+/// OpenVPN'de kayıtlı yapılandırma, yardımcıya gitmeden önce aynı süzgeçten
+/// geçer: bozuk ya da başka türden kalmış bir kayıt bağlanmadan yakalanır.
+/// Hata iletisi yapılandırmanın içeriğini yansıtmaz (bkz. ovpn.rs).
+fn check_ovpn_secret(p: &Profile, secret: &str) -> Result<(), String> {
+    if p.kind != profiles::Kind::Openvpn {
+        return Ok(());
+    }
+    let (_, conf) = profiles::split_ovpn(secret)
+        .ok_or("Kayıtlı OpenVPN bilgisi geçersiz; yapılandırmayı yeniden kaydet")?;
+    profiles::check_openvpn(conf).map(|_| ())
 }
 
 #[tauri::command]
@@ -394,6 +460,7 @@ async fn setup_status() -> Result<SetupStatus, String> {
         openconnect: false,
         wireguard: false,
         strongswan: true,
+        openvpn: false,
         helper: helper_state(),
         platform: "windows",
     })
@@ -416,12 +483,22 @@ async fn setup_status() -> Result<SetupStatus, String> {
     ]
     .iter()
     .any(|p| std::path::Path::new(p).is_file());
+    // Yardımcının aradığı yerler (helper/src/main.rs, OVPN_DIRS).
+    let openvpn = [
+        "/opt/homebrew/sbin",
+        "/usr/local/sbin",
+        "/opt/homebrew/opt/openvpn/sbin",
+        "/usr/local/opt/openvpn/sbin",
+    ]
+    .iter()
+    .any(|d| std::path::Path::new(d).join("openvpn").is_file());
     let helper = helper_state();
     Ok(SetupStatus {
         openfortivpn,
         openconnect,
         wireguard,
         strongswan,
+        openvpn,
         helper,
         platform: "macos",
     })
@@ -532,8 +609,13 @@ fn pending_update() -> Option<update::UpdateInfo> {
 /// Arayüz, açık tünel varsa önce kullanıcıya sorar.
 #[tauri::command]
 async fn install_update(handle: AppHandle, app: TState<'_, App>) -> Result<(), String> {
-    app.mgr.disconnect_all_blocking();
-    update::install(&handle).await
+    let mgr = app.mgr.clone();
+    update::install(
+        &handle,
+        || app.mgr.disconnect_all_blocking(),
+        move || mgr.resume(),
+    )
+    .await
 }
 
 #[tauri::command]

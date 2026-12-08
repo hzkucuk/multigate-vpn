@@ -64,9 +64,15 @@ pub fn spawn_checker(handle: AppHandle, on_found: impl Fn(&AppHandle) + Send + '
     });
 }
 
-/// İndirir, imzayı doğrular ve kurar. Çağıran tünelleri önceden kapatmış
-/// olmalı. Başarılıysa uygulama yeniden başlar ve bu işlev dönmez.
-pub async fn install(handle: &AppHandle) -> Result<(), String> {
+/// Önce indirir ve imzayı doğrular; ancak bu başarılıysa `before_install`
+/// (tünelleri kapatır) çağrılır, sonra kurulur. İndirme ya da doğrulama
+/// başarısızsa tünellere dokunulmaz. Kurulum başarısızsa `on_fail` çağrılır.
+/// Başarılıysa uygulama yeniden başlar ve bu işlev dönmez.
+pub async fn install(
+    handle: &AppHandle,
+    before_install: impl FnOnce(),
+    on_fail: impl FnOnce(),
+) -> Result<(), String> {
     let update = handle
         .updater()
         .map_err(|e| e.to_string())?
@@ -74,9 +80,14 @@ pub async fn install(handle: &AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| format!("Güncelleme denetlenemedi: {e}"))?
         .ok_or("Kurulacak güncelleme yok")?;
-    update
-        .download_and_install(|_, _| {}, || {})
+    let bytes = update
+        .download(|_, _| {}, || {})
         .await
-        .map_err(|e| format!("Güncelleme kurulamadı: {e}"))?;
+        .map_err(|e| format!("Güncelleme indirilemedi: {e}"))?;
+    before_install();
+    if let Err(e) = update.install(bytes) {
+        on_fail();
+        return Err(format!("Güncelleme kurulamadı: {e}"));
+    }
     handle.restart()
 }

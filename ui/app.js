@@ -13,7 +13,7 @@ const STATE_TEXT = {
   error: "Hata",
 };
 
-const KIND_TAG = { fortinet: "SSL", openconnect: "OC", wireguard: "WG", ipsec: "IPsec" };
+const KIND_TAG = { fortinet: "SSL", openconnect: "OC", wireguard: "WG", ipsec: "IPsec", openvpn: "OVPN" };
 const OC_LABEL = {
   anyconnect: "AnyConnect", gp: "GlobalProtect", pulse: "Pulse", nc: "Juniper NC",
   f5: "F5", fortinet: "Fortinet", array: "Array",
@@ -23,6 +23,7 @@ const ENGINE = {
   openconnect: ["openconnect", "brew install openconnect"],
   wireguard: ["wireguard", "brew install wireguard-tools"],
   ipsec: ["strongswan", "brew install strongswan"],
+  openvpn: ["openvpn", "brew install openvpn"],
 };
 
 let profiles = [];
@@ -59,6 +60,7 @@ function applySecretHints(v) {
   const stored = !!(v && v.has_password);
   const kept = `${vault()}'nde kayıtlı`;
   f.wgconf.placeholder = stored ? `${kept}. Değiştirmek için yapılandırmanın tamamını yapıştır.` : f.wgconf.dataset.ph;
+  f.ovpnconf.placeholder = stored ? `${kept}. Değiştirmek için yapılandırmanın tamamını yapıştır.` : f.ovpnconf.dataset.ph;
   f.password.placeholder = stored ? `${kept} (değiştirmek için yaz)` : "Parola";
   f.psk.placeholder = stored ? `${kept} (değiştirmek için yaz)` : "FortiGate'teki ön paylaşımlı anahtar";
   for (const n of document.querySelectorAll("[data-vault]")) n.textContent = vault();
@@ -159,9 +161,21 @@ function renderList() {
   $("btn-new").classList.toggle("on", selected === "__new__");
 }
 
-/** Kullanıcı adı/parola ile doğrulanıyor mu (WireGuard ve yalnız PSK hayır). */
+/** Kullanıcı adı/parola ile doğrulanıyor mu (WireGuard, yalnız PSK ve
+ *  auth-user-pass içermeyen OpenVPN hayır). */
 function hasUserAuth(p) {
+  if (p.kind === "openvpn") return !!p.ovpn_user_auth;
   return p.kind !== "wireguard" && !(p.kind === "ipsec" && p.psk_only);
+}
+
+/** OpenVPN formunda kullanıcı adı/parola gerekiyor mu? Yeni yapıştırılan
+ *  yapılandırmaya, yoksa kayıtlı profile bakılır. Asıl karar uygulamada
+ *  (yapılandırma denetlenirken) verilir; bu yalnız alanları göstermek için. */
+function ovpnAuth() {
+  const text = $("form").ovpnconf.value;
+  if (text.trim()) return /^[ \t]*(--)?auth-user-pass[ \t]*([#;].*)?\r?$/m.test(text);
+  const v = current();
+  return !!(v && v.profile.kind === "openvpn" && v.profile.ovpn_user_auth);
 }
 
 /** Bağlanırken parola (ve gerekirse kullanıcı adı) sorulur mu? */
@@ -176,13 +190,14 @@ function missingSecret(v) {
   if (v.has_password) return false;
   const p = v.profile;
   if (p.kind === "ipsec" && !p.gw_cert) return true;
+  if (p.kind === "openvpn") return true; // yapılandırma her zaman saklanır
   return !needsPrompt(p);
 }
 
 /** Eksik gizli bilgi için odaklanılacak form alanı. */
 function secretField(p) {
   const f = $("form");
-  return p.kind === "wireguard" ? f.wgconf : p.kind === "ipsec" && !p.gw_cert ? f.psk : f.password;
+  return p.kind === "wireguard" ? f.wgconf : p.kind === "openvpn" ? f.ovpnconf : p.kind === "ipsec" && !p.gw_cert ? f.psk : f.password;
 }
 
 function pillText(c) {
@@ -196,6 +211,7 @@ function pillText(c) {
 
 function hostText(p) {
   if (p.kind === "wireguard") return p.host || "WireGuard";
+  if (p.kind === "openvpn") return p.host || "OpenVPN";
   if (p.kind === "openconnect" || p.kind === "ipsec") return p.host;
   return `${p.host}:${p.port}`;
 }
@@ -207,13 +223,15 @@ function applyKind() {
   for (const n of f.querySelectorAll("[data-kinds]")) {
     n.hidden = !n.dataset.kinds.split(" ").includes(kind);
   }
-  f.host.required = kind !== "wireguard";
+  f.host.required = kind !== "wireguard" && kind !== "openvpn";
   f.port.required = kind === "fortinet";
   // IKEv2 yalnız PSK: kullanıcı adı ve parola yok.
   const pskOnly = kind === "ipsec" && f.ike_version.value === "2psk";
-  f.username.required = kind !== "wireguard" && !pskOnly;
+  // OpenVPN: yapılandırmada auth-user-pass yoksa kullanıcı adı ve parola yok.
+  const noUser = pskOnly || (kind === "openvpn" && !ovpnAuth());
+  f.username.required = kind !== "wireguard" && !noUser;
   for (const n of f.querySelectorAll("[data-user]")) {
-    if (pskOnly) n.hidden = true;
+    if (noUser) n.hidden = true;
   }
   // IKEv2 sertifika + EAP: ağ geçidi Let's Encrypt sertifikasıyla doğrulanır, PSK yok.
   const gwCert = kind === "ipsec" && f.ike_version.value === "2cert";
@@ -224,7 +242,7 @@ function applyKind() {
     if (kind === "ipsec") n.hidden = n.dataset.ike !== f.ike_version.value;
   }
   // Kullanıcı adı soruluyorsa parola da sorulur: "sakla" kapalı ve kilitli.
-  const userAuth = kind !== "wireguard" && !pskOnly;
+  const userAuth = kind !== "wireguard" && !noUser;
   const askUser = userAuth && f.ask_username.checked;
   if (askUser) f.remember_password.checked = false;
   f.remember_password.disabled = askUser;
@@ -267,6 +285,7 @@ function fillForm(v) {
   f.oc_protocol.value = p.oc_protocol || "anyconnect";
   f.authgroup.value = p.authgroup || "";
   f.wgconf.value = "";
+  f.ovpnconf.value = "";
   f.host.value = p.host;
   f.port.value = p.port;
   f.username.value = p.username;
@@ -343,6 +362,7 @@ function renderDetail() {
   $("d-name").textContent = p.name;
   const kindText = p.kind === "openconnect" ? `OpenConnect · ${OC_LABEL[p.oc_protocol] || p.oc_protocol}`
     : p.kind === "wireguard" ? "WireGuard"
+    : p.kind === "openvpn" ? "OpenVPN"
     : p.kind === "ipsec" ? `Fortinet IPsec · IKEv${p.ike_version || 1}${p.psk_only ? " · yalnız PSK" : p.gw_cert ? " · sertifika + EAP" : ""}` : "Fortinet SSL VPN";
   $("d-host").textContent = [kindText, hostText(p), p.username].filter(Boolean).join(" · ");
 
@@ -412,7 +432,8 @@ async function loadLog() {
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
   pre.replaceChildren(
     ...lines.map((l) => {
-      const cls = /^ERROR|MULTIGATE-ERROR|sudo:/.test(l) ? "e" : /Tunnel is up|MULTIGATE-IPSEC-UP/.test(l) ? "ok" : null;
+      const cls = /^ERROR|MULTIGATE-ERROR|sudo:|^Options error|^Exiting due to fatal error|^AUTH: Received control message: AUTH_FAILED/.test(l) ? "e"
+        : /Tunnel is up|MULTIGATE-IPSEC-UP|^Initialization Sequence Completed/.test(l) ? "ok" : null;
       return el("div", cls, l);
     }),
   );
@@ -488,6 +509,7 @@ async function doToggle() {
       const psk = v.profile.kind === "ipsec" && !v.profile.gw_cert;
       secretField(v.profile).focus();
       toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet."
+        : v.profile.kind === "openvpn" ? "Önce OpenVPN yapılandırmasını yapıştırıp kaydet."
         : psk ? (needsPrompt(v.profile) ? "Önce ön paylaşımlı anahtarı girip kaydet." : "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet.")
         : "Önce parolayı girip kaydet.");
       return;
@@ -560,7 +582,8 @@ async function doSave() {
     id: v ? v.profile.id : "",
     name: f.name.value.trim(),
     kind,
-    host: kind === "wireguard" ? (v ? v.profile.host : "") : f.host.value.trim(),
+    // WireGuard ve OpenVPN'de sunucu yapılandırmadan çıkarılır.
+    host: kind === "wireguard" || kind === "openvpn" ? (v ? v.profile.host : "") : f.host.value.trim(),
     port: Number(f.port.value) || 443,
     username: f.username.value.trim(),
     realm: f.realm.value.trim(),
@@ -581,12 +604,33 @@ async function doSave() {
     connect_on_launch: f.connect_on_launch.checked,
     remember_password: f.remember_password.checked && !f.ask_username.checked,
     ask_username: f.ask_username.checked,
+    // Uygulama yapılandırmadan yeniden çıkarır; burada yalnız formdaki karar için.
+    ovpn_user_auth: kind === "openvpn" && ovpnAuth(),
   };
   if (profile.ask_username) profile.username = "";
   // Parola her bağlantıda soruluyorsa formdaki parola gönderilmez.
   const prompt = needsPrompt(profile);
   const password = (kind === "wireguard" ? f.wgconf.value : prompt ? "" : f.password.value) || null;
   const psk = kind === "ipsec" && !profile.gw_cert ? f.psk.value || null : null;
+  const config = kind === "openvpn" ? f.ovpnconf.value || null : null;
+  if (kind === "openvpn") {
+    if (!v && !config) {
+      toast("OpenVPN yapılandırmasını yapıştır ya da .ovpn dosyasından al.");
+      f.ovpnconf.focus();
+      return;
+    }
+    if (profile.ovpn_user_auth && !prompt && !password && (!v || !v.has_password || !hasUserAuth(v.profile) || needsPrompt(v.profile))) {
+      toast("Yapılandırma kullanıcı adı ve parola istiyor: parolayı gir.");
+      f.password.focus();
+      return;
+    }
+    const saved = await call("save_profile", { profile, password, psk: null, config });
+    selected = saved.id;
+    formFor = undefined;
+    await refresh();
+    toast(v ? "Kaydedildi." : "Profil eklendi.");
+    return;
+  }
   if (!v && !password && !profile.psk_only && !prompt) {
     toast(kind === "wireguard" ? "WireGuard yapılandırmasını yapıştır ya da .conf dosyasından al." : "Yeni profil için parolayı gir.");
     (kind === "wireguard" ? f.wgconf : f.password).focus();
@@ -734,6 +778,22 @@ $("form").kind.onchange = applyKind;
 $("form").ike_version.onchange = applyKind;
 for (const n of ["ask_otp", "ask_username", "remember_password", "connect_on_launch"]) $("form")[n].onchange = applyKind;
 $("form").wgconf.dataset.ph = $("form").wgconf.placeholder;
+$("form").ovpnconf.dataset.ph = $("form").ovpnconf.placeholder;
+// auth-user-pass satırına göre kullanıcı adı/parola alanları açılır.
+$("form").ovpnconf.addEventListener("input", applyKind);
+$("ovpn-file").onclick = (e) => {
+  e.preventDefault();
+  $("ovpn-file-input").click();
+};
+$("ovpn-file-input").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const f = $("form");
+  f.ovpnconf.value = await file.text();
+  if (!f.name.value) f.name.value = file.name.replace(/\.(ovpn|conf)$/i, "");
+  e.target.value = "";
+  applyKind();
+};
 $("wg-file").onclick = (e) => {
   e.preventDefault();
   $("wg-file-input").click();

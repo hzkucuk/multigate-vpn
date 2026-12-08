@@ -13,8 +13,9 @@ multigate-vpn/
 │       └── ras.rs        Windows only (in development): tunnels through Windows' IKEv2 client
 ├── helper/               multigate-helper: the only code that runs as root
 │   └── src/
-│       ├── main.rs       subcommands, input validation, openfortivpn/openconnect/wg-quick
-│       └── ipsec.rs      Fortinet IPsec: starts strongSwan's charon, talks to it over vici
+│       ├── main.rs       subcommands, input validation, openfortivpn/openconnect/wg-quick/openvpn
+│       ├── ipsec.rs      Fortinet IPsec: starts strongSwan's charon, talks to it over vici
+│       └── ovpn.rs       OpenVPN config allow-list (also compiled into the app)
 ├── ui/                   window UI (plain HTML/CSS/JS, no build step)
 └── tools/icons.swift     draws the app and menu bar icons from SF Symbols
 ```
@@ -23,7 +24,7 @@ multigate-vpn/
 
 ### The app (`multigate-vpn`)
 - Runs as a menu bar app with no Dock icon. Closing the window hides it, and only **Quit** exits. Quitting first disconnects every tunnel.
-- Profiles are kept in `~/Library/Application Support/com.hzkucuk.multigatevpn/profiles.json`. Passwords, IPsec pre-shared keys and WireGuard configs are **not** stored there; they live in the macOS Keychain under the service `MultiGate VPN`.
+- Profiles are kept in `~/Library/Application Support/com.hzkucuk.multigatevpn/profiles.json`. Passwords, IPsec pre-shared keys, WireGuard configs and OpenVPN configs are **not** stored there; they live in the macOS Keychain under the service `MultiGate VPN`.
 - For each connection the app runs `sudo -n multigate-helper connect …`, writes the password to the helper's stdin, and reads the merged output line by line:
 
   | Log line | Meaning |
@@ -40,7 +41,7 @@ multigate-vpn/
 - At startup, `multigate-helper status` lists tunnels that are still running anyway (for example, ones started by an older version), and the app shows them as connected so you can close them.
 
 ### The helper (`multigate-helper`)
-A small Rust binary installed at `/usr/local/libexec/multigate-helper`, owned by root. A single sudoers rule lets the logged-in user run it without a password. Its subcommands are `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `ipsec-up` (Fortinet IPsec) and `disconnect`. See [SECURITY.md](SECURITY.md) for how it validates its input.
+A small Rust binary installed at `/usr/local/libexec/multigate-helper`, owned by root. A single sudoers rule lets the logged-in user run it without a password. Its subcommands are `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `ovpn-up` (OpenVPN), `ipsec-up` (Fortinet IPsec) and `disconnect`. See [SECURITY.md](SECURITY.md) for how it validates its input.
 
 ### The tunnel engine (`openfortivpn`)
 [openfortivpn](https://github.com/adrienverge/openfortivpn) implements the Fortinet SSL VPN protocol: PPP over TLS, then `pppd` brings up a `pppN` interface. Each profile gets its own openfortivpn process, so tunnels are fully independent. They are always started with `set-dns = 0` and `pppd-use-peerdns = 0`, so that two tunnels never fight over the system resolver.
@@ -57,6 +58,16 @@ New in 0.3. IKEv1 with XAuth (aggressive mode, PSK) has been tested against real
 - **Lifetime.** `ipsec-up` loads the connection, starts it with `initiate` and passes charon's control log to the app line by line. When the SA is up it prints `MULTIGATE-IPSEC-UP: <virtual IP> <utunN>`. Then it stays up as a watchdog: it checks the SA every 3 seconds and watches its stdin. When stdin closes, the helper receives SIGTERM, SIGHUP or SIGINT, or the gateway drops the SA, it terminates the SA and unloads the connection and both secrets. A connection whose watchdog is gone (it no longer holds its profile lock) is unloaded the next time any IPsec tunnel starts or stops.
 - **Logs.** charon writes to syslog with the identifier `multigate-charon`.
 
+### The OpenVPN engine (`openvpn`)
+New in 0.6.0, macOS only, and **not yet tested against a real OpenVPN server**. The log formats the app parses were taken from the format strings in the OpenVPN 2.7.10 binary and are covered by unit tests, not by a live connection.
+
+- **Engine.** Homebrew's OpenVPN 2.7 (`brew install openvpn`). The helper looks for `openvpn` in `/opt/homebrew/sbin`, `/usr/local/sbin`, `/opt/homebrew/opt/openvpn/sbin` and `/usr/local/opt/openvpn/sbin`. Each profile gets its own `openvpn` process and its own `utunN` interface.
+- **One filter, two places.** `helper/src/ovpn.rs` is an allow-list filter for client configs. The helper runs it on every config before OpenVPN sees it, and the app compiles the same file (`#[path]`) to check a config when the profile is saved, so the user sees the same error early. The filter rebuilds the config line by line: only known client options with values in a narrow format, inline certificate and key blocks reduced to their PEM sections, no comments. It also reports whether the config contains `auth-user-pass` and which `remote` comes first; the app shows that `remote` as the profile's server.
+- **Starting.** The app sends `ovpn-up <id> [--user U]` with a password line, the config's length and then the config on stdin. The helper writes the filtered config and, if needed, a `username\npassword` file to `/var/run/multigate-vpn/` (root-only directory, files `0600`), checks that `openvpn --version` is 2.7 or later, and starts `openvpn --pull-filter ignore verb --pull-filter ignore mute --config <file>` followed by options that override anything in the config: `--client --dev tun --script-security 1 --dns-updown disable --auth-retry none --verb 3 --suppress-timestamps`, plus `--auth-user-pass <file>` when the config asked for credentials. Both files are deleted 3 seconds later, or when OpenVPN exits.
+- **Why `--script-security 1`.** On macOS OpenVPN configures the `utun` interface and its routes by running `ifconfig` and `route`. Level 1 allows those built-in commands and nothing else; user scripts would need level 2.
+- **DNS.** `--dns-updown disable` turns off OpenVPN 2.7's DNS script. When that script cannot set up split DNS, it overwrites the resolvers of the primary network service, which would break other tunnels. DNS settings pushed by the server are therefore not applied, as with the other engines.
+- **Up and interface.** The tunnel counts as up on `Initialization Sequence Completed` (also `… With Errors`). The interface comes from `Opened utun device utunN`, and the tunnel IP from the `/sbin/ifconfig utunN <ip> …` line OpenVPN logs. These lines are matched only at the start of a line, so text the server pushes (which appears in the middle of `PUSH: Received control message: …`) cannot fake a state change. `AUTH_FAILED` is shown as a rejected username or password.
+
 ## Engines
 
 Each profile has a `kind`. The connection manager builds the helper call and parses the output differently for each one:
@@ -67,10 +78,11 @@ Each profile has a `kind`. The connection manager builds the helper call and par
 | `openconnect` | `oc-connect` → openconnect | process stays up | `Configured as <ip>…` | `utunN` (from the log, or found by IP) |
 | `wireguard` | `wg-up` → wg-quick | the helper stays up as a watchdog; wireguard-go carries the tunnel | `MULTIGATE-WG-UP: utunN` | `utunN` |
 | `ipsec` | `ipsec-up` → charon (vici) | the helper stays up as a watchdog; the shared charon carries the tunnel | `MULTIGATE-IPSEC-UP: <ip> <iface>` | `utunN` (found by the virtual IP) |
+| `openvpn` | `ovpn-up` → openvpn | process stays up | `Initialization Sequence Completed` | `utunN` (from `Opened utun device utunN` or the logged `ifconfig` line) |
 
 In every case the helper process lives exactly as long as the tunnel does, so the app simply waits for it to exit. Only tunnels left over from an earlier session are polled, through `multigate-helper status` every 15 seconds.
 
-Secrets per kind: Fortinet and OpenConnect keep a password in the Keychain. WireGuard keeps the whole config, private key included. IPsec keeps the pre-shared key and the password together in one Keychain item, so macOS asks for access only once (in "certificate + EAP" profiles the item holds only the password).
+Secrets per kind: Fortinet and OpenConnect keep a password in the Keychain. WireGuard keeps the whole config, private key included. IPsec keeps the pre-shared key and the password together in one Keychain item, so macOS asks for access only once (in "certificate + EAP" profiles the item holds only the password). OpenVPN keeps the password and the whole config, private key included, in one item; the password part is empty when the config has no `auth-user-pass` or the password is not saved.
 
 ## Windows (in development)
 
@@ -78,7 +90,7 @@ The Windows version is not released yet. Everything above describes macOS. On Wi
 
 Status: two tunnels to two different real FortiGates were up at the same time in a Windows 11 ARM virtual machine, with correct split routes and traffic passing. The app's Windows interface (window and notification area icon) has not been tried by hand yet, and no installer has been published.
 
-**Supported profiles.** Only Fortinet IPsec with IKEv2, gateway certificate and EAP-MSCHAPv2 (the "certificate + EAP" template in [FORTIGATE.md](FORTIGATE.md)). Any other profile is refused before a process is started. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 PSK only may follow later.
+**Supported profiles.** Only Fortinet IPsec with IKEv2, gateway certificate and EAP-MSCHAPv2 (the "certificate + EAP" template in [FORTIGATE.md](FORTIGATE.md)). Any other profile is refused before a process is started. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 PSK only may follow later. OpenVPN is planned; it needs a privileged service, which the Windows version does not have yet.
 
 **One tunnel process per profile.** For each connection the app starts its own executable, without a console window:
 

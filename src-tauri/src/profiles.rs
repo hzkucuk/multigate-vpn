@@ -1,6 +1,6 @@
 //! Profiller: diskte JSON (gizli bilgi içermez), parolalar, IPsec ön
-//! paylaşımlı anahtarları ve WireGuard yapılandırmaları macOS Anahtar
-//! Zinciri'nde.
+//! paylaşımlı anahtarları, WireGuard ve OpenVPN yapılandırmaları macOS
+//! Anahtar Zinciri'nde.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -24,6 +24,8 @@ pub enum Kind {
     Wireguard,
     /// Fortinet IPsec (IKEv1 XAuth ya da IKEv2 EAP), strongSwan ile.
     Ipsec,
+    /// OpenVPN (yalnız macOS), .ovpn yapılandırmasıyla.
+    Openvpn,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +36,7 @@ pub struct Profile {
     pub kind: Kind,
     /// Fortinet: ana makine. OpenConnect: sunucu adresi (port/yol içerebilir).
     /// WireGuard: yalnızca gösterim için, yapılandırmadaki Endpoint.
+    /// OpenVPN: yalnızca gösterim için, yapılandırmadaki ilk remote.
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
@@ -92,14 +95,20 @@ pub struct Profile {
     /// alan adı olmalı.
     #[serde(default)]
     pub gw_cert: bool,
+    /// OpenVPN: yapılandırmada `auth-user-pass` var; kullanıcı adı ve parola
+    /// gerekir. Kaydederken yapılandırmadan çıkarılır, arayüzden gelen
+    /// değere güvenilmez.
+    #[serde(default)]
+    pub ovpn_user_auth: bool,
 }
 
 impl Profile {
-    /// Kullanıcı adı/parola ile kimlik doğrulanıyor mu? WireGuard ve IKEv2
-    /// yalnız PSK'da hayır.
+    /// Kullanıcı adı/parola ile kimlik doğrulanıyor mu? WireGuard, IKEv2
+    /// yalnız PSK ve auth-user-pass içermeyen OpenVPN'de hayır.
     pub fn has_user_auth(&self) -> bool {
         match self.kind {
             Kind::Wireguard => false,
+            Kind::Openvpn => self.ovpn_user_auth,
             Kind::Ipsec => !(self.psk_only && self.ike_version == 2),
             Kind::Fortinet | Kind::Openconnect => true,
         }
@@ -125,16 +134,32 @@ pub enum SecretAction {
 /// Kaydetme sırasında gizli bilgiyle ne yapılacağına karar verir. `p`
 /// normalize edilmiş olmalı. `old`, Anahtar Zinciri'ndeki kaydı yalnızca
 /// gerektiğinde okur (izin sorusu açabilir). `was_prompting`: profilin
-/// önceki hâli parolayı her bağlantıda soruyordu.
+/// önceki hâli parolayı her bağlantıda soruyordu. `psk`: IPsec'te ön
+/// paylaşımlı anahtar, OpenVPN'de yapılandırma (.ovpn). `kind_changed`:
+/// profilin önceki türü gizli bilgiyi başka biçimde saklıyordu (bkz.
+/// `same_secret_format`); eski kayıt okunmaz ve korunmaz.
 pub fn plan_secret(
     p: &Profile,
     password: Option<&str>,
     psk: Option<&str>,
     was_prompting: bool,
+    kind_changed: bool,
     old: impl FnOnce() -> Option<String>,
 ) -> Result<SecretAction, String> {
     let password = password.filter(|s| !s.trim().is_empty());
     let psk = psk.filter(|s| !s.trim().is_empty());
+    if kind_changed && p.kind != Kind::Openvpn {
+        // Eski kayıt başka bir türün biçiminde: yeni bilgi yoksa silinir,
+        // parola ya da yapılandırma diye kullanılmaz.
+        // fn işaretçisi: kapanış türüyle sonsuz örnekleme olmasın.
+        let none: fn() -> Option<String> = || None;
+        return Ok(
+            match plan_secret(p, password, psk, was_prompting, false, none)? {
+                SecretAction::Keep => SecretAction::Delete,
+                a => a,
+            },
+        );
+    }
     match p.kind {
         Kind::Wireguard => Ok(match password {
             Some(conf) => {
@@ -143,6 +168,52 @@ pub fn plan_secret(
             }
             None => SecretAction::Keep,
         }),
+        Kind::Openvpn => {
+            let conf = psk;
+            if let Some(c) = conf {
+                check_openvpn(c)?;
+            } else if kind_changed {
+                // Başka türden kalmış kayıt (ör. IPsec'in "PSK\nparola"sı)
+                // yapılandırma sanılmasın.
+                return Err(
+                    "Tür OpenVPN'e değişti: OpenVPN yapılandırmasını yapıştır ya da .ovpn dosyasından al"
+                        .into(),
+                );
+            }
+            // Parola yalnız auth-user-pass varsa ve her bağlantıda sorulmuyorsa saklanır.
+            let want_pw = p.has_user_auth() && !p.needs_prompt();
+            let new_pw = password.filter(|_| want_pw);
+            if !p.id.is_empty()
+                && conf.is_none()
+                && new_pw.is_none()
+                && !p.needs_prompt()
+                && !was_prompting
+            {
+                return Ok(SecretAction::Keep);
+            }
+            let old = if p.id.is_empty() || kind_changed {
+                None
+            } else {
+                old()
+            };
+            let parts = old.as_deref().and_then(split_ovpn);
+            let conf = conf
+                .or(parts.map(|o| o.1))
+                .ok_or("OpenVPN yapılandırmasını yapıştır ya da .ovpn dosyasından al")?;
+            let pw = if want_pw {
+                new_pw
+                    .or(parts.map(|o| o.0).filter(|p| !p.is_empty()))
+                    .ok_or("Parolayı gir")?
+            } else {
+                ""
+            };
+            let sec = ovpn_secret(pw, conf)?;
+            Ok(if old.as_deref() == Some(sec.as_str()) {
+                SecretAction::Keep
+            } else {
+                SecretAction::Store(sec)
+            })
+        }
         Kind::Fortinet | Kind::Openconnect => Ok(if p.needs_prompt() {
             SecretAction::Delete
         } else {
@@ -444,6 +515,7 @@ impl Store {
                     },
                     psk_only: false,
                     gw_cert: false,
+                    ovpn_user_auth: false,
                     split_nets: Vec::new(),
                     auto_reconnect: true,
                     connect_on_launch: false,
@@ -497,6 +569,7 @@ impl Store {
                 local_id: String::new(),
                 psk_only: false,
                 gw_cert: false,
+                ovpn_user_auth: false,
                 split_nets: Vec::new(),
                 auto_reconnect: true,
                 connect_on_launch: false,
@@ -537,6 +610,9 @@ fn normalize(p: &mut Profile) {
     }
     if p.kind != Kind::Ipsec {
         p.split_nets.clear();
+    }
+    if p.kind != Kind::Openvpn {
+        p.ovpn_user_auth = false;
     }
     p.split_nets = p
         .split_nets
@@ -583,6 +659,16 @@ fn normalize(p: &mut Profile) {
             p.trusted_certs.clear();
             p.ask_otp = false;
             p.port = 500;
+        }
+        Kind::Openvpn => {
+            p.realm.clear();
+            p.oc_protocol.clear();
+            p.authgroup.clear();
+            p.trusted_certs.clear();
+            p.ask_otp = false;
+            if !p.ovpn_user_auth {
+                p.username.clear();
+            }
         }
     }
     // Kullanıcı kimliği olmayan türlerde (WireGuard, yalnız PSK) sorulacak
@@ -692,6 +778,12 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             }
         }
         Kind::Wireguard => return Ok(()),
+        Kind::Openvpn => {
+            // Yalnız gösterim; değer yapılandırmanın denetlenmiş remote satırından gelir.
+            if p.host.len() > 300 || p.host.chars().any(|c| c.is_control()) {
+                return Err("Sunucu adresi geçersiz".into());
+            }
+        }
         Kind::Ipsec => {
             if p.host.is_empty()
                 || p.host.len() > 253
@@ -745,7 +837,7 @@ pub fn validate(p: &Profile) -> Result<(), String> {
                 .into(),
         );
     }
-    if !((p.psk_only || p.ask_username) && p.username.is_empty()) && !plain(&p.username, 128) {
+    if p.has_user_auth() && !(p.ask_username && p.username.is_empty()) && !plain(&p.username, 128) {
         return Err("Kullanıcı adı geçersiz".into());
     }
     Ok(())
@@ -768,6 +860,38 @@ pub fn check_wireguard(conf: &str) -> Result<(), String> {
         return Err("Geçerli bir WireGuard yapılandırması değil: [Interface] (PrivateKey ile) ve [Peer] gerekli".into());
     }
     Ok(())
+}
+
+/// OpenVPN yapılandırmasının denetimi: root yardımcısındaki izin listesi
+/// süzgecinin aynısı (bkz. helper/src/ovpn.rs), kullanıcıya kaydederken
+/// erken ve aynı hatayı göstermek için.
+pub fn check_openvpn(conf: &str) -> Result<crate::ovpn::Sanitized, String> {
+    crate::ovpn::sanitize(conf).map_err(|e| format!("OpenVPN yapılandırması: {e}"))
+}
+
+/// İki tür gizli bilgiyi Anahtar Zinciri'nde aynı biçimde saklar mı. Tür
+/// değişip biçim değişirse eski kayıt yeni türe göre okunmamalı.
+pub fn same_secret_format(a: Kind, b: Kind) -> bool {
+    let plain = |k| matches!(k, Kind::Fortinet | Kind::Openconnect);
+    a == b || (plain(a) && plain(b))
+}
+
+/// OpenVPN gizli bilgisi: Anahtar Zinciri'nde tek kayıt, "parola\nyapılandırma".
+/// auth-user-pass yoksa ya da parola her bağlantıda soruluyorsa parola boştur.
+pub fn ovpn_secret(password: &str, conf: &str) -> Result<String, String> {
+    if !password.is_empty() && !plain(password, 256) {
+        return Err("Parola satır sonu ya da baş/son boşluk içeremez".into());
+    }
+    if conf.trim().is_empty() {
+        return Err("OpenVPN yapılandırması boş".into());
+    }
+    Ok(format!("{password}\n{conf}"))
+}
+
+/// "parola\nyapılandırma" kaydını (parola, yapılandırma) olarak ayırır.
+pub fn split_ovpn(secret: &str) -> Option<(&str, &str)> {
+    let (pw, conf) = secret.split_once('\n')?;
+    ((pw.is_empty() || plain(pw, 256)) && !conf.trim().is_empty()).then_some((pw, conf))
 }
 
 /// Listede göstermek için yapılandırmadaki ilk Endpoint.
@@ -815,11 +939,16 @@ fn entry(id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, id).map_err(|e| e.to_string())
 }
 
-/// Parola (Fortinet, OpenConnect), WireGuard yapılandırmasının tamamı ya da
-/// IPsec için "PSK\nparola" (bkz. `ipsec_secret`).
+/// Parola (Fortinet, OpenConnect), WireGuard yapılandırmasının tamamı,
+/// IPsec için "PSK\nparola" (bkz. `ipsec_secret`) ya da OpenVPN için
+/// "parola\nyapılandırma" (bkz. `ovpn_secret`).
 pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
     match kind {
         Kind::Wireguard => check_wireguard(secret)?,
+        Kind::Openvpn => {
+            let (_, conf) = split_ovpn(secret).ok_or("OpenVPN kaydı geçersiz")?;
+            check_openvpn(conf)?;
+        }
         Kind::Ipsec => {
             split_ipsec(secret).ok_or("IPsec için ön paylaşımlı anahtar ve parola gerekli")?;
         }
@@ -996,13 +1125,13 @@ mod tests {
         p.ike_version = 2;
         p.gw_cert = true;
         assert_eq!(
-            plan_secret(&p, Some("pw"), None, false, || None),
+            plan_secret(&p, Some("pw"), None, false, false, || None),
             Ok(SecretAction::Store("\npw".into()))
         );
-        assert!(plan_secret(&p, None, None, false, || None).is_err());
+        assert!(plan_secret(&p, None, None, false, false, || None).is_err());
         p.remember_password = false;
         assert_eq!(
-            plan_secret(&p, None, None, false, || None),
+            plan_secret(&p, None, None, false, false, || None),
             Ok(SecretAction::Delete)
         );
     }
@@ -1055,17 +1184,17 @@ mod tests {
         let none = || -> Option<String> { None };
         let mut p = sample("fortinet");
         assert_eq!(
-            plan_secret(&p, Some("pw"), None, false, none),
+            plan_secret(&p, Some("pw"), None, false, false, none),
             Ok(SecretAction::Store("pw".into()))
         );
         assert_eq!(
-            plan_secret(&p, None, None, false, none),
+            plan_secret(&p, None, None, false, false, none),
             Ok(SecretAction::Keep)
         );
         // Parola saklanmıyorsa kayıtlı olan silinir, yazılan yok sayılır.
         p.remember_password = false;
         assert_eq!(
-            plan_secret(&p, Some("pw"), None, false, none),
+            plan_secret(&p, Some("pw"), None, false, false, none),
             Ok(SecretAction::Delete)
         );
 
@@ -1074,28 +1203,149 @@ mod tests {
         i.remember_password = false;
         let old = || Some("psk\nsecret".to_string());
         assert_eq!(
-            plan_secret(&i, None, None, false, old),
+            plan_secret(&i, None, None, false, false, old),
             Ok(SecretAction::Store("psk\n".into()))
         );
         assert_eq!(
-            plan_secret(&i, Some("pw"), Some("new"), false, none),
+            plan_secret(&i, Some("pw"), Some("new"), false, false, none),
             Ok(SecretAction::Store("new\n".into()))
         );
         assert_eq!(
-            plan_secret(&i, None, None, false, || Some("psk\n".into())),
+            plan_secret(&i, None, None, false, false, || Some("psk\n".into())),
             Ok(SecretAction::Keep)
         );
         // Yeniden saklamaya geçerken kayıtta parola yoksa parola istenir.
         i.remember_password = true;
-        assert!(plan_secret(&i, None, None, true, || Some("psk\n".into())).is_err());
+        assert!(plan_secret(&i, None, None, true, false, || Some("psk\n".into())).is_err());
         assert_eq!(
-            plan_secret(&i, Some("pw"), None, true, || Some("psk\n".into())),
+            plan_secret(&i, Some("pw"), None, true, false, || Some("psk\n".into())),
             Ok(SecretAction::Store("psk\npw".into()))
         );
         assert_eq!(
-            plan_secret(&i, None, None, true, old),
+            plan_secret(&i, None, None, true, false, old),
             Ok(SecretAction::Keep)
         );
+    }
+
+    const OVPN: &str = "client\ndev tun\nremote vpn.example.com 1194\nauth-user-pass\n";
+
+    #[test]
+    fn openvpn_profile_and_secret() {
+        let mut p = sample("openvpn");
+        p.ovpn_user_auth = false;
+        p.realm = "x".into();
+        normalize(&mut p);
+        // auth-user-pass yoksa kullanıcı adı yok, sorulacak bir şey yok.
+        assert!(p.username.is_empty() && p.realm.is_empty());
+        assert!(!p.has_user_auth() && !p.needs_prompt() && p.remember_password);
+        assert!(validate(&p).is_ok());
+        // Başka türde bayrak temizlenir.
+        let mut f = sample("fortinet");
+        f.ovpn_user_auth = true;
+        normalize(&mut f);
+        assert!(!f.ovpn_user_auth);
+
+        // Kayıt: "parola\nyapılandırma"; parola boş olabilir.
+        let sec = ovpn_secret("pw", OVPN).unwrap();
+        assert_eq!(split_ovpn(&sec), Some(("pw", OVPN)));
+        assert_eq!(
+            split_ovpn(&ovpn_secret("", OVPN).unwrap()),
+            Some(("", OVPN))
+        );
+        assert!(ovpn_secret(" pw", OVPN).is_err());
+        assert!(ovpn_secret("pw", " ").is_err());
+        assert_eq!(split_ovpn("pw\n"), None);
+
+        // Yapılandırma her zaman saklanır; auth-user-pass varsa parola da.
+        let mut p = sample("openvpn");
+        p.ovpn_user_auth = true;
+        normalize(&mut p);
+        assert!(p.has_user_auth() && validate(&p).is_ok());
+        assert_eq!(
+            plan_secret(&p, Some("pw"), Some(OVPN), false, false, || None),
+            Ok(SecretAction::Store(format!("pw\n{OVPN}")))
+        );
+        assert!(plan_secret(&p, None, Some(OVPN), false, false, || None).is_err());
+        assert!(plan_secret(
+            &p,
+            Some("pw"),
+            Some("client\nup /tmp/x.sh\n"),
+            false,
+            false,
+            || None
+        )
+        .is_err());
+        // Yalnız parola değişti: kayıtlı yapılandırma korunur.
+        let old = || Some(format!("old\n{OVPN}"));
+        assert_eq!(
+            plan_secret(&p, Some("new"), None, false, false, old),
+            Ok(SecretAction::Store(format!("new\n{OVPN}")))
+        );
+        assert_eq!(
+            plan_secret(&p, None, None, false, false, old),
+            Ok(SecretAction::Keep)
+        );
+        // Parola sorulursa kayıttan atılır, yapılandırma kalır.
+        p.remember_password = false;
+        normalize(&mut p);
+        assert_eq!(
+            plan_secret(&p, Some("pw"), None, false, false, old),
+            Ok(SecretAction::Store(format!("\n{OVPN}")))
+        );
+        // Yeni profilde yapılandırma şart.
+        p.id.clear();
+        assert!(plan_secret(&p, None, None, false, false, || None).is_err());
+        let mut n = sample("openvpn");
+        n.id.clear();
+        normalize(&mut n);
+        assert!(plan_secret(&n, None, None, false, false, || None).is_err());
+    }
+
+    #[test]
+    fn kind_change_does_not_reuse_foreign_secret() {
+        // Başka türün kaydı hiç okunmaz.
+        let never = || -> Option<String> { panic!("eski kayıt okunmamalı") };
+        let mut p = sample("openvpn");
+        p.ovpn_user_auth = true;
+        normalize(&mut p);
+        // IPsec'ten OpenVPN'e: yapılandırma yapıştırılmadan kaydedilemez.
+        let e = plan_secret(&p, Some("pw"), None, false, true, never).unwrap_err();
+        assert!(e.contains("yapıştır"), "{e}");
+        assert!(plan_secret(&p, None, None, false, true, never).is_err());
+        assert_eq!(
+            plan_secret(&p, Some("pw"), Some(OVPN), false, true, never),
+            Ok(SecretAction::Store(format!("pw\n{OVPN}")))
+        );
+        // Parola eski kayıttan alınmaz.
+        assert!(plan_secret(&p, None, Some(OVPN), false, true, never).is_err());
+        let mut n = sample("openvpn");
+        n.ovpn_user_auth = false;
+        normalize(&mut n);
+        assert_eq!(
+            plan_secret(&n, None, Some(OVPN), false, true, never),
+            Ok(SecretAction::Store(format!("\n{OVPN}")))
+        );
+
+        // OpenVPN'den başka türe: yeni bilgi yoksa eski kayıt silinir.
+        let f = sample("fortinet");
+        assert_eq!(
+            plan_secret(&f, None, None, false, true, never),
+            Ok(SecretAction::Delete)
+        );
+        assert_eq!(
+            plan_secret(&f, Some("pw"), None, false, true, never),
+            Ok(SecretAction::Store("pw".into()))
+        );
+        let w = sample("wireguard");
+        assert_eq!(
+            plan_secret(&w, None, None, false, true, never),
+            Ok(SecretAction::Delete)
+        );
+
+        assert!(same_secret_format(Kind::Fortinet, Kind::Openconnect));
+        assert!(same_secret_format(Kind::Openvpn, Kind::Openvpn));
+        assert!(!same_secret_format(Kind::Ipsec, Kind::Openvpn));
+        assert!(!same_secret_format(Kind::Openvpn, Kind::Fortinet));
     }
 
     #[test]

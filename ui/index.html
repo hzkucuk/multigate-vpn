@@ -83,6 +83,7 @@
                 <option value="openconnect">OpenConnect</option>
                 <option value="ipsec">Fortinet IPsec</option>
                 <option value="wireguard">WireGuard</option>
+                <option value="openvpn">OpenVPN</option>
               </select>
             </label>
           </div>
@@ -102,8 +103,8 @@
             <label class="grow">Sunucu<input name="host" class="mono" placeholder="vpn.example.com ya da IP"></label>
             <label class="port" data-kinds="fortinet">Port<input name="port" type="number" min="1" max="65535" class="mono"></label>
           </div>
-          <label data-kinds="fortinet openconnect ipsec" data-user data-stored-user>Kullanıcı adı<input name="username"></label>
-          <label data-kinds="fortinet openconnect ipsec" data-user data-stored-pass>Parola<input name="password" type="password" placeholder=""></label>
+          <label data-kinds="fortinet openconnect ipsec openvpn" data-user data-stored-user>Kullanıcı adı<input name="username"></label>
+          <label data-kinds="fortinet openconnect ipsec openvpn" data-user data-stored-pass>Parola<input name="password" type="password" placeholder=""></label>
           <label data-kinds="ipsec" data-psk>Ön paylaşımlı anahtar (PSK)<input name="psk" type="password"></label>
           <div class="row" data-kinds="ipsec">
             <label class="grow">IKE sürümü
@@ -141,6 +142,11 @@
             <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>
             <input type="file" id="wg-file-input" accept=".conf,text/plain" hidden>
           </label>
+          <label data-kinds="openvpn">OpenVPN yapılandırması
+            <textarea name="ovpnconf" rows="9" class="mono" spellcheck="false" placeholder="client&#10;dev tun&#10;proto udp&#10;remote vpn.example.com 1194&#10;auth-user-pass&#10;&lt;ca&gt;&#10;-----BEGIN CERTIFICATE-----&#10;…&#10;&lt;/ca&gt;"></textarea>
+            <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. Sertifika ve anahtarlar dosya yolu olarak değil, satır içi (&lt;ca&gt;…&lt;/ca&gt;) olmalı; betik çalıştıran ya da dosya yolu alan satırlar ve parolalı özel anahtarlar kabul edilmez. Sunucunun ittiği DNS ayarları uygulanmaz. Yapılandırmada <code>auth-user-pass</code> varsa kullanıcı adı ve parola sorulur. <a href="#" id="ovpn-file">.ovpn dosyasından al…</a></span>
+            <input type="file" id="ovpn-file-input" accept=".ovpn,.conf,text/plain" hidden>
+          </label>
           <div class="row" data-kinds="fortinet openconnect">
             <label class="grow" data-kinds="fortinet"><span>Realm <span class="muted">(çoğu zaman boş)</span></span><input name="realm" class="mono"></label>
             <label class="grow" data-kinds="openconnect"><span>Grup <span class="muted">(authgroup, çoğu zaman boş)</span></span><input name="authgroup"></label>
@@ -161,12 +167,12 @@
                 <span class="hint">Yeniden bağlanma da açıksa bağlantı hep açık kalır.</span>
               </span>
             </label>
-            <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="remember_password" type="checkbox">
+            <label class="opt" data-kinds="fortinet openconnect ipsec openvpn" data-user><input name="remember_password" type="checkbox">
               <span><span>Parolayı <span data-vault>Anahtar Zinciri</span>'nde sakla</span>
                 <span class="hint">Kapalıysa her bağlantıda sorulur<span data-kinds="ipsec" data-psk>; ön paylaşımlı anahtar yine saklanır</span>.</span>
               </span>
             </label>
-            <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="ask_username" type="checkbox">
+            <label class="opt" data-kinds="fortinet openconnect ipsec openvpn" data-user><input name="ask_username" type="checkbox">
               <span>Kullanıcı adını her bağlantıda sor
                 <span class="hint">Kullanıcı adı kaydedilmez; parolayla birlikte sorulur.</span>
               </span>

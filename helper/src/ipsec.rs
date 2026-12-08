@@ -21,13 +21,13 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    id_busy, input_done, lock_id, parse_flags, read_line, run_dir, take_id, valid_host,
-    valid_value, watch_stdin, R, RUN_DIR, SAFE_PATH,
+    catch_signals, id_busy, input_done, lock_id, parse_flags, read_line, run_dir, signalled,
+    take_id, valid_host, valid_value, watch_stdin, R, RUN_DIR, SAFE_PATH,
 };
 
 const CHARON: [&str; 2] = [
@@ -1120,20 +1120,6 @@ pub fn teardown(id: &str) {
     stop_charon_if_idle();
 }
 
-/// SIGTERM/SIGHUP/SIGINT gelince yardımcı ölmesin, tüneli indirip çıksın.
-static SIGNALLED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_: libc::c_int) {
-    SIGNALLED.store(true, Ordering::SeqCst);
-}
-
-fn catch_signals() {
-    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-        unsafe { libc::signal(sig, h) };
-    }
-}
-
 // ---------- komutlar ----------
 
 pub fn up(args: &[String]) -> R<u8> {
@@ -1195,7 +1181,7 @@ pub fn up(args: &[String]) -> R<u8> {
     }
 
     let closed = watch_stdin();
-    let stop = || closed.load(Ordering::SeqCst) || SIGNALLED.load(Ordering::SeqCst);
+    let stop = || closed.load(Ordering::SeqCst) || signalled();
     if stop() {
         teardown(&id);
         say!("MULTIGATE-EXIT: 0");
