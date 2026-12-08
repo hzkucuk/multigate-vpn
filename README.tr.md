@@ -41,9 +41,10 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **FortiToken / tek kullanımlık kod desteği** (SSL VPN ve OpenConnect profilleri). Profil başına açılır, bağlanmadan önce kod sorulur. IPsec profillerinde henüz yok.
 - **WireGuard yapılandırmaları güvende.** Yapılandırmayı yapıştırın ya da `.conf` dosyasını açın. Anahtar Zinciri'nde saklanır. Root olarak kabuk komutu çalıştıracak `PreUp`/`PostUp` türü satırlar reddedilir.
 - **OpenVPN profilleri** (macOS'ta 0.6.0'dan beri, Windows'ta 0.7.0'da yeni; henüz üretimdeki bir sunucuda denenmedi). `.ovpn` yapılandırmasını yapıştırın ya da dosyadan açın. Anahtar Zinciri'nde saklanır ve istemci seçeneklerinden oluşan bir izin listesiyle denetlenir: betik çalıştıran, eklenti yükleyen ya da dosya okuyan seçenekler reddedilir, sertifika ve anahtarlar satır içi (`<ca>…</ca>`) olmalıdır. Kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa sorulur. Sunucu sertifikasını OpenVPN, yapılandırmanın kendi `<ca>` bloğuna (ya da `peer-fingerprint` satırına) göre doğrular; ilk kullanımda sertifika onayı burada yoktur. Bkz. aşağıdaki [OpenVPN sınırları](#openvpn-sınırları).
+- **IPsec profillerinde tünel DNS'i (split DNS)** (0.8.0'da yeni, yalnız macOS). Şirketin iç alan adlarını (ör. `corp.example.local`) ve DNS sunucusunu (ör. `10.0.0.10`) profile yazın. Tünel açıkken yalnızca bu alanlarla biten adlar tünelin içinden o sunucuya sorulur; öteki adlar her zamanki gibi çözülür. Bkz. [Tünel DNS'i](#tünel-dnsi).
 - **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar. Günlük ayrıca `~/Library/Logs/MultiGate VPN/<profil>.log` dosyasına, rota analizi sonuçları ve uyarılarla birlikte yazılır (yaklaşık 1 MiB, artı bir eski dosya).
 - **Sahipsiz tünel kalmaz.** Uygulama nasıl kapanırsa kapansın (Çık, çökme, zorla çıkma, oturumu kapatma), tünelleri de onunla birlikte iner.
-- **GitHub Releases üzerinden otomatik güncelleme** (0.5.1'de yeni). Uygulama açıldıktan 20 saniye sonra, ardından 6 saatte bir yeni sürüm olup olmadığına bakar. Yeni sürüm bulunursa menüde ve pencerede gösterilir; **Yükle ve yeniden başlat**'a tıklamadan hiçbir şey kurulmaz. Kurulum uygulamayı yeniden başlattığı için açık tüneller önce kapatılır. Her güncelleme imzalıdır ve imzası uygulamaya gömülü açık anahtarla eşleşmezse kurulmaz.
+- **GitHub Releases üzerinden otomatik güncelleme** (0.5.1'de yeni). Uygulama açıldıktan 20 saniye sonra, ardından 6 saatte bir yeni sürüm olup olmadığına bakar. Yeni sürüm bulunursa menüde ve pencerede gösterilir; **Yükle ve yeniden başlat**'a tıklamadan hiçbir şey kurulmaz. Kurulum uygulamayı yeniden başlattığı için açık tüneller önce kapatılır. Her güncelleme imzalıdır ve imzası uygulamaya gömülü açık anahtarla eşleşmezse kurulmaz. 0.8.0'dan itibaren menüde **Güncellemeleri denetle** de var; profil penceresinin kenar çubuğunun altında uygulamanın ve çalışan yardımcının sürümü görünür (`Sürüm 0.8.0 · yardımcı 0.8.0`).
 
 ## Nasıl çalışır?
 
@@ -59,11 +60,13 @@ MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı
  menü çubuğu / pencere (Tauri, HTML)
             │
    multigate-vpn (Rust)  ── Anahtar Zinciri, profiller, yönlendirme analizi
-            │ sudo (tek kural, tek dosya)
-   multigate-helper (Rust, root)  ── her parametreyi denetler
+            │ launchd servis soketi (macOS 13+) ya da sudo (macOS 12, geliştirme derlemeleri)
+   multigate-helper (Rust, root, uygulama paketinin içinde)  ── her parametreyi denetler
             │
    openfortivpn / openconnect / wg-quick / charon / openvpn  ──  ppp0, utun4, utun5 …  ──  ağ geçidi A, B, C …
 ```
+
+0.8.0'dan itibaren root yardımcısı uygulamanın içinde gelir (`Contents/MacOS/multigate-helper`). macOS 13 ve sonrasında yayın derlemeleri onu `SMAppService` ile bir launchd servisi olarak kaydeder: uygulama soketine bağlanınca launchd servisi başlatır, servis çağıranın imzalı MultiGate VPN uygulaması olduğunu denetler ve 30 saniye boşta kalınca çıkar. Uygulamayla birlikte güncellenir. macOS 12'de ve geliştirme derlemelerinde uygulama 0.7.x'teki yolu kullanır: `/usr/local/libexec` altında bir kopya ve tek bir `sudoers` kuralı.
 
 Bütün IPsec profilleri tek bir `charon` sürecini paylaşır, çünkü UDP 500 ve 4500'ü yalnızca bir süreç dinleyebilir. Yardımcı onu ilk IPsec bağlantısında başlatır, son bağlantı kapanınca durdurur.
 
@@ -75,7 +78,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 
 | Platform | Durum |
 |---|---|
-| macOS 12+ (Apple Silicon, Intel) | ✅ Var |
+| macOS 12+ (Apple Silicon, Intel) | ✅ Var. macOS 12'de yardımcı 0.7.x'teki gibi `sudo` ile kurulur; 0.9.0'ın macOS 13 istemesi planlanıyor. |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect, OpenVPN ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
 | Windows | 🧪 0.7.0'dan beri önizleme. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Önizleme yükleyicileri (x64 ve ARM64) Releases sayfasında; kod imzalı değiller, SmartScreen uyarır. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
@@ -106,18 +109,32 @@ cargo install tauri-cli --version "^2"
 git clone https://github.com/hzkucuk/multigate-vpn.git
 cd multigate-vpn
 cargo build --release -p multigate-helper   # root yardımcısı uygulamanın içine paketlenir
-cd src-tauri && cargo tauri build
-open ../target/release/bundle/macos/"MultiGate VPN.app"
+cd src-tauri && cargo tauri build --debug
+open ../target/debug/bundle/macos/"MultiGate VPN.app"
 ```
+
+Kaynaktan derlerken `--debug` kullanın. Yardımcı servisi yalnızca projenin Developer ID'siyle imzalanmış uygulamayı kabul eder; kendi derleyip imzaladığınız bir yayın derlemesi macOS 13 ve sonrasında servisi kullanamaz. Debug derlemesi her zaman `sudo` yolunu kullanır (bkz. aşağıdaki "İlk kullanım"). Kendi Developer ID'nizle imzaladığınız bir çatal yürütüyorsanız `helper/src/daemon.rs` içindeki tanımlayıcıyı ve ekibi değiştirin.
 
 Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın.
 
 ## İlk kullanım
 
-1. Menü çubuğundaki kalkan simgesine tıklayın ve **Profilleri yönet…**'i seçin.
-2. **Yardımcıyı kur**'a basın. macOS yönetici parolanızı **bir kez** sorar. Bu adım küçük bir root yardımcısı ve tek bir `sudoers` kuralı kurar. [Tam olarak ne yaptığı burada.](docs/SECURITY.md)
-3. Her profilin parolasını girip **Kaydet**'e basın. IPsec profilleri ön paylaşımlı anahtarı da ister; "sertifika + EAP" profillerinde ön paylaşımlı anahtar yoktur. OpenVPN profilleri `.ovpn` yapılandırmasını ister; kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa gerekir.
-4. Bağlanın. Bir ağ geçidine ilk SSL VPN ya da OpenConnect bağlantısında sertifika özeti gösterilir. Kontrol edip güvenin.
+1. Uygulamayı `/Applications` klasörüne taşıyın ve oradan açın. Disk imajından ya da başka bir klasörden açmak yardımcı servisi için yetmez.
+2. Menü çubuğundaki kalkan simgesine tıklayın ve **Profilleri yönet…**'i seçin.
+3. Yardımcıyı hazırlayın. Pencere ne gerektiğini gösterir:
+   - **macOS 13 ve sonrası (yayın derlemeleri):** **Yardımcıyı etkinleştir**'e basın. macOS ardından izin isteyebilir: **Sistem Ayarları › Genel › Giriş Öğeleri ve Uzantılar**'ı (macOS 13 ve 14'te **Giriş Öğeleri**) açın ve **Arka Planda İzin Ver** altında **MultiGate VPN**'i açın. **Sistem Ayarları'nı aç** düğmesi bu sayfayı açar. Parola sorulmaz, `sudoers` kuralı yazılmaz. Hesabınız yönetici olmalıdır.
+   - **macOS 12 ve geliştirme derlemeleri:** **Yardımcıyı kur**'a basın. macOS yönetici parolanızı **bir kez** sorar. Bu adım yardımcıyı `/usr/local/libexec` altına kopyalar ve tek bir `sudoers` kuralı ekler.
+
+   [İki yolun tam olarak ne yaptığı burada.](docs/SECURITY.md)
+4. Her profilin parolasını girip **Kaydet**'e basın. IPsec profilleri ön paylaşımlı anahtarı da ister; "sertifika + EAP" profillerinde ön paylaşımlı anahtar yoktur. OpenVPN profilleri `.ovpn` yapılandırmasını ister; kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa gerekir.
+5. Bağlanın. Bir ağ geçidine ilk SSL VPN ya da OpenConnect bağlantısında sertifika özeti gösterilir. Kontrol edip güvenin.
+
+### Yardımcı servisi (0.8.0'da yeni)
+
+- **0.7.x'ten geçiş.** Servis ilk çalıştığında 0.7.x'in `sudoers` kuralını (`/etc/sudoers.d/multigate-vpn`) yalnızca dosya uygulamanın yazdığıyla birebir aynıysa siler, ardından eski yardımcıyı (`/usr/local/libexec/multigate-helper`) siler. Parola gerekmez. 0.1.0'dan kalan dosyalara (`fortimenu`) dokunulmaz.
+- **Güncellemeler.** Yardımcı uygulamanın parçası olduğu için güncelleme ikisini birlikte değiştirir. macOS verdiğiniz izni korur; yardımcı için ayrı bir **Güncelle** adımı ya da parola sorusu yoktur.
+- **Onar.** Servis kayıtlı olduğu hâlde yanıt vermiyorsa, örneğin izin Sistem Ayarları'nda kapatıldıysa ya da uygulamanın içindeki yardımcı değiştirildiyse, pencerede **Onar** görünür. Servisin kaydını silip yeniden kaydeder. macOS izni geri çektiyse önce Sistem Ayarları'nda yeniden izin verin.
+- **Şimdilik Mac başına tek kullanıcı.** Mac'teki her yönetici hesabı servisi kullanabilir ve servis tünelleri henüz kullanıcıya göre ayırmaz: bir yönetici, başka bir yöneticinin tünellerini görebilir ve kapatabilir. MultiGate VPN tek kullanıcılı bir Mac varsayar. Bkz. [SECURITY.md](docs/SECURITY.md) (İngilizce).
 
 ## Bilinmesi gerekenler
 
@@ -130,15 +147,28 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
   - istemci sertifikası yok. İstemci ön paylaşımlı anahtar ve XAuth (IKEv1) ya da EAP-MSCHAPv2 (IKEv2) ile, yalnızca ön paylaşımlı anahtarla (IKEv2, "yalnız PSK") ya da kendini sertifikayla kanıtlayan bir ağ geçidine EAP-MSCHAPv2 ile (IKEv2, "sertifika + EAP", 0.4'te yeni) girer. Yalnız PSK'da anahtarı bilen herkes bağlanabilir, kişiye özel giriş yoktur; yalnızca ağ geçidi böyle kurulmuşsa kullanın,
   - "sertifika + EAP" yalnızca Let's Encrypt sertifikası kabul eder: sertifika, yardımcının içine gömülü ISRG Root X1 ya da X2'ye zincirlenmeli (sistem anahtar zinciri ve başka sertifika makamları kullanılmaz) ve konusu birebir `CN=<sunucu adı>` olmalı (`CN=*.example.com` gibi joker ad eşleşmez). Ağ geçidi IKE kimliği olarak da bu konuyu (DN) göndermeli; FortiGate yerel kimliği (`localid`) boş bırakıldığında (varsayılan) böyle yapar. FortiGate kimlik olarak alan adı gönderiyorsa (`localid` ayarlıysa) bağlantı kurulmaz. Profildeki sunucu IP değil, bu alan adı olmalı; kullanıcı adı ya da yerel kimlik sunucu adıyla aynı olamaz. İptal (CRL/OCSP) denetimi yapılmaz,
   - FortiClient'ın kendi IPsec bağlantısı aynı anda açıksa ikisi de UDP 500 ve 4500'ü ister ve bağlantı kurulamaz. Önce FortiClient'taki bağlantıyı kesin,
-  - ağ geçidinin gönderdiği DNS sunucuları uygulanmaz (diğer motorlarda olduğu gibi),
+  - ağ geçidinin gönderdiği DNS sunucuları uygulanmaz (diğer motorlarda olduğu gibi). 0.8.0'dan itibaren bunları profilde ayarlayabilirsiniz, bkz. [Tünel DNS'i](#tünel-dnsi),
   - ağ geçidine yalnızca IPv4 üzerinden bağlanılır,
   - ön paylaşımlı anahtarla ağ geçidi kendini bağlandığınız adresle tanıtmalı. NAT arkasındaki ya da kendi yerel kimliği ayarlı bir FortiGate henüz desteklenmiyor. "Sertifika + EAP"ta ağ geçidi kendini bunun yerine sertifikasının konusuyla (`CN=<sunucu adı>`) tanıtır,
   - bir ağ geçidine aynı anda tek IPsec bağlantısı açılabilir. Ayrıca sunucu adı bu profilin kullanıcı adına ya da yerel kimliğine eşit olan başka bir IPsec profili açıkken (ya da tersi) profil bağlanmaz,
   - IKEv2'de FortiGate split ağlarını strongSwan'ın okumadığı bir biçimde gönderir. Ağ geçidinde phase 2'nin yerel seçicisi bu ağlara ayarlanmazsa (`phase2-interface` içinde `set src-subnet …`) ya da ağlar profilde **Tünelden geçecek ağlar** alanına yazılmazsa tünel tam tünel olur (IKEv1'de bu alana yalnızca bir ağ yazılabilir).
 - SAML / SSO ile giriş henüz desteklenmiyor. Parola ve tek bir koddan fazlasını isteyen OpenConnect girişleri de desteklenmiyor.
 - `wg-quick`, WireGuard yapılandırmasındaki `DNS =` satırını bütün ağ servislerine uygular. Başka tüneller de açık olacaksa bu satırı kaldırın.
-- **Otomatik güncelleme 0.7.0 ile başlıyor.** 0.7.0, güncelleyiciyi içeren ilk yayımlanmış sürüm; ondan önceki sürümler bir kez elle güncellenmeli. Root yardımcısını değiştirmeyen bir güncelleme (ör. 0.7.1) yönetici parolası istemez; değiştiren bir güncellemeden sonra profil penceresinde yeniden **Güncelle** görünür.
+- **Otomatik güncelleme 0.7.0 ile başlıyor.** 0.7.0, güncelleyiciyi içeren ilk yayımlanmış sürüm; ondan önceki sürümler bir kez elle güncellenmeli. Yardımcı servisiyle (macOS 13+, 0.8.0'dan itibaren) güncelleme hiç yönetici parolası istemez. `sudo` yolunda (macOS 12) root yardımcısını değiştiren bir güncellemeden sonra profil penceresinde yeniden **Güncelle** görünür ve parola bir kez sorulur.
 - **Aynı anda tek kopya** (0.7.1'de yeni). Uygulamayı yeniden açmak çalışan kopyanın penceresini öne getirir. Çalışan kopya birkaç saniye içinde yanıt vermezse (takılmışsa) kapatılır, yerine yenisi açılır.
+
+### Tünel DNS'i
+
+0.8.0'da yeni. Yalnızca **IPsec** profillerinde ve yalnızca macOS'ta. Windows (NRPT kuralları) ve diğer motorlar [yol haritasında](docs/ROADMAP.md).
+
+Uygulama ağ geçidinin gönderdiği DNS sunucularını uygulamaz (FortiGate IKEv2 kurulumları çoğu zaman hiç göndermez). Bu yüzden şirketin alan adı altındaki adlar her zamanki DNS'inizle çözülür; dış adrese çıkabilir ya da hiç çözülmeyebilir. Tünel DNS'i yalnızca bu adları tünelin içinden şirketin DNS sunucusuna sorar.
+
+- **Alanlar.** Profil penceresinde: **Tünel DNS'i: alan adları** (en çok 8 alan, ör. `corp.example.local`) ve **DNS sunucusu** (bir ya da iki IPv4 adresi, ör. `10.0.0.10`). İkisi birlikte gerekir, ya da hiçbiri. Tek etiketli alanlar (`corp`, `lan`) ve ASCII dışı karakter içeren (IDN) alan adları desteklenmiyor.
+- **Nasıl çalışır?** Tünel açılınca yardımcı her alan için `nameserver` satırları içeren bir `/etc/resolver/<alan>` dosyası yazar. macOS o alanla biten adları bu sunucuya sorar; öteki adlar her zamanki gibi çözülür. Tünel kapanınca dosyalar silinir. Çökme ya da elektrik kesintisinden kalan dosyalar yardımcı servisi bir sonraki başladığında ya da bir IPsec tüneli açılırken veya kapanırken silinir.
+- **Ağ geçidinin adı.** Bir alan profilin kendi ağ geçidi adını kapsayamaz: ağ geçidi `vpn.example.com` ise `example.com` eklenemez, çünkü bağlantı düşünce yeniden bağlanmak için ad yalnızca tünelden ulaşılan bir sunucuya sorulurdu. `corp.example.local` olur.
+- **Sunucu tünelin içinde olmalı.** Bir DNS sunucusu tünelin taşıdığı ağların içinde değilse tünel DNS'i kurulmaz, günlükte uyarı görünür. Tünel açık kalır.
+- **Başka dosyalara dokunulmaz.** Her dosya bir işaret satırıyla başlar (`# multigate-vpn <profil>`). `/etc/resolver` içinde bu profilin işaretini taşımayan bir dosya (sizin, başka bir programın ya da başka bir profilin) değiştirilmez; bunun yerine günlükte uyarı görünür.
+- **Denetlemek.** `scutil --dns` etkin çözücüleri listeler. `dig` ve `nslookup` `/etc/resolver`'ı kullanmaz; `dscacheutil -q host -a name <ad>` ya da `ping` ile deneyin.
 
 ### OpenVPN sınırları
 

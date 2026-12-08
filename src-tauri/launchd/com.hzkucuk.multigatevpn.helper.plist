@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hzkucuk.multigatevpn.helper</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/multigate-helper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>multigate-helper</string>
+		<string>daemon</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.hzkucuk.multigatevpn</string>
+	</array>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>Sockets</key>
+	<dict>
+		<key>Listener</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/var/run/multigate-vpn-helper.sock</string>
+			<key>SockPathGroup</key>
+			<integer>80</integer>
+			<key>SockPathMode</key>
+			<integer>432</integer>
+		</dict>
+	</dict>
+</dict>
+</plist>

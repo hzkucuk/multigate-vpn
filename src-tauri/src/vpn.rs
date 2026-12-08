@@ -10,7 +10,9 @@ use crate::routes;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::Command;
+#[cfg(windows)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,9 +20,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg_attr(windows, allow(dead_code))]
 pub const HELPER: &str = "/usr/local/libexec/multigate-helper";
-#[cfg_attr(windows, allow(dead_code))]
-const SUDO: &str = "/usr/bin/sudo";
 const LOG_LINES: usize = 600;
+
+/// Başlatılmış tünel süreci: stdin, stdout, stderr ve bitişini bekleyen iş.
+type Spawned = (
+    Box<dyn Write + Send>,
+    Box<dyn std::io::Read + Send>,
+    Box<dyn std::io::Read + Send>,
+    Box<dyn FnOnce() + Send>,
+);
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -176,7 +184,7 @@ struct Conn {
     log: VecDeque<String>,
     ever_up: bool,
     /// Yardımcının stdin'i. Bırakılınca yardımcı tüneli indirir.
-    pipe: Option<ChildStdin>,
+    pipe: Option<Box<dyn Write + Send>>,
     /// Profilde yeniden bağlanma açık (ve doğrulama kodu istenmiyor).
     auto_reconnect: bool,
     /// İlk bağlantı kurulamasa da yeniden denenir (açılışta bağlanma).
@@ -869,9 +877,9 @@ impl Manager {
             }
         };
         #[cfg(not(windows))]
-        let (program, args, stdin_text) = {
+        let (args, stdin_text) = {
             let otp = otp.filter(|o| !o.is_empty());
-            let mut args: Vec<String> = vec!["-n".into(), HELPER.into()];
+            let mut args: Vec<String> = Vec::new();
             let stdin_text = match p.kind {
                 Kind::Fortinet => {
                     args.extend(["connect".into(), p.id.clone()]);
@@ -949,6 +957,12 @@ impl Manager {
                     for n in &p.split_nets {
                         args.extend(["--net".into(), n.clone()]);
                     }
+                    for d in &p.dns_domains {
+                        args.extend(["--dns-domain".into(), d.clone()]);
+                    }
+                    for sv in &p.dns_servers {
+                        args.extend(["--dns-server".into(), sv.clone()]);
+                    }
                     format!("{password}\n{psk}\n")
                 }
                 Kind::Openvpn => {
@@ -977,49 +991,62 @@ impl Manager {
                 }
             };
 
-            (std::ffi::OsString::from(SUDO), args, stdin_text)
+            (args, stdin_text)
         };
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         #[cfg(windows)]
-        {
+        let spawned = {
+            let mut cmd = Command::new(&program);
+            cmd.args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             // Alt süreç için konsol penceresi açılmasın (CREATE_NO_WINDOW).
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
-        }
-        let spawned = cmd.spawn();
-        let mut child = match spawned {
-            Ok(c) => c,
+            cmd.spawn().map(|mut child| -> Spawned {
+                let stdin: Box<dyn Write + Send> = Box::new(child.stdin.take().expect("stdin"));
+                let stdout: Box<dyn std::io::Read + Send> =
+                    Box::new(child.stdout.take().expect("stdout"));
+                let stderr: Box<dyn std::io::Read + Send> =
+                    Box::new(child.stderr.take().expect("stderr"));
+                let wait: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    let _ = child.wait();
+                });
+                (stdin, stdout, stderr, wait)
+            })
+        };
+        // macOS: yardımcı, servis ya da sudo yoluyla (bkz. helper.rs).
+        #[cfg(not(windows))]
+        let spawned = crate::helper::spawn(&args).map(|p| -> Spawned {
+            let (stdin, stdout, stderr, wait) = p.into_parts();
+            (
+                Box::new(stdin),
+                Box::new(stdout),
+                Box::new(stderr),
+                Box::new(move || {
+                    let _ = wait();
+                }),
+            )
+        });
+        let (mut stdin, out, err, wait) = match spawned {
+            Ok(s) => s,
             Err(e) => {
                 self.fail(&p.id, format!("Başlatılamadı: {e}"));
                 return Err(e.to_string());
             }
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_text.as_bytes());
-            let _ = stdin.flush();
-            if let Some(c) = self.conns.lock().unwrap().get_mut(&p.id) {
-                c.pipe = Some(stdin);
-            }
+        let _ = stdin.write_all(stdin_text.as_bytes());
+        let _ = stdin.flush();
+        if let Some(c) = self.conns.lock().unwrap().get_mut(&p.id) {
+            c.pipe = Some(stdin);
         }
 
         let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
+        for stream in [out, err] {
             let (me, id) = (self.clone(), p.id.clone());
             readers.push(thread::spawn(move || {
-                for l in BufReader::new(out).lines().map_while(Result::ok) {
-                    me.handle_line(&id, &l);
-                }
-            }));
-        }
-        if let Some(err) = child.stderr.take() {
-            let (me, id) = (self.clone(), p.id.clone());
-            readers.push(thread::spawn(move || {
-                for l in BufReader::new(err).lines().map_while(Result::ok) {
+                for l in BufReader::new(stream).lines().map_while(Result::ok) {
                     me.handle_line(&id, &l);
                 }
             }));
@@ -1027,7 +1054,7 @@ impl Manager {
 
         let (me, id) = (self.clone(), p.id.clone());
         thread::spawn(move || {
-            let _ = child.wait();
+            wait();
             for r in readers {
                 let _ = r.join();
             }
@@ -1227,14 +1254,10 @@ impl Manager {
     /// Yardımcıya göre şu an açık olan tüneller: kimlik -> (wg ise arayüz).
     #[cfg(not(windows))]
     fn helper_status() -> Option<HashMap<String, Option<String>>> {
-        let out = Command::new(SUDO)
-            .args(["-n", HELPER, "status"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let (ok, text) = crate::helper::output(&["status".into()]).ok()?;
+        if !ok {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
         Some(
             text.lines()
                 .filter_map(|l| {
@@ -1462,9 +1485,7 @@ fn stop_tunnel(id: &str) {
         crate::ovpn_win::stop(id);
     }
     #[cfg(not(windows))]
-    let _ = Command::new(SUDO)
-        .args(["-n", HELPER, "disconnect", id])
-        .output();
+    let _ = crate::helper::output(&["disconnect".into(), id.to_string()]);
 }
 
 /// Günlük dosyalarının klasörü: macOS'ta `~/Library/Logs/MultiGate VPN/`,

@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod badge;
+#[cfg(target_os = "macos")]
+mod helper;
 mod instance;
 /// OpenVPN yapılandırma süzgeci: root yardımcısıyla aynı dosya, kaydederken
 /// kullanıcıya aynı hatayı erken göstermek için.
@@ -11,6 +13,8 @@ mod ovpn_win;
 mod profiles;
 mod ras;
 mod routes;
+#[cfg(target_os = "macos")]
+mod service;
 mod update;
 mod vpn;
 
@@ -308,9 +312,39 @@ fn helper_state() -> &'static str {
     "ok"
 }
 
-/// Kurulu yardımcının durumu: "ok" | "missing" | "outdated".
+/// Yardımcının durumu. Servis yolu (macOS 13+): "ok" | "service-off" |
+/// "service-approval" | "service-broken" | "not-in-applications".
+/// sudo yolu: "ok" | "missing" | "outdated".
 #[cfg(not(windows))]
 fn helper_state() -> &'static str {
+    if helper::mode() == helper::Mode::Service {
+        return service_state();
+    }
+    legacy_helper_state()
+}
+
+#[cfg(not(windows))]
+fn service_state() -> &'static str {
+    match service::status() {
+        service::Status::Enabled => {
+            // Kayıtlı ve izinli; launchd servisi gerçekten başlatabiliyor mu?
+            match helper::output(&["version".into()]) {
+                Ok((true, v)) if v.trim() == env!("HELPER_VERSION") => "ok",
+                // Eski sürüm hâlâ çalışıyor (güncellemeden hemen sonra): boşta
+                // kalınca çıkar, launchd yenisini başlatır.
+                Ok((true, _)) => "ok",
+                _ => "service-broken",
+            }
+        }
+        service::Status::RequiresApproval => "service-approval",
+        _ if !service::in_applications() => "not-in-applications",
+        _ => "service-off",
+    }
+}
+
+/// sudo ile kurulan yardımcının durumu: "ok" | "missing" | "outdated".
+#[cfg(not(windows))]
+fn legacy_helper_state() -> &'static str {
     match Command::new("/usr/bin/sudo")
         .args(["-n", vpn::HELPER, "version"])
         .output()
@@ -568,14 +602,37 @@ async fn install_helper(_handle: AppHandle) -> Result<(), String> {
 
 /// Yardımcıyı /usr/local/libexec'e kopyalar ve tek bir sudoers kuralı ekler.
 /// macOS yönetici parolasını bir kez sorar.
+/// Servis yolunda: kaydet ya da onar. sudo yolunda: 0.7.x'teki kurulum.
 #[cfg(not(windows))]
 #[tauri::command]
-async fn install_helper(handle: AppHandle) -> Result<(), String> {
-    let mut src = handle
-        .path()
-        .resource_dir()
+async fn install_helper(_handle: AppHandle) -> Result<(), String> {
+    if helper::mode() == helper::Mode::Service {
+        let st = if service_state() == "service-broken" {
+            service::repair()?
+        } else {
+            service::register()?
+        };
+        if st == service::Status::RequiresApproval {
+            service::open_settings();
+        }
+        return Ok(());
+    }
+    install_legacy_helper()
+}
+
+/// Sistem Ayarları → Giriş Öğeleri (yardımcıya izin vermek için).
+#[tauri::command]
+fn open_helper_settings() {
+    #[cfg(target_os = "macos")]
+    service::open_settings();
+}
+
+#[cfg(not(windows))]
+fn install_legacy_helper() -> Result<(), String> {
+    // Pakette uygulamanın yanında: Contents/MacOS/multigate-helper.
+    let mut src = std::env::current_exe()
         .map_err(|e| e.to_string())?
-        .join("multigate-helper");
+        .with_file_name("multigate-helper");
     // Geliştirme sırasında (cargo tauri dev) paket yok; yalnızca debug
     // derlemede çalışma dizinindeki yardımcıya düş.
     if cfg!(debug_assertions) && !src.is_file() {
@@ -652,6 +709,21 @@ async fn check_update(handle: AppHandle) -> Result<Option<update::UpdateInfo>, S
     let found = update::check(&handle).await?;
     rebuild_tray(&handle);
     Ok(found)
+}
+
+/// Pencerede gösterilen sürümler: uygulama ve (macOS'ta) kurulu yardımcı.
+#[tauri::command]
+async fn about() -> (String, Option<String>) {
+    let app = env!("CARGO_PKG_VERSION").to_string();
+    #[cfg(not(windows))]
+    let helper = helper::output(&["version".into()])
+        .ok()
+        .filter(|(ok, _)| *ok)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v.len() <= 32);
+    #[cfg(windows)]
+    let helper = None;
+    (app, helper)
 }
 
 /// Arka plandaki denetimin bulduğu güncelleme (ağa çıkmaz).
@@ -759,15 +831,22 @@ fn rebuild_tray(handle: &AppHandle) {
             true,
             Some("CmdOrCtrl+,"),
         )?)?;
-        if let Some(u) = update::pending() {
-            menu.append(&PredefinedMenuItem::separator(handle)?)?;
-            menu.append(&MenuItem::with_id(
+        menu.append(&PredefinedMenuItem::separator(handle)?)?;
+        match update::pending() {
+            Some(u) => menu.append(&MenuItem::with_id(
                 handle,
                 "update",
                 format!("Güncelleme var: {}…", u.version),
                 true,
                 None::<&str>,
-            )?)?;
+            )?)?,
+            None => menu.append(&MenuItem::with_id(
+                handle,
+                "check-update",
+                "Güncellemeleri denetle",
+                true,
+                None::<&str>,
+            )?)?,
         }
         menu.append(&PredefinedMenuItem::separator(handle)?)?;
         menu.append(&MenuItem::with_id(
@@ -826,6 +905,20 @@ fn on_menu(handle: &AppHandle, id: &str) {
             if let Some(info) = update::pending() {
                 let _ = handle.emit("update-available", info);
             }
+        }
+        // Elle denetim: sonuç pencerede gösterilir (bulundu, güncel ya da hata).
+        "check-update" => {
+            show_window(handle, None);
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let result = update::check(&h).await;
+                rebuild_tray(&h);
+                let _ = match result {
+                    Ok(Some(info)) => h.emit("update-available", info),
+                    Ok(None) => h.emit("update-none", env!("CARGO_PKG_VERSION")),
+                    Err(e) => h.emit("update-error", e),
+                };
+            });
         }
         "disconnect-all" => {
             for id in app.mgr.active_ids() {
@@ -986,6 +1079,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             check_update,
             pending_update,
+            about,
+            open_helper_settings,
             install_update,
             list_profiles,
             save_profile,

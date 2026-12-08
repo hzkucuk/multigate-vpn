@@ -71,9 +71,17 @@ fi
 out=target/universal-apple-darwin/release/bundle
 app="$out/macos/MultiGate VPN.app"
 helper_sum=$(/sbin/sha256 -q target/release/multigate-helper)
-[ "$(/sbin/sha256 -q "$app/Contents/Resources/multigate-helper")" = "$helper_sum" ] \
+[ "$(/sbin/sha256 -q "$app/Contents/MacOS/multigate-helper")" = "$helper_sum" ] \
   || { echo "bundled helper differs from the signed one" >&2; exit 1; }
 codesign --verify --deep --strict "$app"
+# The root service accepts only a hardened, undebuggable app: check that the
+# release is one, and that no local test build of the helper slipped in.
+codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' \
+  || { echo "app is not signed with the hardened runtime" >&2; exit 1; }
+[ -z "$(codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -o '<key>[^<]*</key>')" ] \
+  || { echo "app has entitlements; the helper service would refuse it" >&2; exit 1; }
+! grep -q mgdevtest "$app/Contents/MacOS/multigate-helper" \
+  || { echo "bundled helper is a devtest build" >&2; exit 1; }
 
 # The DMG is made here with hdiutil, not by the bundler: its Finder script
 # can hang and leave a half-built image mounted, from which the app could be

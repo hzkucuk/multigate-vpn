@@ -18,6 +18,7 @@
       <button id="btn-new" class="ghost">+ Yeni profil</button>
       <button id="btn-import" class="ghost">FortiClient'tan aktar</button>
       <a href="guide.html" class="ghost guide-link">FortiGate kurulum rehberi</a>
+      <div id="version" class="version muted"></div>
     </div>
   </aside>
 
@@ -137,6 +138,15 @@
             <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="203.0.113.0/24"></textarea>
             <span class="hint">Her satıra bir ağ (IKEv1'de yalnızca bir tane). Ağ geçidi bütün trafiği tünele almak isterse (tam tünel) buraya şirket ağlarını yaz; yalnızca bunlar tünelden geçer.</span>
           </label>
+          <div class="row" data-kinds="ipsec" data-nowin>
+            <label class="grow"><span>Tünel DNS'i: alan adları <span class="muted">(isteğe bağlı)</span></span>
+              <textarea name="dns_domains" rows="2" class="mono" spellcheck="false" placeholder="corp.example.com&#10;sirket.local"></textarea>
+            </label>
+            <label class="grow"><span>DNS sunucusu</span>
+              <textarea name="dns_servers" rows="2" class="mono" spellcheck="false" placeholder="10.0.0.10"></textarea>
+            </label>
+          </div>
+          <span class="hint" data-kinds="ipsec" data-nowin>Tünel açıkken bu alanlarla biten adlar (ör. intranet.corp.example.com) şirketin iç DNS sunucusuna, tünelin içinden sorulur; öteki adlar her zamanki gibi çözülür. Tünel kapanınca ayar kalkar. Ağ geçidinin kendi adını kapsayan bir alan yazılamaz.</span>
           <label data-kinds="wireguard">WireGuard yapılandırması
             <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.example.com:51820"></textarea>
             <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>

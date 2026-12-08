@@ -477,6 +477,7 @@ fn reap_orphans(v: &mut Vici, except: &str) {
         }
     }
     reap_excl(except);
+    crate::dns::reap(except);
 }
 
 /// Sertifika kipinde sunucu adı: noktalı etiketler, sonda nokta yok, son
@@ -647,6 +648,8 @@ pub struct Opts {
     /// (gömülü Let's Encrypt köklerine zincirlenmeli, adı sunucu adı olmalı);
     /// kullanıcı EAP-MSCHAPv2 ile. PSK yok.
     pub gw_cert: bool,
+    /// Tünel DNS'i (bkz. dns.rs): tünel açıkken bu alanlar bu sunuculara sorulur.
+    pub dns: crate::dns::TunnelDns,
 }
 
 /// Ağ geçidi sertifikası için güven kökleri: ISRG Root X1 (RSA) ve X2
@@ -698,7 +701,7 @@ fn net_overlaps(a: u32, ap: u8, b: u32, bp: u8) -> bool {
 }
 
 /// Ağ geçidinin kendi adresini kapsayan bir ağ, IKE/ESP trafiğini tünele çekerdi.
-fn covers(nets: &[String], ip: &str) -> Option<String> {
+pub(crate) fn covers(nets: &[String], ip: &str) -> Option<String> {
     let ip = u32::from(ip.parse::<Ipv4Addr>().ok()?);
     nets.iter()
         .find(|n| {
@@ -720,6 +723,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
     let mut psk_only = false;
     let mut gw_cert = false;
     let mut nets: Vec<String> = Vec::new();
+    let (mut dns_servers, mut dns_domains) = (Vec::new(), Vec::new());
     for (flag, val) in parse_flags(args)? {
         match flag.as_str() {
             // IPsec'te port yok: ana makine adı ya da IPv4.
@@ -742,6 +746,9 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
                     nets.push(n);
                 }
             }
+            // Biçim ve sınırlar aşağıda dns::parse ile denetlenir.
+            "--dns-server" if dns_servers.len() <= crate::dns::MAX_SERVERS => dns_servers.push(val),
+            "--dns-domain" if dns_domains.len() <= crate::dns::MAX_DOMAINS => dns_domains.push(val),
             _ => return Err(format!("geçersiz seçenek ya da değer: {flag}")),
         }
     }
@@ -779,8 +786,10 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
             return Err("kullanıcı adı ya da yerel kimlik sunucu adıyla aynı olamaz".into());
         }
     }
+    let server = server.ok_or("--server eksik")?;
+    let dns = crate::dns::parse(&dns_servers, &dns_domains, &server)?;
     Ok(Opts {
-        server: server.ok_or("--server eksik")?,
+        server,
         user,
         ike,
         dh,
@@ -789,6 +798,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
         local_id,
         nets,
         gw_cert,
+        dns,
     })
 }
 
@@ -2241,6 +2251,11 @@ pub fn up(args: &[String]) -> R<u8> {
             .unwrap_or("-")
     );
 
+    // Tünel DNS'i: rotalar kurulduktan sonra, sunucu tünelin ağlarındaysa.
+    for note in crate::dns::install(&id, &o.dns, &remote_ts(&id)) {
+        say!("MULTIGATE-INFO: {note}");
+    }
+
     // Bekçi: uygulama kapanırsa indir; SA karşı taraftan düşerse ya da
     // rotalar onarılamazsa çık.
     let mut checked = Instant::now();
@@ -2282,6 +2297,7 @@ pub fn up(args: &[String]) -> R<u8> {
             }
         }
     };
+    crate::dns::remove(&id);
     if let Some(r) = &routes {
         r.remove();
     }

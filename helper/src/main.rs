@@ -55,6 +55,8 @@ macro_rules! say_err {
     }};
 }
 
+mod daemon;
+mod dns;
 mod ipsec;
 mod ovpn;
 
@@ -75,6 +77,18 @@ const TUNNEL_PROCS: [&str; 3] = ["openfortivpn", "openconnect", "openvpn"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("daemon") {
+        return match daemon::run() {
+            Ok(code) => ExitCode::from(code),
+            Err(_) => ExitCode::from(2),
+        };
+    }
+    ExitCode::from(dispatch(&args))
+}
+
+/// Komut dağıtıcısı: sudo ile doğrudan çalıştırılınca da, servisin
+/// çatalladığı çocukta da (stdin/stdout/stderr uygulamanın boruları) aynı.
+fn dispatch(args: &[String]) -> u8 {
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("version") => {
@@ -89,16 +103,16 @@ fn main() -> ExitCode {
         Some("ipsec-up") => with_input_deadline(|| ipsec::up(rest)),
         Some("disconnect") => disconnect(rest),
         _ => Err(
-            "kullanım: multigate-helper version|status|connect|oc-connect|ovpn-up|wg-up|ipsec-up|disconnect"
+            "kullanım: multigate-helper version|status|connect|oc-connect|ovpn-up|wg-up|ipsec-up|disconnect|daemon"
                 .into(),
         ),
     };
     match result {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) => code,
         Err(e) => {
             // Hata metni charon'dan (karşı taraftan) gelebilir: tek satır kalsın.
             say_err!("MULTIGATE-ERROR: {}", e.replace(['\r', '\n'], " "));
-            ExitCode::from(2)
+            2
         }
     }
 }
@@ -386,6 +400,64 @@ fn find_in(dirs: &[&str], name: &str) -> R<PathBuf> {
         .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
         .ok_or_else(|| format!("{name} bulunamadı (Homebrew ile kur)"))
+}
+
+/// 0.7.x'in sudo ile kurulan yardımcısı ve sudoers kuralı.
+#[cfg_attr(feature = "devtest", allow(dead_code))]
+const LEGACY_HELPER: &str = "/usr/local/libexec/multigate-helper";
+#[cfg_attr(feature = "devtest", allow(dead_code))]
+const LEGACY_SUDOERS: &str = "/etc/sudoers.d/multigate-vpn";
+
+/// Uygulamanın 0.7.x'te yazdığı sudoers kuralının birebir biçimi mi?
+/// `<kullanıcı> ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper`
+#[cfg_attr(feature = "devtest", allow(dead_code))]
+fn is_our_sudoers(text: &str) -> bool {
+    let Some(line) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let Some(user) = line.strip_suffix(&format!(" ALL=(root) NOPASSWD: {LEGACY_HELPER}")) else {
+        return false;
+    };
+    !user.is_empty()
+        && user.len() <= 64
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// Root'a ait, bağlantı olmayan düzenli bir dosya mı? (lstat)
+#[cfg_attr(feature = "devtest", allow(dead_code))]
+fn root_regular_file(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.uid() == 0)
+}
+
+/// Servis ilk kez çalışınca sudo ile kurulmuş eski yardımcıyı kaldırır.
+/// sudoers dosyası yalnız uygulamanın yazdığı biçimle birebir aynıysa,
+/// yardımcı yalnız root'a ait düzenli bir dosyaysa silinir.
+#[cfg_attr(feature = "devtest", allow(dead_code))]
+pub(crate) fn migrate_legacy(log: fn(&str)) {
+    if root_regular_file(LEGACY_SUDOERS) {
+        match fs::read_to_string(LEGACY_SUDOERS) {
+            Ok(t) if is_our_sudoers(&t) => match fs::remove_file(LEGACY_SUDOERS) {
+                Ok(()) => log("eski sudoers kuralı kaldırıldı"),
+                Err(e) => log(&format!("eski sudoers kuralı kaldırılamadı: {e}")),
+            },
+            _ => log("eski sudoers dosyası beklenen biçimde değil, dokunulmadı"),
+        }
+    }
+    // Dizin de root'un olmalı ve bağlantı olmamalı: kullanıcıya ait bir
+    // /usr/local/libexec (Intel Homebrew) başka bir yere yönlendirilebilirdi.
+    let dir_ok = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata("/usr/local/libexec").is_ok_and(|m| m.is_dir() && m.uid() == 0)
+    };
+    if dir_ok && root_regular_file(LEGACY_HELPER) && !Path::new(LEGACY_SUDOERS).exists() {
+        match fs::remove_file(LEGACY_HELPER) {
+            Ok(()) => log("eski yardımcı kaldırıldı"),
+            Err(e) => log(&format!("eski yardımcı kaldırılamadı: {e}")),
+        }
+    }
 }
 
 fn run_dir() -> R<PathBuf> {
@@ -1566,6 +1638,30 @@ mod tests {
     use super::*;
 
     const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.0.2.1          UGScg                 en0\ndefault            link#32            UCSIg                ppp0\n10.0.0.2/32        link#32            USc                  ppp0\n10.20/16           link#33            USc                  ppp1\n0/1                169.254.2.1        UGSc                 ppp1\n192.168.50         link#32            USc                  ppp0\n169.254.2.1        10.212.134.200     UH                   ppp0\n172.16.0/24        link#40            UCS                  utun4\n";
+
+    #[test]
+    fn only_our_sudoers_rule_is_removed() {
+        assert!(is_our_sudoers(
+            "alice ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper\n"
+        ));
+        assert!(is_our_sudoers(
+            "first.last-2 ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper\n"
+        ));
+        // Elle değiştirilmiş ya da başka kurallar içeren dosyaya dokunulmaz.
+        assert!(!is_our_sudoers(
+            "alice ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper"
+        ));
+        assert!(!is_our_sudoers(
+            "alice ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper\nbob ALL=(ALL) ALL\n"
+        ));
+        assert!(!is_our_sudoers("alice ALL=(ALL) NOPASSWD: ALL\n"));
+        assert!(!is_our_sudoers(
+            " ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper\n"
+        ));
+        assert!(!is_our_sudoers(
+            "a b ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper\n"
+        ));
+    }
 
     #[test]
     fn ppp_routes_are_parsed() {

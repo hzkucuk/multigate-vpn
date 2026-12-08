@@ -2,15 +2,22 @@
 
 ## Near term
 - [ ] Field testing: Fortinet IPsec with IKEv2 PSK + EAP, OpenConnect and WireGuard (0.2) and OpenVPN (0.6.0 on macOS, 0.7.0 on Windows) have not been tried against real gateways yet. On Windows, OpenVPN has only been tried against a test server in a virtual machine. Reports are welcome.
-- [ ] Signed and notarized `.dmg` release, and a Homebrew cask
-- [ ] Privileged helper through `SMAppService` instead of a sudoers rule
+- [x] Signed and notarized `.dmg` release (0.7.0)
+- [ ] Homebrew cask
+- [x] Privileged helper through `SMAppService` instead of a sudoers rule (0.8.0, macOS 13+; see the [design note](design/0.8.0-privileged-daemon.md))
+- [ ] Helper service: per-user scoping. Today every administrator account can use the service, and `status` and `disconnect` see every user's tunnels. Record the caller's uid with each tunnel and limit both commands to it.
+- [ ] Helper service: field test on macOS 13 and 14 and on an Intel Mac (the tests so far ran on macOS 27.2, Apple Silicon), and an update from 0.8.0 to a later version through the updater
+- [ ] 0.9.0: drop the `sudo` path and require macOS 13. First check that the updater does not offer 0.9.0 to macOS 12.
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
-- [ ] Per-profile options: DNS servers and search domains, extra routes, a custom `pppd` interface name
+- [ ] Per-profile options: extra routes, a custom `pppd` interface name (DNS servers and domains: done for IPsec on macOS in 0.8.0, see below)
 - [ ] Launch at login, and auto-reconnect
 - [ ] OpenConnect: multi-step logins and SAML (`--external-browser`)
 - [ ] WireGuard: show the latest handshake, and import QR codes
 - [ ] Fortinet IPsec: FortiToken / OTP, client certificates, and gateways that identify themselves with a domain name (FortiGate `localid` set) in certificate + EAP mode
-- [ ] Per-tunnel DNS (scoped resolvers) instead of `wg-quick`'s global DNS, also used for the DNS servers IPsec gateways send
+- [x] Tunnel DNS (split DNS through `/etc/resolver`) for IPsec profiles on macOS (0.8.0)
+- [ ] Tunnel DNS for OpenVPN, WireGuard (instead of `wg-quick`'s global DNS) and OpenConnect on macOS
+- [ ] Tunnel DNS on Windows, through NRPT rules
+- [ ] Apply the DNS servers and domains that gateways send, through the same mechanism
 
 ## More VPN protocols
 The connection manager will become a pluggable backend (see [ARCHITECTURE.md](ARCHITECTURE.md#adding-another-engine)).

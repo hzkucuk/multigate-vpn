@@ -41,9 +41,10 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **FortiToken / OTP support** for SSL VPN and OpenConnect profiles. Turn it on per profile and the app asks for the code before connecting. IPsec profiles do not support it yet.
 - **WireGuard configs stay safe.** Paste a config or open a `.conf` file. It is stored in the Keychain, and `PreUp`/`PostUp`-style hooks, which would run shell commands as root, are refused.
 - **OpenVPN profiles** (macOS since 0.6.0, Windows new in 0.7.0; not yet tested against a production server). Paste a `.ovpn` config or open the file. It is stored in the Keychain and checked against an allow-list of client options: options that run scripts, load plugins or read files are refused, and certificates and keys must be inline (`<ca>…</ca>`). The app asks for a username and password only if the config contains `auth-user-pass`. The server certificate is checked by OpenVPN against the config's own `<ca>` (or `peer-fingerprint`), not through the trust-on-first-use prompt. See [OpenVPN limits](#openvpn-limits) below.
+- **Tunnel DNS (split DNS) for IPsec profiles** (new in 0.8.0, macOS only). List the company's internal domains (for example `corp.example.local`) and its DNS server (for example `10.0.0.10`) in the profile. While the tunnel is up, only names under those domains are sent to that server through the tunnel; every other name resolves as usual. See [Tunnel DNS](#tunnel-dns).
 - **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks. The log is also written to `~/Library/Logs/MultiGate VPN/<profile>.log` (kept to about 1 MiB plus one older file), together with route-analysis results and warnings.
 - **No orphaned tunnels.** However the app ends (Quit, a crash, Force Quit, logging out), its tunnels go down with it.
-- **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it.
+- **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it. From 0.8.0 the menu also has **Güncellemeleri denetle** (Check for updates), and the bottom of the profile window's sidebar shows the app's version and the running helper's version (`Sürüm 0.8.0 · yardımcı 0.8.0`).
 
 ## How it works
 
@@ -59,11 +60,13 @@ MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**.
  menu bar / window (Tauri, HTML)
             │
    multigate-vpn (Rust)  ── Keychain, profiles, route analysis
-            │ sudo (one rule, one binary)
-   multigate-helper (Rust, root)  ── validates every argument
+            │ launchd service socket (macOS 13+), or sudo (macOS 12, development builds)
+   multigate-helper (Rust, root, inside the app bundle)  ── validates every argument
             │
    openfortivpn / openconnect / wg-quick / charon / openvpn  ──  ppp0, utun4, utun5 …  ──  gateway A, B, C …
 ```
+
+From 0.8.0 the root helper ships inside the app (`Contents/MacOS/multigate-helper`). On macOS 13 and later, release builds register it as a launchd service through `SMAppService`: launchd starts it when the app connects to its socket, it checks that the caller is the signed MultiGate VPN app, and it exits after 30 idle seconds. It is updated together with the app. On macOS 12, and in development builds, the app uses the 0.7.x path instead: a copy in `/usr/local/libexec` and one `sudoers` rule.
 
 All IPsec profiles share one `charon` process, because only one process can listen on UDP 500 and 4500. The helper starts it for the first IPsec connection and stops it when the last one closes.
 
@@ -75,7 +78,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 
 | Platform | Status |
 |---|---|
-| macOS 12+ (Apple Silicon, Intel) | ✅ Available |
+| macOS 12+ (Apple Silicon, Intel) | ✅ Available. On macOS 12 the helper is installed with `sudo` as in 0.7.x; 0.9.0 is planned to require macOS 13. |
 | Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard already run there, so most of the work is packaging. |
 | Windows | 🧪 Preview since 0.7.0. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Preview installers (x64 and ARM64) are on the Releases page; they are not code-signed, so SmartScreen warns. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
@@ -106,18 +109,32 @@ cargo install tauri-cli --version "^2"
 git clone https://github.com/hzkucuk/multigate-vpn.git
 cd multigate-vpn
 cargo build --release -p multigate-helper   # the root helper is bundled into the app
-cd src-tauri && cargo tauri build
-open ../target/release/bundle/macos/"MultiGate VPN.app"
+cd src-tauri && cargo tauri build --debug
+open ../target/debug/bundle/macos/"MultiGate VPN.app"
 ```
+
+Build with `--debug` when you build from source. The helper service accepts only the app signed with the project's Developer ID, so a release build that you compile and sign yourself cannot use it on macOS 13 and later. A debug build always uses the `sudo` path (see [First run](#first-run)). If you maintain a fork with your own Developer ID, change the identifier and team in `helper/src/daemon.rs`.
 
 Move the app to `/Applications` if you want to keep it.
 
 ## First run
 
-1. Click the shield icon in the menu bar and choose **Manage profiles…**.
-2. Click **Install helper**. macOS asks for your administrator password **once**. This installs a small root helper and a single `sudoers` rule. [Here is exactly what it does.](docs/SECURITY.md)
-3. Enter each profile's password and click **Save**. IPsec profiles also need the pre-shared key, except "certificate + EAP" profiles, which have none. OpenVPN profiles need the `.ovpn` config, and a username and password only if the config contains `auth-user-pass`.
-4. Connect. On the first SSL VPN or OpenConnect connection to a gateway you are shown its certificate digest. Check it, then trust it.
+1. Move the app to `/Applications` and open it from there. Opening it from the disk image or another folder is not enough for the helper service.
+2. Click the shield icon in the menu bar and choose **Manage profiles…**.
+3. Set up the helper. The window shows what is needed:
+   - **macOS 13 and later (release builds):** click **Yardımcıyı etkinleştir** (Enable helper). macOS may then ask you to allow it: open **System Settings › General › Login Items & Extensions** (on macOS 13 and 14: **Login Items**) and turn on **MultiGate VPN** under **Allow in the Background**. The **Sistem Ayarları'nı aç** button opens that page. No password is asked and no `sudoers` rule is written. Your account must be an administrator.
+   - **macOS 12 and development builds:** click **Yardımcıyı kur** (Install helper). macOS asks for your administrator password **once**. This copies the helper to `/usr/local/libexec` and adds a single `sudoers` rule.
+
+   [Here is exactly what each path does.](docs/SECURITY.md)
+4. Enter each profile's password and click **Save**. IPsec profiles also need the pre-shared key, except "certificate + EAP" profiles, which have none. OpenVPN profiles need the `.ovpn` config, and a username and password only if the config contains `auth-user-pass`.
+5. Connect. On the first SSL VPN or OpenConnect connection to a gateway you are shown its certificate digest. Check it, then trust it.
+
+### The helper service (new in 0.8.0)
+
+- **Upgrading from 0.7.x.** The first time the service runs, it removes the 0.7.x `sudoers` rule (`/etc/sudoers.d/multigate-vpn`), but only if the file is exactly what the app wrote, and then the old helper (`/usr/local/libexec/multigate-helper`). No password is needed. Files from 0.1.0 (`fortimenu`) are not touched.
+- **Updates.** The helper is part of the app, so an update replaces both. macOS keeps your approval, and there is no separate **Update** step or password prompt for the helper.
+- **Onar (Repair).** If the service is registered but does not answer, for example because the approval was turned off in System Settings or the helper inside the app was modified, the window shows **Onar**. It unregisters and registers the service again. If macOS withdrew the approval, allow it again in System Settings first.
+- **One user per Mac, for now.** Every administrator account on the Mac can use the service, and the service does not yet keep tunnels apart by user: one administrator can see and close another's tunnels. MultiGate VPN assumes a Mac with one user. See [SECURITY.md](docs/SECURITY.md).
 
 ## Good to know
 
@@ -130,15 +147,28 @@ Move the app to `/Applications` if you want to keep it.
   - no client certificates. The client signs in with a pre-shared key plus XAuth (IKEv1) or EAP-MSCHAPv2 (IKEv2), with the pre-shared key alone (IKEv2, "PSK only"), or with EAP-MSCHAPv2 against a gateway that proves itself with a certificate (IKEv2, "certificate + EAP", new in 0.4). PSK only means everyone who has the key can connect, with no per-user login; use it only where the gateway is set up that way,
   - "certificate + EAP" accepts only a Let's Encrypt gateway certificate: it must chain to ISRG Root X1 or X2, which are built into the helper (the system keychain and other CAs are not used), and its subject must be exactly `CN=<server name>` (a wildcard such as `CN=*.example.com` does not match). The gateway must also send that subject DN as its IKE identity, which is what FortiGate does when its local ID is left empty (the default); if the FortiGate sends a domain name as its identity (`localid` set), the connection fails. The profile's server must be that domain name, not an IP address, and the username or local ID may not be the same as the server name. Revocation (CRL/OCSP) is not checked,
   - if FortiClient's own IPsec connection is up at the same time, both want UDP 500 and 4500 and the connection fails. Disconnect it in FortiClient first,
-  - DNS servers pushed by the gateway are not applied (the same as the other engines),
+  - DNS servers pushed by the gateway are not applied (the same as the other engines). From 0.8.0 you can set them in the profile instead, see [Tunnel DNS](#tunnel-dns),
   - the gateway is reached over IPv4 only,
   - with a pre-shared key, the gateway must identify itself with the address you connect to. A FortiGate behind NAT, or one with its own local ID set, is not supported yet. With "certificate + EAP" the gateway identifies itself with its certificate's subject (`CN=<server name>`) instead,
   - one IPsec connection per gateway at a time. A profile is also refused while another IPsec profile is up whose server name equals this profile's username or local ID (or the other way round),
   - with IKEv2, FortiGate sends its split-tunnel networks in a way strongSwan does not read, so the tunnel becomes a full tunnel unless either the gateway's phase 2 local selector is set to those networks (`set src-subnet …` in `phase2-interface`) or you list them in the profile under **Networks through the tunnel** (with IKEv1 only one network can be listed there).
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
-- **Automatic updates start with 0.7.0.** 0.7.0 is the first published release with the updater, so versions before it must be updated by hand once. An update that does not change the root helper (such as 0.7.1) does not ask for the administrator password; one that changes it shows **Update** in the profile window again.
+- **Automatic updates start with 0.7.0.** 0.7.0 is the first published release with the updater, so versions before it must be updated by hand once. With the helper service (macOS 13+, from 0.8.0) an update never asks for the administrator password. On the `sudo` path (macOS 12), an update that changes the root helper shows **Güncelle** (Update) in the profile window again and asks for the password once.
 - **One copy at a time** (new in 0.7.1). Opening the app again brings the running copy's window to the front. If the running copy does not answer within a few seconds (it is frozen), it is closed and the new one takes its place.
+
+### Tunnel DNS
+
+New in 0.8.0. Only for **IPsec** profiles, and only on macOS. Windows (NRPT rules) and the other engines are on the [roadmap](docs/ROADMAP.md).
+
+The app does not apply DNS servers that a gateway sends (and FortiGate IKEv2 setups often send none), so names under the company's domain are resolved by your normal DNS. They may resolve to a public address or not at all. Tunnel DNS sends just those names to the company's DNS server, through the tunnel.
+
+- **Fields.** In the profile window: **Tünel DNS'i: alan adları** (up to 8 domains, for example `corp.example.local`) and **DNS sunucusu** (one or two IPv4 addresses, for example `10.0.0.10`). Both are needed, or neither. Single-label domains (`corp`, `lan`) and internationalized (non-ASCII) domain names are not supported.
+- **How it works.** When the tunnel is up, the helper writes one `/etc/resolver/<domain>` file per domain, with `nameserver` lines. macOS then asks that server for names ending in that domain; every other name is resolved as usual. When the tunnel goes down, the files are removed. Files left behind by a crash or a power cut are removed when the helper service next starts, or when an IPsec tunnel starts or stops.
+- **Gateway name.** A domain may not cover the profile's own gateway name: with the gateway `vpn.example.com` you cannot add `example.com`, because reconnecting after a drop would ask a DNS server that is only reachable through the tunnel. `corp.example.local` is fine.
+- **Server inside the tunnel.** If a DNS server is not inside the networks the tunnel carries, tunnel DNS is not set up and the log shows a warning. The tunnel itself stays up.
+- **Other files are left alone.** Each file starts with a marker line (`# multigate-vpn <profile>`). A file in `/etc/resolver` without this profile's marker, written by you, another program or another profile, is not changed; the log shows a warning instead.
+- **Checking.** `scutil --dns` lists the active resolvers. `dig` and `nslookup` do not use `/etc/resolver`, so test with `dscacheutil -q host -a name <name>` or `ping`.
 
 ### OpenVPN limits
 

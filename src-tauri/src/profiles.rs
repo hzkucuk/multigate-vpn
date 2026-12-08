@@ -77,6 +77,12 @@ pub struct Profile {
     /// IPsec: tünelden geçecek ağlar (CIDR). Boşsa ağ geçidinin seçtiği ağlar.
     #[serde(default)]
     pub split_nets: Vec<String>,
+    /// IPsec (macOS): tünel DNS'i. Tünel açıkken bu alanlardaki adlar bu
+    /// sunuculara (tünelin içinde) sorulur; bkz. helper/src/dns.rs.
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub dns_domains: Vec<String>,
     /// Bağlıyken kendiliğinden düşerse yeniden bağlan.
     #[serde(default = "yes")]
     pub auto_reconnect: bool,
@@ -299,6 +305,71 @@ pub fn valid_password(s: &str) -> bool {
 }
 
 /// IPsec split ağı: ana makine bitleri sıfır IPv4 CIDR, önek 1-32.
+/// Tünel DNS alanı: yardımcıdaki kuralın aynısı (helper/src/dns.rs).
+pub fn valid_dns_domain(d: &str) -> bool {
+    if d.is_empty() || d.len() > 253 || d.starts_with('.') || d.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = d.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let last = labels[labels.len() - 1];
+    labels.len() >= 2
+        && labels.iter().all(label_ok)
+        && last.bytes().any(|b| b.is_ascii_lowercase())
+        && last != "arpa"
+}
+
+fn validate_dns(p: &Profile) -> Result<(), String> {
+    if p.dns_servers.is_empty() && p.dns_domains.is_empty() {
+        return Ok(());
+    }
+    if p.dns_servers.is_empty() || p.dns_domains.is_empty() {
+        return Err("Tünel DNS'i için hem alan adı hem DNS sunucusu yaz".into());
+    }
+    if p.dns_servers.len() > 2 {
+        return Err("Tünel DNS'i: en çok 2 sunucu".into());
+    }
+    if p.dns_domains.len() > 8 {
+        return Err("Tünel DNS'i: en çok 8 alan adı".into());
+    }
+    for sv in &p.dns_servers {
+        match sv.parse::<std::net::Ipv4Addr>() {
+            Ok(ip)
+                if !(ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()) => {}
+            _ => {
+                return Err(format!(
+                    "Geçersiz DNS sunucusu: {sv} (IPv4 adresi, ör. 10.0.0.10)"
+                ))
+            }
+        }
+    }
+    let host = p.host.trim_end_matches('.').to_ascii_lowercase();
+    for d in &p.dns_domains {
+        if !valid_dns_domain(d) {
+            return Err(format!(
+                "Geçersiz alan adı: {d} (ör. corp.example.com ya da sirket.local)"
+            ));
+        }
+        if host == *d || host.ends_with(&format!(".{d}")) {
+            return Err(format!(
+                "{d}, ağ geçidinin kendi adını ({}) kapsıyor: tünel düşünce yeniden bağlanılamazdı. Daha dar bir alan yaz",
+                p.host
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn valid_split_net(s: &str) -> bool {
     let Some((a, p)) = s.split_once('/') else {
         return false;
@@ -518,6 +589,8 @@ impl Store {
                     gw_cert: false,
                     ovpn_user_auth: false,
                     split_nets: Vec::new(),
+                    dns_servers: Vec::new(),
+                    dns_domains: Vec::new(),
                     auto_reconnect: true,
                     connect_on_launch: false,
                     remember_password: true,
@@ -572,6 +645,8 @@ impl Store {
                 gw_cert: false,
                 ovpn_user_auth: false,
                 split_nets: Vec::new(),
+                dns_servers: Vec::new(),
+                dns_domains: Vec::new(),
                 auto_reconnect: true,
                 connect_on_launch: false,
                 remember_password: true,
@@ -611,7 +686,29 @@ fn normalize(p: &mut Profile) {
     }
     if p.kind != Kind::Ipsec {
         p.split_nets.clear();
+        p.dns_servers.clear();
+        p.dns_domains.clear();
     }
+    let tidy = |v: &[String], lower: bool| {
+        v.iter()
+            .map(|x| {
+                let x = x.trim().trim_end_matches('.');
+                if lower {
+                    x.to_ascii_lowercase()
+                } else {
+                    x.to_string()
+                }
+            })
+            .filter(|x| !x.is_empty())
+            .fold(Vec::new(), |mut out: Vec<String>, x| {
+                if !out.contains(&x) {
+                    out.push(x);
+                }
+                out
+            })
+    };
+    p.dns_servers = tidy(&p.dns_servers, false);
+    p.dns_domains = tidy(&p.dns_domains, true);
     if p.kind != Kind::Openvpn {
         p.ovpn_user_auth = false;
     }
@@ -824,6 +921,7 @@ pub fn validate(p: &Profile) -> Result<(), String> {
                     "Geçersiz ağ: {bad} (ör. 192.168.10.0/24; ana makine bitleri sıfır olmalı)"
                 ));
             }
+            validate_dns(p)?;
             if !p.local_id.is_empty() && !valid_ident(&p.local_id) {
                 return Err(
                     "Yerel kimlik yalnızca harf, rakam ve . @ _ - içerebilir; IP adresi olamaz"
@@ -1412,6 +1510,50 @@ mod tests {
         let json = r#"[{"id":"a","name":"A","host":"1.2.3.4","port":443,"username":"u","trusted_certs":[],"realm":"","ask_otp":false}]"#;
         let v: Vec<Profile> = serde_json::from_str(json).unwrap();
         assert_eq!(v[0].kind, Kind::Fortinet);
+    }
+
+    #[test]
+    fn tunnel_dns_rules() {
+        let json = r#"[{"id":"d","name":"D","kind":"ipsec","host":"vpn.example.com","username":"ali","ike_version":2,"gw_cert":true}]"#;
+        let mut v: Vec<Profile> = serde_json::from_str(json).unwrap();
+        let p = &mut v[0];
+        assert!(p.dns_servers.is_empty() && p.dns_domains.is_empty());
+        p.dns_domains = vec![
+            " Corp.Example.NET. ".into(),
+            "corp.example.net".into(),
+            "".into(),
+        ];
+        p.dns_servers = vec!["10.0.0.10".into()];
+        normalize(p);
+        assert_eq!(p.dns_domains, vec!["corp.example.net"]);
+        assert!(validate(p).is_ok());
+        // Ağ geçidinin adını kapsayan alan reddedilir.
+        p.dns_domains = vec!["example.com".into()];
+        assert!(validate(p).unwrap_err().contains("ağ geçidinin"));
+        p.dns_domains = vec!["sirket.local".into()];
+        assert!(validate(p).is_ok());
+        // Biri olmadan öbürü olmaz; biçim ve sayı sınırları.
+        p.dns_servers.clear();
+        assert!(validate(p).is_err());
+        p.dns_servers = vec!["10.0.0.300".into()];
+        assert!(validate(p).is_err());
+        p.dns_servers = vec!["127.0.0.1".into()];
+        assert!(validate(p).is_err());
+        p.dns_servers = vec!["10.0.0.10".into()];
+        for bad in [
+            "local",
+            "com",
+            "*.example.com",
+            "10.in-addr.arpa",
+            "a_b.example.com",
+        ] {
+            p.dns_domains = vec![bad.into()];
+            assert!(validate(p).is_err(), "{bad}");
+        }
+        // IPsec dışında alanlar temizlenir.
+        p.kind = Kind::Openvpn;
+        normalize(p);
+        assert!(p.dns_servers.is_empty() && p.dns_domains.is_empty());
     }
 
     #[test]

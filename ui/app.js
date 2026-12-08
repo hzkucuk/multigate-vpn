@@ -307,6 +307,8 @@ function fillForm(v) {
   f.aggressive.checked = p.aggressive !== false;
   f.local_id.value = p.local_id || "";
   f.split_nets.value = (p.split_nets || []).join("\n");
+  f.dns_domains.value = (p.dns_domains || []).join("\n");
+  f.dns_servers.value = (p.dns_servers || []).join("\n");
   f.realm.value = p.realm || "";
   f.ask_otp.checked = !!p.ask_otp;
   f.trusted_certs.value = (p.trusted_certs || []).join("\n");
@@ -614,6 +616,8 @@ async function doSave() {
     aggressive: f.aggressive.checked,
     local_id: f.local_id.value.trim(),
     split_nets: kind === "ipsec" ? f.split_nets.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
+    dns_domains: kind === "ipsec" ? f.dns_domains.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
+    dns_servers: kind === "ipsec" ? f.dns_servers.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
     // Fortinet özetleri onaltılık; OpenConnect pinleri base64 (büyük/küçük harf önemli).
     trusted_certs: f.trusted_certs.value.split(/\s+/).map((x) => x.trim()).filter(Boolean),
     auto_reconnect: f.auto_reconnect.checked,
@@ -793,27 +797,38 @@ function renderSetup() {
     };
     b.append(msg, btn, cancel);
   } else if (s.helper !== "ok") {
-    b.append(
-      el("span", null,
-        s.helper === "outdated"
-          ? "VPN yardımcısının yeni sürümü var. Güncellemek için bir kez yönetici parolası gerekecek."
-          : "Bağlanabilmek için VPN yardımcısını bir kez kurmak gerekiyor (yönetici parolası sorulur)."),
-    );
-    const outdated = s.helper === "outdated";
-    const btn = el("button", "primary small", outdated ? "Güncelle" : "Yardımcıyı kur");
-    btn.onclick = async () => {
-      btn.disabled = true;
-      try {
-        await call("install_helper");
-        toast(outdated ? "Yardımcı güncellendi." : "Yardımcı kuruldu.");
-      } catch {
-        // hata bildirildi
-      } finally {
-        btn.disabled = false;
-        checkSetup();
-      }
+    // Yardımcı durumları: servis yolu (macOS 13+) ve sudo yolu (macOS 12).
+    const texts = {
+      "service-off": ["VPN yardımcısını bir kez etkinleştirmek gerekiyor. macOS, Sistem Ayarları'nda izin isteyebilir.", "Yardımcıyı etkinleştir"],
+      "service-approval": ["VPN yardımcısına Sistem Ayarları › Genel › Giriş Öğeleri ve Uzantılar › “Arka Planda İzin Ver” bölümünde MultiGate VPN için izin ver.", "Sistem Ayarları'nı aç"],
+      "service-broken": ["VPN yardımcısı yanıt vermiyor. İzin verilmişse Onar'a bas; uygulama yardımcıyı yeniden kaydeder.", "Onar"],
+      "not-in-applications": ["VPN yardımcısı için uygulamayı Programlar (Applications) klasörüne taşı ve oradan aç.", null],
+      outdated: ["VPN yardımcısının yeni sürümü var. Güncellemek için bir kez yönetici parolası gerekecek.", "Güncelle"],
+      missing: ["Bağlanabilmek için VPN yardımcısını bir kez kurmak gerekiyor (yönetici parolası sorulur).", "Yardımcıyı kur"],
     };
-    b.append(btn);
+    const [text, label] = texts[s.helper] || texts.missing;
+    b.append(el("span", null, text));
+    if (label) {
+      const btn = el("button", "primary small", label);
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          if (s.helper === "service-approval") {
+            await call("open_helper_settings");
+          } else {
+            await call("install_helper");
+            const done = { outdated: "Yardımcı güncellendi.", missing: "Yardımcı kuruldu." }[s.helper];
+            if (done) toast(done);
+          }
+        } catch {
+          // hata bildirildi
+        } finally {
+          btn.disabled = false;
+          checkSetup();
+        }
+      };
+      b.append(btn);
+    }
   }
   b.hidden = !b.childElementCount;
 }
@@ -957,3 +972,10 @@ listen("update-available", (e) => showUpdate(e.payload));
 refresh();
 checkSetup();
 invoke("pending_update").then(showUpdate, () => {});
+listen("update-none", (e) => toast(`MultiGate VPN güncel (sürüm ${e.payload}).`));
+listen("update-error", (e) => toast(String(e.payload)));
+invoke("about").then(([app, helper]) => {
+  $("version").textContent = helper && helper !== app
+    ? `Sürüm ${app} · yardımcı ${helper}`
+    : `Sürüm ${app}`;
+}, () => {});

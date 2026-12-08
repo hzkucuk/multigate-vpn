@@ -1,12 +1,68 @@
 # Security model
 
-Creating a tunnel requires root: it brings up a network interface and changes the routing table. MultiGate VPN keeps everything that runs as root in **one small Rust binary** with a narrow interface.
+Creating a tunnel requires root: it brings up a network interface and changes the routing table. MultiGate VPN keeps everything that runs as root in **one small Rust binary** with a narrow interface, `multigate-helper`. From 0.8.0 it ships inside the app bundle (`Contents/MacOS/multigate-helper`).
 
-## What the installer changes
+The app reaches the helper in one of two ways (see [ARCHITECTURE.md](ARCHITECTURE.md#how-the-helper-is-started)):
 
-**Install helper** runs these steps with administrator rights, after one macOS password prompt:
+- **The helper service** on macOS 13 and later, in release builds (new in 0.8.0).
+- **sudo** on macOS 12 and in every debug build, as in 0.7.x.
 
-1. Copies `multigate-helper` from the app bundle to `/usr/local/libexec/multigate-helper` (`root:wheel`, `0755`). Then it checks the root-owned copy against the SHA-256 digest compiled into the app. If the two differ, for example because the file in the bundle was swapped after the password prompt, the copy is deleted and no sudoers rule is written. The check uses `/sbin/sha256`, a compiled binary. `shasum` is avoided because it is a Perl script, and inherited variables such as `PERL5OPT` could make it load code as root. The digest only protects against changes made *after* the app starts: someone who replaces both the app and the helper beforehand defeats it, and only code signing (see the roadmap) can catch that. At startup the app also hashes the installed helper (it is world-readable) and asks you to update it when the digest differs, even if the version number is the same.
+Either way the helper receives the same commands and checks them against the same allow-lists ([below](#what-the-helper-accepts)). **Those allow-lists are the real security boundary.** The service's caller check narrows *who* can send a request; it does not limit *what* the request contains.
+
+## The helper service (macOS 13+, new in 0.8.0)
+
+**What registration changes.** **Yardımcıyı etkinleştir** calls `SMAppService.daemon(plistName:).register()` for the plist inside the bundle (`Contents/Library/LaunchDaemons/com.hzkucuk.multigatevpn.helper.plist`). macOS records a background item and the user allows it under **System Settings › General › Login Items & Extensions**. No password is asked, and nothing is copied out of the app: launchd runs the binary from the bundle and checks its code signature each time it starts it. The app registers only when it runs from `/Applications/…`.
+
+**The socket.** `/var/run/multigate-vpn-helper.sock`, created by launchd, owner root, group `admin` (80), mode `0660`. Processes of accounts that are not administrators cannot connect at all; the kernel refuses them. Each connection that gets through is then checked by the daemon, in a child process, in this order:
+
+1. **Administrator** (second layer). The caller's user (from the audit token, `LOCAL_PEERTOKEN`) must be root or a member of the `admin` group (checked through Open Directory, nested groups included). Under 0.7.x an administrator had to install the sudoers rule too. Standard accounts are refused.
+2. **Code signature.** The caller's running code is looked up from the audit token (`SecCodeCopyGuestWithAttributes`, safe against PID reuse) and checked with `SecCodeCheckValidity` (strict validation) against:
+
+   ```text
+   anchor apple generic and identifier "com.hzkucuk.multigatevpn"
+   and certificate 1[field.1.2.840.113635.100.6.2.6]
+   and certificate leaf[field.1.2.840.113635.100.6.1.13]
+   and certificate leaf[subject.OU] = "MRFDL75UWH"
+   ```
+
+   That is: the MultiGate VPN app, signed with a **Developer ID Application** certificate of this project's team (not an Apple Development or Distribution certificate).
+3. **Not debuggable.** The running code must be valid and have the hardened runtime on, must not be debuggable (`CS_GET_TASK_ALLOW`) or have a debugger attached (`CS_DEBUGGED`), and must not hold `get-task-allow`, `disable-library-validation`, `allow-dyld-environment-variables` or `allow-unsigned-executable-memory`. These would let another process attach to the app or load code into it. `scripts/release-macos.sh` refuses to ship an app that is not hardened or has any entitlement.
+4. **No early request.** If data is already waiting on the connection (`FIONREAD`), the client sent its request before being checked, and the connection is refused. Otherwise the daemon writes `?` (ready), and only now may the client send its request.
+5. **Same caller.** After the request is read, the daemon takes the audit token again and compares all 32 bytes, pid version included, with the one it checked. If they differ, the request is refused. Steps 4 and 5 exist because `LOCAL_PEERTOKEN` is not the identity of whoever connected, but the current identity of the process that last used the socket. Without them a client could connect, send its request and then `exec` the signed app, and the signature check would see the app (an exec swap).
+6. **Request.** The request must arrive promptly (a 2-second read timeout, 3 seconds in total): a 4-byte big-endian length (at most 16 KiB), at most 128 NUL-separated UTF-8 arguments, and with the first read exactly three file descriptors over `SCM_RIGHTS` (more, fewer or a truncated control message is refused). The first argument must be one of `version status connect oc-connect wg-up ovpn-up ipsec-up disconnect`; `daemon` cannot be requested. The rest is checked by the command itself, exactly as on the sudo path.
+
+Then the daemon writes `+` and runs the command; when it ends, it writes the exit code as one byte. A caller that fails any step gets no reply, and the connection is closed; the daemon logs the refusal (pid, uid, reason) to `/var/run/multigate-vpn/daemon.log` (root, `0600`).
+
+**Process model.** The main process only accepts, forks without `exec` and reaps children. It never calls Security.framework or CoreFoundation, which start threads; forking a multi-threaded process without `exec` is undefined. Before each fork it checks its own thread count: if it is more than 1, it does not fork but exits, and launchd starts a clean process on the next connection. Each connection is handled by its own child, which does all checks above and then runs the command with the caller's three pipes as stdin, stdout and stderr. At most 32 children run at once; further connections get `!` (busy). The main process exits after 30 idle seconds with no children. The plist sets `AbandonProcessGroup`, so when the main process exits or crashes, launchd does not kill the children: running tunnels continue, each child still writes its own exit code, and each tunnel still goes down when the app's stdin pipe closes.
+
+**What the app checks.** Passwords travel over the pipes it sends, so before sending anything the app checks that the socket file is a socket owned by root and that the process on the other end (`LOCAL_PEERCRED`) is root. It sends the request only after `?`, and uses the pipes only after `+`; it waits up to 8 seconds for each. On `!` it reports that the service is busy; on a closed connection, that an administrator account and the signed app are required.
+
+**Tampering and updates.** launchd validates the daemon's signature when it starts it. In a test on macOS 27.2 (see the [design note](design/0.8.0-privileged-daemon.md#spike-results-2026-12-08-macos-272-apple-silicon)), a daemon binary replaced by an unsigned, ad-hoc-signed or other team's binary was not started, and macOS withdrew the approval; an update to a new signed bundle kept the approval and ran the new binary. This has not yet been checked on macOS 13 or 14, or on an Intel Mac.
+
+**Limits, stated plainly.**
+
+- **Same user, same reach.** The signature check stops other programs from talking to the service directly. It does not stop malware running as your user from changing what the signed app sends: it can edit the app's profile file (`profiles.json`) and start the app. The helper's allow-lists still apply, and the Homebrew exposure below is unchanged.
+- **No separation between users.** Every administrator account on the Mac can use the service, and `status` and `disconnect` are not yet limited to the caller's own tunnels: one administrator can see and close another's tunnels, and tunnel state files are shared. The service assumes a Mac with one user. Per-user scoping is on the [roadmap](ROADMAP.md).
+- **No version pinning.** The requirement names the app, the certificate type and the team, not a version. An older signed 0.8.x app is accepted too, so someone who can run an old release on the Mac can talk to the service through it, with whatever bugs that app version has (a downgrade). The helper's own allow-lists are those of the installed bundle.
+
+**Removal.** Turn off MultiGate VPN under **Login Items & Extensions › Allow in the Background**, or delete the app. The app has no uninstall button yet.
+
+## Migration from 0.7.x
+
+The first time the service runs (release builds only), it removes:
+
+1. `/etc/sudoers.d/multigate-vpn`, only if it is a root-owned regular file (checked with `lstat`, so not a link) whose content is exactly the line the 0.7.x app wrote: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper`, with a user name of letters, digits, `_ - .`. Any other content is left alone and logged.
+2. `/usr/local/libexec/multigate-helper`, only if the sudoers file is gone, `/usr/local/libexec` is a root-owned directory (not a link) and the helper is a root-owned regular file.
+
+Files from 0.1.0 (`/usr/local/libexec/fortimenu-helper`, `/etc/sudoers.d/fortimenu`) are not touched; remove them yourself if they are still there.
+
+## The sudo path (macOS 12 and development builds)
+
+### What the installer changes
+
+**Yardımcıyı kur** (Install helper) runs these steps with administrator rights, after one macOS password prompt:
+
+1. Copies `multigate-helper` from the app bundle to `/usr/local/libexec/multigate-helper` (`root:wheel`, `0755`). Then it checks the root-owned copy against the SHA-256 digest compiled into the app. If the two differ, for example because the file in the bundle was swapped after the password prompt, the copy is deleted and no sudoers rule is written. The check uses `/sbin/sha256`, a compiled binary. `shasum` is avoided because it is a Perl script, and inherited variables such as `PERL5OPT` could make it load code as root. The digest only protects against changes made *after* the app starts: someone who replaces both the app and the helper beforehand defeats it. The helper service on macOS 13+ relies on code signing instead. At startup the app also hashes the installed helper (it is world-readable) and asks you to update it when the digest differs, even if the version number is the same.
 2. Writes `/etc/sudoers.d/multigate-vpn` (`root:wheel`, `0440`), after checking it with `visudo -c`. The draft is written to `/var/root`, which only root can write, not to your `$TMPDIR`, so it cannot be swapped between the check and the install. The installer script also clears `PERL5*` and `TMPDIR` and calls every command by its full path.
    ```
    <your-user> ALL=(root) NOPASSWD: /usr/local/libexec/multigate-helper
@@ -20,7 +76,7 @@ sudo rm /usr/local/libexec/multigate-helper /etc/sudoers.d/multigate-vpn
 
 ## What the helper accepts
 
-Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `ovpn-up` (OpenVPN), `ipsec-up` (Fortinet IPsec), `disconnect`.
+The same on both paths. Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenConnect), `wg-up` (WireGuard), `ovpn-up` (OpenVPN), `ipsec-up` (Fortinet IPsec), `disconnect`.
 
 - Profile id: `[a-z0-9-]{1,48}`. Host: letters, digits, `.`, `-`, `:`. Port: 1–65535. Certificate digest: exactly 64 hex characters. Realm: `[A-Za-z0-9._-]`. OTP: digits only.
 - Username and password: no control characters (so no newlines), and no leading or trailing whitespace.
@@ -43,7 +99,7 @@ Subcommands: `version`, `status`, `connect` (Fortinet SSL), `oc-connect` (OpenCo
   - Certificates and keys (`ca`, `cert`, `key`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`, `extra-certs`) are accepted only as inline blocks. Only the PEM sections of a block are kept. Encrypted private keys are rejected.
   - Each value must match a narrow format (host names, ports, numbers, cipher names). Quoted values may not contain quotes or backslashes. Only `dev tun` is accepted, and compression cannot be turned on.
   - The helper puts `--pull-filter ignore verb --pull-filter ignore mute` before the config, so a server cannot raise the log level (the first matching filter wins). Options the helper adds after the config override it: `--client --dev tun --script-security 1 --dns-updown disable --auth-retry none --verb 3 --suppress-timestamps`. OpenVPN runs with an empty environment except `OPENSSL_CONF=/dev/null`, so Homebrew's `openssl.cnf` cannot make the root process load an OpenSSL provider. Before starting it, the helper checks `openvpn --version` and refuses anything older than 2.7. Script security level 1 lets OpenVPN run only its built-in `ifconfig` and `route` calls, which it needs on macOS to set up the interface. `--dns-updown disable` means DNS settings pushed by the server are not applied.
-- IPsec (`ipsec-up`): the accepted options are `--server`, `--user`, `--ike 1|2`, `--auth eap|psk|cert`, `--dh` (one of 2, 5, 14, 15, 16, 19, 20, 21), `--pfs on|off`, `--mode aggressive|main`, `--localid` and `--net` (repeatable). Anything else is rejected.
+- IPsec (`ipsec-up`): the accepted options are `--server`, `--user`, `--ike 1|2`, `--auth eap|psk|cert`, `--dh` (one of 2, 5, 14, 15, 16, 19, 20, 21), `--pfs on|off`, `--mode aggressive|main`, `--localid`, `--net` (repeatable), and `--dns-domain` and `--dns-server` (repeatable, new in 0.8.0, see [Tunnel DNS](#tunnel-dns)). Anything else is rejected.
   - `--net` is an IPv4 network in CIDR form with a prefix of 1 to 32 and no host bits set, at most 16 of them, and only one with IKEv1 (strongSwan uses only the first selector there). Networks that touch `0.0.0.0/8`, loopback, link-local, multicast or reserved space are rejected, and so is a network that contains the gateway's own address. The helper rebuilds the text from the parsed numbers before it reaches charon. These become the remote traffic selectors; without any, the client asks for `0.0.0.0/0` and the gateway narrows it.
   - `--auth psk` (pre-shared key only) is accepted only with `--ike 2` and without `--user`; the password line on stdin must then be empty, and no XAuth/EAP secret is loaded.
   - `--auth cert` (gateway certificate + EAP-MSCHAPv2, new in 0.4) is accepted only with `--ike 2` and with `--user`. The server must be a DNS name, not an IP address: dot-separated non-empty labels, no trailing dot, and at least one letter in the last label, which also rules out spellings that resolve to an IP such as `3405803783`. The username and the local ID may not equal the server name (compared case-insensitively). The pre-shared-key line on stdin must be empty, and no pre-shared key is loaded. The gateway must authenticate with a certificate (`auth = pubkey`) under the identity `CN=<server name>` (lowercased): the IKE identity it sends and its certificate's subject DN must both be exactly that. FortiGate sends its certificate's subject as its identity when its local ID is empty, which is the default. The vici interface has no looser matching against the certificate's subjectAltName, so the SAN is not checked separately; in Let's Encrypt certificates the CN is one of the SANs anyway. The server name contains only `[a-z0-9.-]`, so it cannot add other fields to the DN. The only trust anchors given to charon are ISRG Root X1 and X2 (Let's Encrypt's roots), compiled into the helper and checked against their published SHA-256 fingerprints in a unit test. The system keychain and other CAs are not used. `send_certreq` is on only in this mode.
@@ -98,14 +154,29 @@ IPsec support is new in 0.3. IKEv1 with XAuth, IKEv2 with the pre-shared key alo
   - The gateway can change its traffic selectors on a rekey; the watchdog rereads them every 10 seconds with the same rules. If you list networks in the profile (`--net`), the gateway can only narrow those; without them it chooses the networks itself.
   - IPv6 is not tunnelled: IPv6 selectors are ignored, so with a full tunnel IPv6 traffic still leaves outside the tunnel. A gateway that assigns only an IPv6 virtual IP is refused.
 
+## Tunnel DNS
+
+New in 0.8.0, IPsec profiles on macOS only. The helper writes files in `/etc/resolver`, a system directory, so the rules are narrow:
+
+- **Input.** Both `--dns-domain` and `--dns-server` are needed, or neither. At most 8 domains and 2 servers. A server must be an IPv4 address that is not unspecified, loopback, multicast or broadcast. A domain must be lowercase letters, digits and `-`, in at least two labels of 1 to 63 characters, with a letter in the last label, not under `arpa`, with no leading or trailing dot. So it cannot contain `/` or `..` and always names a file directly inside `/etc/resolver`. A domain may not cover the gateway's own name (case-insensitive, with or without a trailing dot on the gateway name), so a reconnect never depends on a DNS server that is only reachable through the tunnel. Both the app and the helper check this.
+- **Server inside the tunnel.** After the routes are installed, every server must lie inside the tunnel's remote traffic selectors. If one does not, no file is written and a warning is logged: queries for the company's names should not leave in clear text over another path.
+- **Ownership.** Each file starts with `# multigate-vpn <profile id>`. The helper writes a file only if no file of that name exists, or if the existing one is a regular file (not a link), at most 4 KiB, with this profile's marker. New files are created with `O_EXCL` and `O_NOFOLLOW`, mode `0644`. A file without the marker, or with another profile's marker, is not changed, and the app shows a warning.
+- **Record first.** Before writing any file, the helper writes the list of domains to its root-only record `/var/run/multigate-vpn/<id>.dns`. If the record cannot be written, tunnel DNS is not set up.
+- **Removal.** When the tunnel goes down (stdin closed, a signal, the gateway dropping the SA), the helper removes the files listed in the record, and only those that still carry the marker. If a file cannot be removed, the record stays, so a later cleanup tries again.
+- **Leftovers.** When the helper service starts, and when an IPsec tunnel starts or stops, the helper also scans `/etc/resolver` directly and removes regular files with a `# multigate-vpn <id>` marker whose profile has no running tunnel. This does not depend on the records, which are lost at boot (`/var/run` is emptied), so files left by a crash or a power cut are removed too. A file is never removed unless it is a regular file of at most 4 KiB whose first line is exactly that marker. On the sudo path there is no service start, so the scan runs only when an IPsec tunnel starts or stops.
+- **What it gives the caller.** Whoever can run `ipsec-up` can send names under the listed domains to a DNS server inside a tunnel to a gateway of their choice. This is narrower than the routes such a gateway can already pull into its tunnel (see below), but it is a new effect: before 0.8.0, IPsec tunnels did not change DNS at all.
+- **Public domains are accepted.** The domain check is about form, not ownership: a public domain (for example `example.com`, as long as it does not cover the gateway's name) is accepted, and its names would then go to the tunnel's DNS server. The server must lie inside the tunnel's networks, and connections to those names are still protected by TLS where the services use it.
+- **Not supported:** single-label domains (`corp`, `lan`) and internationalized domain names (non-ASCII, IDN).
+
 ## Known trade-offs
 
-The sudoers rule lets **any process running as your user** open or close tunnels for your saved profiles without a password. The helper validates everything it is given. However, it runs the tunnel engines from Homebrew: openfortivpn, openconnect and wg-quick from `/opt/homebrew/bin`, openvpn from `/opt/homebrew/sbin` (or `/opt/homebrew/opt/openvpn/sbin`) with its libraries (`openssl@3`/`openssl@4`, `lzo`, `lz4`, `pkcs11-helper`), and strongSwan's charon and its plugins from `/opt/homebrew/opt/strongswan`. Those directories are writable by your user. Malware already running under your account could replace one of those files and so gain root. This is the same exposure as any passwordless sudo rule that points at Homebrew software. If that is not acceptable for your machine:
+**Who can drive the helper.** On the sudo path, the sudoers rule lets **any process running as your user** open or close tunnels for your saved profiles without a password, with any arguments the allow-lists accept. On the service path only the signed app can connect, but a process running as your user can still change the profile file and start the app (see [Limits](#the-helper-service-macos-13-new-in-080)). In both cases the helper validates everything it is given.
 
-- remove the sudoers file and run the helper through `sudo` with a password, or
-- install the engines and their libraries in a root-owned prefix.
+**Homebrew engines.** The helper runs the tunnel engines from Homebrew: openfortivpn, openconnect and wg-quick from `/opt/homebrew/bin`, openvpn from `/opt/homebrew/sbin` (or `/opt/homebrew/opt/openvpn/sbin`) with its libraries (`openssl@3`/`openssl@4`, `lzo`, `lz4`, `pkcs11-helper`), and strongSwan's charon and its plugins from `/opt/homebrew/opt/strongswan`. Those directories are writable by your user. Malware already running under your account could replace one of those files and so gain root the next time a tunnel starts. This is the same exposure as any passwordless sudo rule that points at Homebrew software, and the helper service does not change it: the service checks who calls it, not the engines it runs. If that is not acceptable for your machine, install the engines and their libraries in a root-owned prefix.
 
-The same rule gives a second, deliberate power. Any process running as your user can ask the helper to bring up a WireGuard tunnel with a config of its own. That config can send all traffic (`AllowedIPs = 0.0.0.0/0`) and DNS to a server of the attacker's choosing, which would normally need an administrator password. `ipsec-up` is similar: it can be pointed at any gateway with any pre-shared key, and that gateway decides which networks go through the tunnel, all traffic included. DNS is not changed by IPsec tunnels. `ovpn-up` is similar too: a config of its own can point at any OpenVPN server, and that server can push routes, including `redirect-gateway`, that send all traffic through it. DNS is not changed by OpenVPN tunnels either. The planned fix is to keep profiles in a root-owned store, so that the helper accepts only a profile id.
+**Helper service and tunnel DNS (0.8.0).** Three trade-offs are described in their sections above: the service's signature requirement does not pin a version, so an older signed 0.8.x app is accepted (a downgrade); tunnel DNS accepts public domains too, limited by the rule that the DNS server must be inside the tunnel's networks and by TLS on the services themselves; and single-label and internationalized domains are not supported.
+
+**Tunnels of the caller's choosing.** On the sudo path any process running as your user can ask the helper to bring up a WireGuard tunnel with a config of its own; on the service path it has to go through the app, for example by editing the profile file. That config can send all traffic (`AllowedIPs = 0.0.0.0/0`) and DNS to a server of the attacker's choosing, which would normally need an administrator password. `ipsec-up` is similar: it can be pointed at any gateway with any pre-shared key, and that gateway decides which networks go through the tunnel, all traffic included. IPsec tunnels change DNS only for the domains listed with `--dns-domain` (see [Tunnel DNS](#tunnel-dns)). `ovpn-up` is similar too: a config of its own can point at any OpenVPN server, and that server can push routes, including `redirect-gateway`, that send all traffic through it. DNS is not changed by OpenVPN tunnels. The planned fix is to keep profiles in a root-owned store, so that the helper accepts only a profile id.
 
 **IKEv2 "PSK only".** With no EAP step, the client sends its pre-shared-key-based AUTH payload in the first IKE_AUTH request, before it has verified the gateway. Someone who can impersonate the gateway's address (a spoofed DNS answer, a hostile network) can capture that payload and try to guess the key offline. Everyone with the key gets in, and there is no per-user login or revocation. Use a long random key (at least 32 characters) that is unique to each gateway, or prefer PSK + EAP where the gateway supports it.
 
@@ -122,8 +193,6 @@ The same rule gives a second, deliberate power. Any process running as your user
 **What an OpenVPN server can push.** With `pull` (implied by `--client`), the server decides the routes: it can push `redirect-gateway` (all traffic), routes through `net_gateway`, or a network narrower than one that another tunnel carries, and so take that traffic. It can also push timers such as `inactive` and `session-timeout`. This is the same trust that OpenConnect and IPsec gateways get. The app warns about full tunnels and overlapping networks, but it does not block them. Pushed `verb` and `mute` are ignored, and pushed DNS settings are not applied.
 
 DH group 2 (`modp1024`) is offered only because some older gateways still require it. It is weak; use group 14 or higher where the gateway allows it.
-
-A future signed build will replace the sudoers rule with a privileged helper registered through `SMAppService`, which pins the binary it runs by its code signature.
 
 ## Windows (in development)
 
@@ -169,8 +238,8 @@ The app checks `https://github.com/hzkucuk/multigate-vpn/releases/latest/downloa
 - **Signature.** Every installer and archive is signed with a minisign key when the release is built. The public key is built into the app (`plugins.updater.pubkey` in `tauri.conf.json`). The updater downloads the file, checks its signature against that key and refuses it if they do not match. A compromised GitHub account or a forged `latest.json` cannot install code unless it also has the private key.
 - **Private key.** The key is kept offline on the maintainer's machine and, for the Windows builds, as an encrypted GitHub Actions secret. If it is lost, existing installs can no longer be updated automatically; if it leaks, an attacker who can also serve `latest.json` could push an update. In either case a new key is shipped in a manually downloaded release.
 - **No silent installs.** A found update is only shown. It is installed when you confirm it in the window; the app then closes its tunnels, installs and restarts. On Windows the NSIS installer runs in passive mode (a progress bar, no questions).
-- **macOS.** Builds are not yet signed with a Developer ID or notarized, so Gatekeeper's own checks do not add anything; the minisign signature is the check that matters. The helper is not updated by the updater: after an update the app asks you to reinstall the helper (its version must match the app's), which needs your administrator password as before.
-- **Not yet tested end to end.** No release with the updater has been published yet.
+- **macOS.** Release builds are signed with a Developer ID and notarized; the minisign signature is checked in addition. With the helper service (macOS 13+, from 0.8.0) the helper is part of the bundle and is replaced with it; macOS keeps the approval, and launchd checks the new binary's signature when it starts it. On the sudo path (macOS 12) the helper is not updated by the updater: after an update that changes it, the app asks you to reinstall it, which needs your administrator password as before.
+- **Limited testing.** 0.7.0 was the first release published with the updater. The update from 0.8.0 to a later version, with the helper service, has not been tried yet.
 
 ## Reporting a vulnerability
 
