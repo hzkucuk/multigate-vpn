@@ -1,6 +1,6 @@
 [package]
 name = "multigate-vpn"
-version = "0.5.0"
+version = "0.5.1"
 description = "Connect to several VPN gateways at once from the menu bar or system tray"
 license = "MIT"
 repository = "https://github.com/hzkucuk/multigate-vpn"
@@ -14,6 +14,7 @@ sha2 = "0.10"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 plist = "1"
 libc = "0.2"

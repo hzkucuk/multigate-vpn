@@ -17,14 +17,15 @@
 
   <section class="card">
     <h2>1. Şablon</h2>
-    <div class="tpls">
+    <div class="tpls" role="radiogroup" aria-label="Şablon">
       <label><input type="radio" name="tpl" value="eap" checked> <b>IKEv2 · Sertifika + EAP</b> <span class="muted">önerilen</span></label>
       <label><input type="radio" name="tpl" value="psk"> <b>IKEv2 · Yalnız PSK</b></label>
       <label><input type="radio" name="tpl" value="pskeap"> <b>IKEv2 · PSK + EAP</b></label>
       <label><input type="radio" name="tpl" value="xauth"> <b>IKEv1 · PSK + XAuth</b> <span class="muted">eski</span></label>
     </div>
     <p id="t-short"></p>
-    <ul id="t-platforms" class="plats"></ul>
+    <ul id="t-platforms" class="plats" aria-label="Platform desteği"></ul>
+    <p class="muted small">MultiGate VPN'in Windows sürümü hâlâ geliştiriliyor (yayımlanmış yükleyici yok, derlemeler imzasız) ve yalnız “Sertifika + EAP” şablonuyla bağlanır.</p>
     <p class="muted small">Bir FortiGate'te birden çok şablon yan yana çalışır (farklı tünel adlarıyla). Örneğin Windows ve macOS için “Sertifika + EAP”, eski istemciler için “IKEv1 · XAuth”.</p>
   </section>
 
@@ -45,23 +46,24 @@
       <label>Servisler <input id="g-svc" value='"HTTPS" "RDP" "PING"'><span class="hint">Tırnak içinde, boşlukla ayrılmış.</span></label>
     </div>
     <div data-tpl="psk pskeap xauth" class="psk">
-      <span>Ön paylaşımlı anahtar (40 karakter, bu sayfada rastgele üretildi):</span>
+      <span>Ön paylaşımlı anahtar (40 karakter, bu sayfada rastgele üretildi; komutların içinde de yer alır):</span>
       <code id="g-psk" class="mono sel"></code>
       <button type="button" id="btn-psk" class="ghost small">Yenisini üret</button>
     </div>
-    <ul id="g-errors" class="box error" hidden></ul>
+    <ul id="g-errors" class="box error" role="alert" hidden></ul>
   </section>
 
   <section class="card">
     <h2>3. FortiGate komutları</h2>
-    <p class="muted">CLI Console'a ya da SSH'a yapıştır. Mevcut tünellere dokunmaz; yalnız bu adlarla yeni nesneler ekler. Uygulamadan önce yapılandırmanın yedeğini al.</p>
+    <p class="muted">FortiGate'in CLI konsoluna ya da SSH oturumuna yapıştır. Komutlar mevcut tünellere dokunmaz; yalnız bu adlarla yeni nesneler ekler. Yapıştırmadan önce FortiGate yapılandırmasının yedeğini al.</p>
     <ul class="notes small" data-tpl="eap">
       <li>Sertifika birkaç dakika içinde gelir. Denetlemek için: <code>get vpn certificate local details "&lt;sertifika adı&gt;"</code> ve <code>diagnose sys acme status-full &lt;alan adı&gt;</code>.</li>
     </ul>
     <ul class="notes small" data-tpl="eap pskeap xauth">
       <li>Kullanıcı grubu boş oluşturulur; kullanıcıları sonra ekle (Kullanıcı ve Kimlik Doğrulama → Kullanıcı Grupları). Grup zaten varsa komut ona dokunmaz. Yerel kullanıcı adları büyük/küçük harfe duyarlıdır.</li>
     </ul>
-    <pre id="cli" class="cli mono sel"></pre>
+    <pre id="cli" class="cli mono sel" tabindex="0" aria-label="FortiGate komutları"></pre>
+    <p id="cli-empty" class="muted small" hidden>Komutların üretilmesi için önce yukarıdaki hataları düzelt.</p>
     <button type="button" id="btn-copy" class="primary">Komutları kopyala</button>
   </section>
 

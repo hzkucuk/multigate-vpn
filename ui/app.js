@@ -1,6 +1,9 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+// Windows'ta pencerenin kendi başlık çubuğu var; üstteki sürükleme boşluğu kısalır.
+if (/Windows/i.test(navigator.userAgent)) document.documentElement.dataset.platform = "windows";
+
 const $ = (id) => document.getElementById(id);
 const STATE_TEXT = {
   disconnected: "Bağlı değil",
@@ -30,15 +33,52 @@ let setup = null;
 const onWindows = () => !!setup && setup.platform === "windows";
 const windowsSupported = (p) => p.kind === "ipsec" && p.ike_version === 2 && !!p.gw_cert && !p.psk_only;
 
+const WIN_KINDS = ["ipsec"];
+const WIN_IKE = ["2cert"];
+
+/** Gizli bilginin saklandığı yer: macOS'ta Anahtar Zinciri, Windows'ta Kimlik Bilgisi Yöneticisi. */
+const vault = () => (onWindows() ? "Kimlik Bilgisi Yöneticisi" : "Anahtar Zinciri");
+
+// Seçim kutularının bütün seçenekleri (sayfa yüklenirken). Windows'ta
+// desteklenmeyen türler listeden tümüyle çıkarılır.
+const ALL_OPTIONS = {};
+for (const name of ["kind", "ike_version"]) ALL_OPTIONS[name] = [...$("form")[name].options];
+
+/** Seçim kutusunda yalnız `allowed` (null: hepsi) ve `keep` değerlerini bırakır.
+ *  `keep`, desteklenmese de kayıtlı bir profilin değerini göstermek içindir. */
+function syncOptions(sel, allowed, keep) {
+  const cur = sel.value;
+  const opts = ALL_OPTIONS[sel.name].filter((o) => !allowed || allowed.includes(o.value) || o.value === keep);
+  sel.replaceChildren(...opts);
+  sel.value = opts.some((o) => o.value === cur) ? cur : opts[0].value;
+}
+
+/** Gizli bilgi alanlarının yer tutucuları ve saklama yerinin adı. */
+function applySecretHints(v) {
+  const f = $("form");
+  const stored = !!(v && v.has_password);
+  const kept = `${vault()}'nde kayıtlı`;
+  f.wgconf.placeholder = stored ? `${kept}. Değiştirmek için yapılandırmanın tamamını yapıştır.` : f.wgconf.dataset.ph;
+  f.password.placeholder = stored ? `${kept} (değiştirmek için yaz)` : "Parola";
+  f.psk.placeholder = stored ? `${kept} (değiştirmek için yaz)` : "FortiGate'teki ön paylaşımlı anahtar";
+  for (const n of document.querySelectorAll("[data-vault]")) n.textContent = vault();
+}
+
 function applyPlatform() {
   const win = onWindows();
   const f = $("form");
-  for (const o of f.kind.options) o.disabled = win && o.value !== "ipsec";
-  for (const o of f.ike_version.options) o.disabled = win && o.value !== "2cert";
+  // Form kayıtlı bir profili gösteriyorsa onun türü listede kalır.
+  const v = formFor === selected ? current() : null;
+  syncOptions(f.kind, win ? WIN_KINDS : null, v ? f.kind.value : null);
+  syncOptions(f.ike_version, win ? WIN_IKE : null, v ? f.ike_version.value : null);
   $("btn-import").hidden = win; // FortiClient aktarımı macOS'a özgü
+  applySecretHints(v);
+  applyKind();
 }
 let selected = null; // profil kimliği, ya da "__new__"
+let prevSelected = null; // "Yeni profil"den vazgeçince dönülecek seçim
 let formFor = undefined; // formun en son hangi profil için doldurulduğu
+let loaded = false; // profil listesi en az bir kez geldi
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -52,7 +92,24 @@ function toast(msg) {
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 3500);
+  // Uzun iletiler (çoğu zaman hata) okunabilecek kadar kalır.
+  const ms = Math.min(12000, Math.max(3500, msg.length * 70));
+  toast.timer = setTimeout(() => (t.hidden = true), ms);
+}
+
+/** Metni panoya kopyalar; izin yoksa `node`un içeriğini seçili bırakır. */
+async function copyText(text, node) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const r = document.createRange();
+    r.selectNodeContents(node);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    return false;
+  }
 }
 
 async function call(cmd, args) {
@@ -72,21 +129,34 @@ function current() {
 
 function renderList() {
   const ul = $("list");
+  // Liste her durum değişiminde yeniden kurulur; klavye odağı korunur.
+  const focused = ul.contains(document.activeElement) ? document.activeElement.dataset.id : null;
   ul.replaceChildren();
   for (const v of profiles) {
-    const li = el("li", v.profile.id === selected ? "sel" : "");
-    li.append(el("span", "dot " + v.conn.state));
+    const sel = v.profile.id === selected;
+    const li = el("li");
+    const item = el("button", sel ? "item sel" : "item");
+    item.type = "button";
+    item.dataset.id = v.profile.id;
+    if (sel) item.setAttribute("aria-current", "true");
+    const dot = el("span", "dot " + v.conn.state);
+    dot.title = STATE_TEXT[v.conn.state] || "";
+    item.append(dot);
     const name = el("span", "name", v.profile.name);
     name.append(el("span", "tag", KIND_TAG[v.profile.kind] || "SSL"));
-    li.append(name);
+    item.append(name);
     const sub = v.conn.state === "connected" && v.conn.ip ? v.conn.ip
       : v.conn.reconnect ? "yeniden bağlanıyor…" : hostText(v.profile);
-    li.append(el("span", "sub", sub));
-    li.onclick = () => select(v.profile.id);
+    item.append(el("span", "sub", sub));
+    item.setAttribute("aria-label", `${v.profile.name}, ${STATE_TEXT[v.conn.state] || ""}`);
+    item.onclick = () => select(v.profile.id);
+    li.append(item);
     ul.append(li);
+    if (focused === v.profile.id) item.focus();
   }
   const n = profiles.filter((v) => v.conn.state === "connected").length;
   $("count").textContent = n ? `${n} bağlı` : "";
+  $("btn-new").classList.toggle("on", selected === "__new__");
 }
 
 /** Kullanıcı adı/parola ile doğrulanıyor mu (WireGuard ve yalnız PSK hayır). */
@@ -99,11 +169,20 @@ function needsPrompt(p) {
   return hasUserAuth(p) && (!!p.ask_username || p.remember_password === false);
 }
 
-/** Bağlanmak için Anahtar Zinciri'nde olması gereken bilgi eksik mi?
- *  IPsec'te PSK her zaman saklanır; parola sorulsa da PSK gerekir. */
+/** Bağlanmak için saklanmış olması gereken gizli bilgi eksik mi?
+ *  IPsec'te PSK her zaman saklanır; parola sorulsa da PSK gerekir.
+ *  Sertifika + EAP'ta PSK yoktur: parola soruluyorsa saklanacak bir şey kalmaz. */
 function missingSecret(v) {
   if (v.has_password) return false;
-  return v.profile.kind === "ipsec" || !needsPrompt(v.profile);
+  const p = v.profile;
+  if (p.kind === "ipsec" && !p.gw_cert) return true;
+  return !needsPrompt(p);
+}
+
+/** Eksik gizli bilgi için odaklanılacak form alanı. */
+function secretField(p) {
+  const f = $("form");
+  return p.kind === "wireguard" ? f.wgconf : p.kind === "ipsec" && !p.gw_cert ? f.psk : f.password;
 }
 
 function pillText(c) {
@@ -161,6 +240,11 @@ function applyKind() {
       ? "Parola her bağlantıda sorulduğu için açılışta bağlanma atlanır."
       : "";
   note.hidden = !note.textContent;
+  // Windows'un yerleşik istemcisi DH grubu, PFS, yerel kimlik ve ağ listesini
+  // profilden almaz: bu alanlar gösterilmez, yerine kısa bir açıklama çıkar.
+  const win = onWindows();
+  if (win) for (const n of f.querySelectorAll("[data-nowin]")) n.hidden = true;
+  $("win-note").hidden = !win;
 }
 
 // ---------- ayrıntı ----------
@@ -173,26 +257,26 @@ function fillForm(v) {
         trusted_certs: [], oc_protocol: "anyconnect", authgroup: "",
         ike_version: 1, dh_group: 5, pfs: true, aggressive: true, local_id: "",
         auto_reconnect: true, connect_on_launch: false, remember_password: true, ask_username: false };
+  const ikeValue = p.ike_version === 2 && p.psk_only ? "2psk" : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
+  const win = onWindows();
+  syncOptions(f.kind, win ? WIN_KINDS : null, v ? p.kind || "fortinet" : null);
+  syncOptions(f.ike_version, win ? WIN_IKE : null, v ? ikeValue : null);
   f.name.value = p.name;
   f.kind.value = p.kind || "fortinet";
   f.kind.disabled = !!v; // tür sonradan değiştirilmez; gizli bilgi biçimi farklı
   f.oc_protocol.value = p.oc_protocol || "anyconnect";
   f.authgroup.value = p.authgroup || "";
   f.wgconf.value = "";
-  f.wgconf.placeholder = v && v.has_password
-    ? "Anahtar Zinciri'nde kayıtlı. Değiştirmek için yapılandırmanın tamamını yapıştır."
-    : f.wgconf.dataset.ph || f.wgconf.placeholder;
   f.host.value = p.host;
   f.port.value = p.port;
   f.username.value = p.username;
   f.password.value = "";
-  f.password.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "Parola";
   f.psk.value = "";
-  f.psk.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "FortiGate'teki ön paylaşımlı anahtar";
-  f.ike_version.value = p.ike_version === 2 && p.psk_only ? "2psk" : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
-  if (!v && onWindows()) {
-    f.kind.value = "ipsec";
-    f.ike_version.value = "2cert";
+  applySecretHints(v);
+  f.ike_version.value = ikeValue;
+  if (!v && win) {
+    f.kind.value = WIN_KINDS[0];
+    f.ike_version.value = WIN_IKE[0];
   }
   f.dh_group.value = String(p.dh_group || 5);
   f.pfs.checked = p.pfs !== false;
@@ -225,9 +309,16 @@ function fmtDuration(since) {
 function renderDetail() {
   const isNew = selected === "__new__";
   const v = current();
-  $("empty").hidden = !!(v || isNew);
+  $("empty").hidden = !!(v || isNew) || !loaded;
   $("detail").hidden = !(v || isNew);
-  if (!v && !isNew) return;
+  if (!v && !isNew) {
+    const none = !profiles.length;
+    $("empty-title").textContent = none ? "Henüz profil yok" : "Profil seçilmedi";
+    $("empty-text").textContent = none
+      ? "Bağlanmak istediğin her VPN için bir profil ekle. Profiller aynı anda bağlı kalabilir."
+      : "Soldan bir profil seç ya da yenisini ekle.";
+    return;
+  }
 
   if (formFor !== selected) {
     fillForm(v);
@@ -241,10 +332,12 @@ function renderDetail() {
   if (isNew) {
     $("d-name").textContent = "Yeni profil";
     $("d-host").textContent = "";
-    for (const id of ["d-pill", "d-toggle", "d-otp", "d-cred", "d-error", "d-warn", "d-stats", "logbox"]) $(id).hidden = true;
+    for (const id of ["d-pill", "d-toggle", "d-otp", "d-cred", "d-engine", "d-error", "d-warn", "d-stats", "logbox"]) $(id).hidden = true;
+    $("btn-save").textContent = "Profili ekle";
     return;
   }
   $("logbox").hidden = false;
+  $("btn-save").textContent = "Kaydet";
 
   const { profile: p, conn: c } = v;
   $("d-name").textContent = p.name;
@@ -256,10 +349,21 @@ function renderDetail() {
   const eng = ENGINE[p.kind] || ENGINE.fortinet;
   const engineMissing = setup && setup[eng[0]] === false;
   const winUnsupported = onWindows() && !windowsSupported(p);
-  $("d-engine").hidden = !engineMissing && !winUnsupported;
-  $("d-engine").textContent = winUnsupported
-    ? "Bu profil türü Windows'ta henüz desteklenmiyor. Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır."
-    : engineMissing ? `Bu tür için gereken motor kurulu değil. Terminalde: ${eng[1]}` : "";
+  const engBox = $("d-engine");
+  engBox.hidden = !engineMissing && !winUnsupported;
+  if (winUnsupported) {
+    engBox.textContent = (p.kind === "fortinet" || !p.kind
+      ? "Fortinet SSL VPN Windows'ta desteklenmiyor."
+      : "Bu profil türü Windows'ta desteklenmiyor.")
+      + " Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır.";
+  } else if (engineMissing) {
+    engBox.replaceChildren(
+      `Bu tür için gereken motor (${eng[0]}) kurulu değil. Kurmak için Terminal'de şunu çalıştır: `,
+      el("code", "cmd", eng[1]),
+    );
+  } else {
+    engBox.replaceChildren();
+  }
 
   const pill = $("d-pill");
   pill.hidden = false;
@@ -271,7 +375,7 @@ function renderDetail() {
   const active = c.state === "connected" || c.state === "connecting";
   btn.textContent = active ? "Bağlantıyı kes" : "Bağlan";
   btn.classList.toggle("stop", active);
-  btn.disabled = c.state === "disconnecting" || (!active && engineMissing);
+  btn.disabled = c.state === "disconnecting" || (!active && (engineMissing || winUnsupported));
   $("d-otp").hidden = active || c.state === "disconnecting" || !p.ask_otp;
   $("d-cred").hidden = active || c.state === "disconnecting" || !needsPrompt(p);
   $("d-user").hidden = !p.ask_username;
@@ -296,7 +400,14 @@ function renderDetail() {
 
 async function loadLog() {
   if (!selected || selected === "__new__") return;
-  const lines = await invoke("get_log", { id: selected });
+  const id = selected;
+  let lines;
+  try {
+    lines = await invoke("get_log", { id });
+  } catch {
+    return; // profil bu arada silinmiş olabilir
+  }
+  if (id !== selected) return; // yanıt beklenirken başka profile geçildi
   const pre = $("log");
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
   pre.replaceChildren(
@@ -305,12 +416,14 @@ async function loadLog() {
       return el("div", cls, l);
     }),
   );
-  if (!lines.length) pre.textContent = "Henüz kayıt yok.";
+  if (!lines.length) pre.replaceChildren(el("div", "none", "Henüz kayıt yok. Bağlanınca motorun çıktısı burada görünür."));
+  $("btn-copy-log").disabled = !lines.length;
   if (atBottom) pre.scrollTop = pre.scrollHeight;
 }
 
 async function refresh() {
   profiles = await invoke("list_profiles");
+  loaded = true;
   if (selected && selected !== "__new__" && !current()) selected = profiles[0]?.profile.id ?? null;
   if (!selected && profiles.length) selected = profiles[0].profile.id;
   renderList();
@@ -319,15 +432,50 @@ async function refresh() {
 }
 
 function select(id) {
+  if (id === "__new__" && selected !== "__new__") prevSelected = selected;
   selected = id;
   renderList();
   renderDetail();
   loadLog();
 }
 
+function newProfile() {
+  select("__new__");
+  $("form").name.focus();
+}
+
+/** Kaydedilmemiş değişiklikleri atar. Yeni profilde önceki seçime (yoksa boş
+ *  duruma) döner; düzenlemede formu kayıtlı değerlerle doldurup kapatır. */
+function cancelEdit() {
+  if (selected === "__new__") {
+    const back = profiles.some((v) => v.profile.id === prevSelected) ? prevSelected : profiles[0]?.profile.id ?? null;
+    formFor = undefined;
+    select(back);
+    $("btn-new").focus();
+  } else if (current()) {
+    formFor = undefined;
+    renderDetail();
+    $("settings").open = false;
+    $("settings").querySelector("summary").focus();
+  }
+}
+
 // ---------- eylemler ----------
 
+let toggling = false;
 async function toggle() {
+  if (toggling) return; // çift tıklama ikinci bir bağlantı başlatmasın
+  toggling = true;
+  try {
+    await doToggle();
+  } catch {
+    refresh(); // hata bildirildi; durumu yeniden çiz
+  } finally {
+    toggling = false;
+  }
+}
+
+async function doToggle() {
   const v = current();
   if (!v) return;
   const s = v.conn.state;
@@ -337,11 +485,10 @@ async function toggle() {
     if (missingSecret(v)) {
       $("settings").open = true;
       const wg = v.profile.kind === "wireguard";
-      (wg ? $("form").wgconf : $("form").password).focus();
-      const ipsec = v.profile.kind === "ipsec";
-      if (ipsec) $("form").psk.focus();
+      const psk = v.profile.kind === "ipsec" && !v.profile.gw_cert;
+      secretField(v.profile).focus();
       toast(wg ? "Önce WireGuard yapılandırmasını yapıştırıp kaydet."
-        : ipsec ? (needsPrompt(v.profile) ? "Önce ön paylaşımlı anahtarı girip kaydet." : "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet.")
+        : psk ? (needsPrompt(v.profile) ? "Önce ön paylaşımlı anahtarı girip kaydet." : "Önce ön paylaşımlı anahtarı ve parolayı girip kaydet.")
         : "Önce parolayı girip kaydet.");
       return;
     }
@@ -369,7 +516,7 @@ async function toggle() {
       otp = $("d-otp").value.trim();
       if (!/^\d{4,10}$/.test(otp)) {
         $("d-otp").focus();
-        toast("Doğrulama kodunu gir.");
+        toast("Doğrulama kodunu gir (4-10 rakam).");
         return;
       }
     }
@@ -389,8 +536,23 @@ async function trust() {
   toggle();
 }
 
+let saving = false;
 async function save(e) {
   e.preventDefault();
+  if (saving) return;
+  saving = true;
+  $("btn-save").disabled = true;
+  try {
+    await doSave();
+  } catch {
+    // hata bildirildi; form olduğu gibi kalır
+  } finally {
+    saving = false;
+    $("btn-save").disabled = false;
+  }
+}
+
+async function doSave() {
   const f = $("form");
   const v = current();
   const kind = f.kind.value;
@@ -426,33 +588,40 @@ async function save(e) {
   const password = (kind === "wireguard" ? f.wgconf.value : prompt ? "" : f.password.value) || null;
   const psk = kind === "ipsec" && !profile.gw_cert ? f.psk.value || null : null;
   if (!v && !password && !profile.psk_only && !prompt) {
-    toast(kind === "wireguard" ? "WireGuard yapılandırması gerekli." : "Yeni profil için parola gerekli.");
+    toast(kind === "wireguard" ? "WireGuard yapılandırmasını yapıştır ya da .conf dosyasından al." : "Yeni profil için parolayı gir.");
+    (kind === "wireguard" ? f.wgconf : f.password).focus();
     return;
   }
   if (v && !prompt && needsPrompt(v.profile) && !password && !v.has_password && (kind === "fortinet" || kind === "openconnect")) {
     toast("Parolanın saklanması için parolayı gir.");
+    f.password.focus();
     return;
   }
   if (kind === "ipsec" && !profile.gw_cert && prompt && (!v || !v.has_password) && !psk) {
-    toast("IPsec için ön paylaşımlı anahtar gerekli.");
+    toast("IPsec için ön paylaşımlı anahtarı gir.");
+    f.psk.focus();
     return;
   }
   if (kind === "ipsec" && profile.gw_cert && !prompt && (!v || !v.has_password) && !password) {
-    toast("Parola gerekli.");
+    toast("Parolayı gir.");
+    f.password.focus();
     return;
   }
   if (kind === "ipsec" && !profile.gw_cert && !prompt && (!v || !v.has_password) && (!psk || (!password && !profile.psk_only))) {
-    toast(profile.psk_only ? "IPsec için ön paylaşımlı anahtar gerekli." : "IPsec için ön paylaşımlı anahtar ve parola birlikte gerekli.");
+    toast(profile.psk_only ? "IPsec için ön paylaşımlı anahtarı gir." : "IPsec için ön paylaşımlı anahtarı ve parolayı birlikte gir.");
+    (!psk ? f.psk : f.password).focus();
     return;
   }
   const saved = await call("save_profile", { profile, password, psk });
   selected = saved.id;
   formFor = undefined;
   await refresh();
-  toast("Kaydedildi.");
+  toast(v ? "Kaydedildi." : "Profil eklendi.");
 }
 
+let deleteTimer = null;
 function resetDelete() {
+  clearTimeout(deleteTimer);
   const b = $("btn-delete");
   b.textContent = "Profili sil";
   b.dataset.armed = "";
@@ -460,24 +629,29 @@ function resetDelete() {
 
 async function del() {
   const b = $("btn-delete");
-  if (!b.dataset.armed) {
-    b.textContent = "Emin misin? Tekrar bas";
-    b.dataset.armed = "1";
-    setTimeout(resetDelete, 3000);
-    return;
-  }
   const v = current();
   if (!v) return;
+  if (!b.dataset.armed) {
+    const active = v.conn.state === "connected" || v.conn.state === "connecting";
+    b.textContent = active ? "Bağlantı kesilip silinecek. Onaylamak için yeniden tıkla" : "Silmek için yeniden tıkla";
+    b.dataset.armed = "1";
+    clearTimeout(deleteTimer);
+    deleteTimer = setTimeout(resetDelete, 4000);
+    return;
+  }
+  resetDelete();
+  const name = v.profile.name;
   await call("delete_profile", { id: v.profile.id });
   selected = null;
   formFor = undefined;
-  refresh();
+  await refresh();
+  toast(`“${name}” silindi.`);
 }
 
 async function importFC() {
   const n = await call("import_forticlient");
-  toast(n ? `FortiClient'tan ${n} profil alındı. IPsec profillerinde ön paylaşımlı anahtarı girmen gerekecek.`
-    : "FortiClient'ta yeni profil bulunamadı.");
+  toast(n ? `FortiClient'tan ${n} profil aktarıldı. IPsec profillerinde ön paylaşımlı anahtarı ayarlardan girmen gerekir.`
+    : "FortiClient'ta aktarılacak yeni profil bulunamadı.");
   refresh();
 }
 
@@ -485,9 +659,14 @@ async function checkSetup() {
   const s = await invoke("setup_status");
   const changed = JSON.stringify(s) !== JSON.stringify(setup);
   setup = s;
-  applyPlatform();
-  if (changed) renderDetail();
+  if (changed) {
+    applyPlatform();
+    renderDetail();
+  }
   const b = $("setup");
+  // Yalnız durum değişince yeniden kurulur: kurulum sürerken düğme kilitli kalsın.
+  if (b.dataset.state === s.helper) return;
+  b.dataset.state = s.helper;
   b.replaceChildren();
   if (s.helper !== "ok") {
     b.append(
@@ -496,12 +675,15 @@ async function checkSetup() {
           ? "VPN yardımcısının yeni sürümü var. Güncellemek için bir kez yönetici parolası gerekecek."
           : "Bağlanabilmek için VPN yardımcısını bir kez kurmak gerekiyor (yönetici parolası sorulur)."),
     );
-    const btn = el("button", "primary small", s.helper === "outdated" ? "Güncelle" : "Yardımcıyı kur");
+    const outdated = s.helper === "outdated";
+    const btn = el("button", "primary small", outdated ? "Güncelle" : "Yardımcıyı kur");
     btn.onclick = async () => {
       btn.disabled = true;
       try {
         await call("install_helper");
-        toast("Yardımcı kuruldu.");
+        toast(outdated ? "Yardımcı güncellendi." : "Yardımcı kuruldu.");
+      } catch {
+        // hata bildirildi
       } finally {
         btn.disabled = false;
         checkSetup();
@@ -519,7 +701,35 @@ $("d-trust").onclick = trust;
 $("form").onsubmit = save;
 $("btn-delete").onclick = del;
 $("btn-import").onclick = importFC;
-$("btn-new").onclick = () => select("__new__");
+$("btn-new").onclick = newProfile;
+$("empty-new").onclick = newProfile;
+$("btn-cancel").onclick = cancelEdit;
+$("toast").onclick = () => ($("toast").hidden = true);
+$("btn-copy-log").onclick = async () => {
+  const b = $("btn-copy-log");
+  const ok = await copyText($("log").innerText, $("log"));
+  b.textContent = ok ? "Kopyalandı" : onWindows() ? "Seçildi: Ctrl+C" : "Seçildi: ⌘C";
+  setTimeout(() => (b.textContent = "Günlüğü kopyala"), 2000);
+};
+// Esc: yeni profilden ya da ayarlar formundaki düzenlemeden vazgeç.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+  if (selected === "__new__" || (current() && $("form").contains(document.activeElement))) {
+    e.preventDefault();
+    cancelEdit();
+  }
+});
+// Listede yukarı/aşağı oklarıyla gezinme.
+$("list").addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const items = [...$("list").querySelectorAll(".item")];
+  const i = items.indexOf(document.activeElement);
+  const next = items[i + (e.key === "ArrowDown" ? 1 : -1)];
+  if (i < 0 || !next) return;
+  e.preventDefault();
+  select(next.dataset.id);
+  $("list").querySelector(`.item[aria-current="true"]`)?.focus();
+});
 $("form").kind.onchange = applyKind;
 $("form").ike_version.onchange = applyKind;
 for (const n of ["ask_otp", "ask_username", "remember_password", "connect_on_launch"]) $("form")[n].onchange = applyKind;
@@ -549,7 +759,7 @@ listen("focus-profile", async (e) => {
   const v = current();
   if (v && missingSecret(v)) {
     $("settings").open = true;
-    (v.profile.kind === "ipsec" ? $("form").psk : $("form").password).focus();
+    secretField(v.profile).focus();
   } else if (v && needsPrompt(v.profile)) {
     (v.profile.ask_username ? $("d-user") : $("d-pass")).focus();
   } else if (v && v.profile.ask_otp) {
@@ -565,5 +775,45 @@ setInterval(() => {
   if (v && v.conn.reconnect) $("d-pill").textContent = pillText(v.conn);
 }, 1000);
 
+// ---------- güncelleme ----------
+
+// Kurulum uygulamayı yeniden başlatır ve açık tünelleri keser: tünel varsa
+// ikinci tıklamayla onay istenir. İndirilen paketin imzasını uygulama doğrular.
+function showUpdate(info) {
+  const b = $("update");
+  b.replaceChildren();
+  b.hidden = !info;
+  if (!info) return;
+  b.append(el("span", null, `MultiGate VPN ${info.version} hazır.`));
+  const btn = el("button", "primary small", "Yükle ve yeniden başlat");
+  btn.onclick = async () => {
+    const open = profiles.filter((v) => ["connected", "connecting"].includes(v.conn.state)).length;
+    if (open && !btn.dataset.armed) {
+      btn.dataset.armed = "1";
+      btn.textContent = `${open} tünel kesilecek: onaylamak için yeniden tıkla`;
+      clearTimeout(showUpdate.timer);
+      showUpdate.timer = setTimeout(() => {
+        delete btn.dataset.armed;
+        btn.textContent = "Yükle ve yeniden başlat";
+      }, 6000);
+      return;
+    }
+    clearTimeout(showUpdate.timer);
+    btn.disabled = true;
+    btn.textContent = "İndiriliyor…";
+    try {
+      await call("install_update");
+    } catch {
+      btn.disabled = false;
+      delete btn.dataset.armed;
+      btn.textContent = "Yeniden dene";
+    }
+  };
+  b.append(btn);
+}
+
+listen("update-available", (e) => showUpdate(e.payload));
+
 refresh();
 checkSetup();
+invoke("pending_update").then(showUpdate, () => {});

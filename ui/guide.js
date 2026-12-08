@@ -5,6 +5,10 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Windows'ta pencerenin kendi başlık çubuğu var; kısayol adları da farklı.
+const ON_WINDOWS = /Windows/i.test(navigator.userAgent);
+if (ON_WINDOWS) document.documentElement.dataset.platform = "windows";
+
 // ---------- girdi denetimi ----------
 // Üretilen satırlar FortiGate CLI'ına yapıştırılacağı için tırnak, boşluk
 // ve satır sonu gibi karakterler kabul edilmez.
@@ -46,8 +50,9 @@ function randomPsk(len = 40) {
 }
 
 // ---------- şablonlar ----------
-// platform durumları: "ok" = gerçek ağ geçidinde denendi, "plan" = planlandı,
-// "consider" = değerlendiriliyor, "no" = platformun istemcisi desteklemiyor.
+// platform durumları: "ok" = gerçek ağ geçidinde denendi, "untested" = kodlandı
+// ama denenmedi, "plan" = planlandı, "consider" = değerlendiriliyor,
+// "no" = platformun istemcisi desteklemiyor.
 const TEMPLATES = {
   eap: {
     title: "IKEv2 · Sertifika + EAP",
@@ -69,7 +74,7 @@ const TEMPLATES = {
   },
   xauth: {
     title: "IKEv1 · PSK + XAuth",
-    short: "Eski FortiClient kurulumlarıyla uyumlu. Yeni kurulumda IKEv2 şablonlarından birini seçin.",
+    short: "Eski FortiClient kurulumlarıyla uyumlu. Yeni kurulumda IKEv2 şablonlarından birini seç.",
     platforms: { macOS: "ok", Windows: "no", iPhone: "consider", Android: "consider" },
     needs: ["group"],
   },
@@ -251,24 +256,24 @@ function clientSteps(v) {
   const net = `${v.net.addr}/${v.net.len}`;
   if (v.tpl === "eap") {
     return [
-      ["Windows", `Sunucu: ${v.domain} (IP değil; sertifikadaki adla eşleşmeli). Tür: IKEv2, kimlik doğrulama: EAP (MSCHAPv2). Split tünel açık. MultiGate'in Windows sürümü bu ayarları kendisi kurar (geliştiriliyor); şimdilik Windows'un kendi VPN ayarlarıyla bağlanılabilir.`],
-      ["macOS", `Yeni profil → Tür: IPsec, IKE sürümü: “IKEv2 (sertifika + EAP)”, Sunucu: ${v.domain} (IP değil; sertifikadaki ad), kullanıcı adı ve parola, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}. PSK gerekmez. Ağ geçidinin sertifikası Let's Encrypt kökleriyle ve sunucu adıyla doğrulanır; bunun için FortiGate'te faz 1'in localid'si boş kalmalı (varsayılan).`],
+      ["Windows", `MultiGate VPN'de: Yeni profil → Tür: Fortinet IPsec, IKE sürümü: “IKEv2 (sertifika + EAP)”, Sunucu: ${v.domain} (IP değil; sertifikadaki adla eşleşmeli), kullanıcı adı ve parola. Tüneli Windows'un yerleşik IKEv2 istemcisi kurar; şifreleme ayarları ve tünelden geçecek ağlar ağ geçidinden alınır, profilde ayrıca girilmez. Windows sürümü hâlâ geliştiriliyor: yayımlanmış bir yükleyici yok, derlemeler imzasız. Uygulama olmadan da Windows'un kendi VPN ayarlarıyla bağlanılabilir: tür IKEv2, kimlik doğrulama EAP-MSCHAPv2 (kullanıcı adı ve parola), split tünel açık.`],
+      ["macOS", `Yeni profil → Tür: Fortinet IPsec, IKE sürümü: “IKEv2 (sertifika + EAP)”, Sunucu: ${v.domain} (IP değil; sertifikadaki ad), kullanıcı adı ve parola, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}. PSK gerekmez. Ağ geçidinin sertifikası Let's Encrypt kökleriyle ve sunucu adıyla doğrulanır; bunun için FortiGate'te faz 1'in localid'si boş kalmalı (varsayılan).`],
     ];
   }
   if (v.tpl === "psk") {
     return [
-      ["macOS", `Yeni profil → Tür: IPsec, IKE sürümü: “IKEv2 (yalnız PSK)”, Sunucu: ${v.domain || "ağ geçidi adresi"}, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}.`],
-      ["Windows", "Windows'un IKEv2 istemcisi PSK kabul etmez; Windows kullanıcıları için “Sertifika + EAP” şablonunu kurun."],
+      ["macOS", `Yeni profil → Tür: Fortinet IPsec, IKE sürümü: “IKEv2 (yalnız PSK)”, Sunucu: ${v.domain || "ağ geçidi adresi"}, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}.`],
+      ["Windows", "Windows'un IKEv2 istemcisi PSK kabul etmez; Windows kullanıcıları için “Sertifika + EAP” şablonunu kur."],
     ];
   }
   if (v.tpl === "pskeap") {
     return [
-      ["macOS", `Yeni profil → Tür: IPsec, IKE sürümü: IKEv2, Sunucu: ${v.domain || "ağ geçidi adresi"}, kullanıcı adı ve parola, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}. (Bu birleşim kodlandı ama gerçek ağ geçidinde henüz denenmedi.)`],
-      ["Windows", "Windows'un IKEv2 istemcisi EAP'ta ağ geçidi sertifikası ister; Windows kullanıcıları için “Sertifika + EAP” şablonunu kurun."],
+      ["macOS", `Yeni profil → Tür: Fortinet IPsec, IKE sürümü: “IKEv2 (EAP)”, Sunucu: ${v.domain || "ağ geçidi adresi"}, kullanıcı adı ve parola, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık, Tünelden geçecek ağlar: ${net}. (Bu birleşim kodlandı ama gerçek ağ geçidinde henüz denenmedi.)`],
+      ["Windows", "Windows'un IKEv2 istemcisi EAP'ta ağ geçidi sertifikası ister; Windows kullanıcıları için “Sertifika + EAP” şablonunu kur."],
     ];
   }
   return [
-    ["macOS", `Yeni profil → Tür: IPsec, IKE sürümü: IKEv1, agresif mod açık, Sunucu: ${v.domain || "ağ geçidi adresi"}, kullanıcı adı ve parola, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık.`],
+    ["macOS", `Yeni profil → Tür: Fortinet IPsec, IKE sürümü: “IKEv1 (XAuth)”, agresif mod açık, Sunucu: ${v.domain || "ağ geçidi adresi"}, kullanıcı adı ve parola, Ön paylaşımlı anahtar: yukarıdaki anahtar, DH: 14, PFS açık.`],
     ["Windows", "Windows'un kendi istemcisi IKEv1 + XAuth desteklemez."],
   ];
 }
@@ -340,7 +345,7 @@ function render() {
   const tplName = document.querySelector('input[name="tpl"]:checked').value;
   const t = TEMPLATES[tplName];
   $("t-short").textContent = t.short;
-  $("t-platforms").innerHTML = "";
+  $("t-platforms").replaceChildren();
   for (const [p, s] of Object.entries(t.platforms)) {
     const li = document.createElement("li");
     li.className = "plat " + s;
@@ -352,7 +357,7 @@ function render() {
   }
   const { v, errs } = read();
   $("g-errors").hidden = errs.length === 0;
-  $("g-errors").innerHTML = "";
+  $("g-errors").replaceChildren();
   for (const e of errs) {
     const li = document.createElement("li");
     li.textContent = e;
@@ -360,8 +365,10 @@ function render() {
   }
   $("g-psk").textContent = psk;
   $("cli").textContent = errs.length ? "" : build(v);
+  $("cli").hidden = errs.length > 0;
+  $("cli-empty").hidden = errs.length === 0;
   $("btn-copy").disabled = errs.length > 0;
-  $("client").innerHTML = "";
+  $("client").replaceChildren();
   if (!errs.length) {
     for (const [p, txt] of clientSteps(v)) {
       const dt = document.createElement("dt");
@@ -392,13 +399,13 @@ document.addEventListener("DOMContentLoaded", () => {
       await navigator.clipboard.writeText(text);
       $("btn-copy").textContent = "Kopyalandı";
     } catch {
-      // Pano izni yoksa metni seçili bırak; kullanıcı ⌘C ile kopyalar.
+      // Pano izni yoksa metni seçili bırak; kullanıcı klavyeyle kopyalar.
       const r = document.createRange();
       r.selectNodeContents($("cli"));
       const s = getSelection();
       s.removeAllRanges();
       s.addRange(r);
-      $("btn-copy").textContent = "Seçildi: ⌘C";
+      $("btn-copy").textContent = ON_WINDOWS ? "Seçildi: Ctrl+C" : "Seçildi: ⌘C";
     }
     setTimeout(() => ($("btn-copy").textContent = "Komutları kopyala"), 2000);
   });

@@ -5,6 +5,7 @@ mod badge;
 mod profiles;
 mod ras;
 mod routes;
+mod update;
 mod vpn;
 
 use profiles::{Profile, Store};
@@ -515,6 +516,27 @@ async fn install_helper(handle: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn check_update(handle: AppHandle) -> Result<Option<update::UpdateInfo>, String> {
+    let found = update::check(&handle).await?;
+    rebuild_tray(&handle);
+    Ok(found)
+}
+
+/// Arka plandaki denetimin bulduğu güncelleme (ağa çıkmaz).
+#[tauri::command]
+fn pending_update() -> Option<update::UpdateInfo> {
+    update::pending()
+}
+
+/// Tünelleri düzgünce kapatır, güncellemeyi kurar ve yeniden başlar.
+/// Arayüz, açık tünel varsa önce kullanıcıya sorar.
+#[tauri::command]
+async fn install_update(handle: AppHandle, app: TState<'_, App>) -> Result<(), String> {
+    app.mgr.disconnect_all_blocking();
+    update::install(&handle).await
+}
+
+#[tauri::command]
 async fn quit(handle: AppHandle, app: TState<'_, App>) -> Result<(), String> {
     app.mgr.disconnect_all_blocking();
     handle.exit(0);
@@ -600,6 +622,16 @@ fn rebuild_tray(handle: &AppHandle) {
             true,
             Some("CmdOrCtrl+,"),
         )?)?;
+        if let Some(u) = update::pending() {
+            menu.append(&PredefinedMenuItem::separator(handle)?)?;
+            menu.append(&MenuItem::with_id(
+                handle,
+                "update",
+                format!("Güncelleme var: {}…", u.version),
+                true,
+                None::<&str>,
+            )?)?;
+        }
         menu.append(&PredefinedMenuItem::separator(handle)?)?;
         menu.append(&MenuItem::with_id(
             handle,
@@ -651,6 +683,13 @@ fn on_menu(handle: &AppHandle, id: &str) {
     };
     match id {
         "open" => show_window(handle, None),
+        // Kurulum pencereden, onayla: açık tüneller kesilecek.
+        "update" => {
+            show_window(handle, None);
+            if let Some(info) = update::pending() {
+                let _ = handle.emit("update-available", info);
+            }
+        }
         "disconnect-all" => {
             for id in app.mgr.active_ids() {
                 app.mgr.disconnect(&id);
@@ -713,6 +752,7 @@ fn main() {
         }
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -757,6 +797,11 @@ fn main() {
             rebuild_tray(app.handle());
 
             mgr.watch();
+            // GitHub'da yeni sürüm var mı (açılıştan 20 sn sonra, sonra 6 saatte bir).
+            update::spawn_checker(app.handle().clone(), |h| {
+                let h2 = h.clone();
+                let _ = h.run_on_main_thread(move || rebuild_tray(&h2));
+            });
             // Eski sürümden geçiş: hangi profillerin gizli bilgisi olduğunu bir
             // kez Anahtar Zinciri'nden öğren (izin sorusu açabilir), ana iş
             // parçacığının dışında.
@@ -796,6 +841,9 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            check_update,
+            pending_update,
+            install_update,
             list_profiles,
             save_profile,
             delete_profile,

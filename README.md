@@ -42,6 +42,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **WireGuard configs stay safe.** Paste a config or open a `.conf` file. It is stored in the Keychain, and `PreUp`/`PostUp`-style hooks, which would run shell commands as root, are refused.
 - **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks. The log is also written to `~/Library/Logs/MultiGate VPN/<profile>.log` (kept to about 1 MiB plus one older file), together with route-analysis results and warnings.
 - **No orphaned tunnels.** However the app ends (Quit, a crash, Force Quit, logging out), its tunnels go down with it.
+- **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it.
 
 ## How it works
 
@@ -132,6 +133,7 @@ Move the app to `/Applications` if you want to keep it.
   - with IKEv2, FortiGate sends its split-tunnel networks in a way strongSwan does not read, so the tunnel becomes a full tunnel unless either the gateway's phase 2 local selector is set to those networks (`set src-subnet …` in `phase2-interface`) or you list them in the profile under **Networks through the tunnel** (with IKEv1 only one network can be listed there).
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
+- **Automatic updates have not been tried end to end yet.** 0.5.1 is the first release that contains the updater, so the first real update will be the one to 0.5.2. Until then, if the update banner does not work, download the new version from the Releases page.
 
 ## Windows (in development)
 

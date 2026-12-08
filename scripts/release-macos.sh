@@ -9,6 +9,10 @@
 # NOTARIZE_ENV is optional. It is a file that sets APPLE_API_KEY,
 # APPLE_API_ISSUER and APPLE_API_KEY_PATH. Without it the build is signed
 # but not notarized (fine for local testing, not for distribution).
+#
+# The auto-update archive (MultiGate VPN.app.tar.gz + .sig) is signed with
+# the updater key. UPDATER_KEY defaults to ~/.tauri/multigate-updater.key;
+# its password is read from "$UPDATER_KEY.password".
 set -euo pipefail
 
 : "${APPLE_SIGNING_IDENTITY:?set APPLE_SIGNING_IDENTITY to your Developer ID Application identity}"
@@ -24,6 +28,13 @@ else
   unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
   bundles=app
 fi
+
+UPDATER_KEY=${UPDATER_KEY:-$HOME/.tauri/multigate-updater.key}
+[ -r "$UPDATER_KEY" ] && [ -r "$UPDATER_KEY.password" ] \
+  || { echo "updater key not found: $UPDATER_KEY (+ .password)" >&2; exit 1; }
+TAURI_SIGNING_PRIVATE_KEY=$(cat "$UPDATER_KEY")
+TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$(cat "$UPDATER_KEY.password")
+export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
 rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
 
@@ -58,4 +69,5 @@ if [ -n "${NOTARIZE_ENV:-}" ]; then
   spctl -a -t open --context context:primary-signature "$dmg"
   echo "$dmg"
 fi
+ls "$out"/macos/*.app.tar.gz "$out"/macos/*.app.tar.gz.sig
 echo "$app"

@@ -122,6 +122,16 @@ Everything above is about macOS. The Windows version is not released yet: no ins
 
 Other programs running as your user can read and change your phone book and your Credential Manager entries, as with any per-user data. That is the same exposure as Windows' own VPN settings.
 
+## Automatic updates
+
+The app checks `https://github.com/hzkucuk/multigate-vpn/releases/latest/download/latest.json` over HTTPS, 20 seconds after it starts and every 6 hours after that. The request carries no profile data.
+
+- **Signature.** Every installer and archive is signed with a minisign key when the release is built. The public key is built into the app (`plugins.updater.pubkey` in `tauri.conf.json`). The updater downloads the file, checks its signature against that key and refuses it if they do not match. A compromised GitHub account or a forged `latest.json` cannot install code unless it also has the private key.
+- **Private key.** The key is kept offline on the maintainer's machine and, for the Windows builds, as an encrypted GitHub Actions secret. If it is lost, existing installs can no longer be updated automatically; if it leaks, an attacker who can also serve `latest.json` could push an update. In either case a new key is shipped in a manually downloaded release.
+- **No silent installs.** A found update is only shown. It is installed when you confirm it in the window; the app then closes its tunnels, installs and restarts. On Windows the NSIS installer runs in passive mode (a progress bar, no questions).
+- **macOS.** Builds are not yet signed with a Developer ID or notarized, so Gatekeeper's own checks do not add anything; the minisign signature is the check that matters. The helper is not updated by the updater: after an update the app asks you to reinstall the helper (its version must match the app's), which needs your administrator password as before.
+- **Not yet tested end to end.** 0.5.1 is the first release with the updater.
+
 ## Reporting a vulnerability
 
 Please open a GitHub security advisory ("Report a vulnerability" on the Security tab) rather than a public issue.

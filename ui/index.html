@@ -13,10 +13,10 @@
       <h1>MultiGate VPN</h1>
       <span id="count" class="count"></span>
     </div>
-    <ul id="list" class="list"></ul>
+    <ul id="list" class="list" aria-label="Profiller"></ul>
     <div class="side-foot">
       <button id="btn-new" class="ghost">+ Yeni profil</button>
-      <button id="btn-import" class="ghost">FortiClient'tan al</button>
+      <button id="btn-import" class="ghost">FortiClient'tan aktar</button>
       <a href="guide.html" class="ghost guide-link">FortiGate kurulum rehberi</a>
     </div>
   </aside>
@@ -24,10 +24,15 @@
   <main class="main">
     <div class="drag" data-tauri-drag-region></div>
     <div id="setup" class="banner" hidden></div>
-    <div id="toast" class="toast" hidden></div>
+    <div id="update" class="banner info" role="status" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" title="Kapatmak için tıkla" hidden></div>
 
-    <section id="empty" class="empty">
-      <p>Soldan bir profil seç.</p>
+    <section id="empty" class="empty" hidden>
+      <div>
+        <h2 id="empty-title"></h2>
+        <p id="empty-text"></p>
+        <button id="empty-new" class="primary">Yeni profil ekle</button>
+      </div>
     </section>
 
     <section id="detail" hidden>
@@ -38,22 +43,22 @@
         </div>
         <div class="actions">
           <span id="d-pill" class="pill"></span>
-          <input id="d-otp" class="otp" placeholder="Doğrulama kodu" inputmode="numeric" autocomplete="one-time-code" hidden>
+          <input id="d-otp" class="otp" placeholder="Doğrulama kodu" aria-label="Doğrulama kodu" inputmode="numeric" autocomplete="one-time-code" hidden>
           <button id="d-toggle" class="primary"></button>
         </div>
       </header>
 
       <div id="d-cred" class="cred" hidden>
-        <input id="d-user" placeholder="Kullanıcı adı" autocomplete="off" spellcheck="false">
-        <input id="d-pass" type="password" placeholder="Parola" autocomplete="off">
-        <span class="hint">Parola saklanmaz; bu bağlantı ve kopunca yeniden bağlanmak için uygulama açık kaldıkça bellekte tutulur.</span>
+        <input id="d-user" placeholder="Kullanıcı adı" aria-label="Kullanıcı adı" autocomplete="off" spellcheck="false">
+        <input id="d-pass" type="password" placeholder="Parola" aria-label="Parola" autocomplete="off">
+        <span class="hint">Parola kaydedilmez. Bağlantı koparsa yeniden bağlanabilmek için uygulama açık kaldıkça bellekte tutulur.</span>
       </div>
 
       <div id="d-engine" class="box warn" hidden></div>
-      <div id="d-error" class="box error" hidden>
+      <div id="d-error" class="box error" role="alert" hidden>
         <p id="d-error-text"></p>
         <div id="d-cert" hidden>
-          <p class="muted">Sunucunun sertifika parmak izi. Karşı taraftaki sertifikayla aynı olduğundan eminsen güven:</p>
+          <p class="muted">Sunucunun sertifika parmak izi aşağıda. Ağ geçidindeki sertifikayla aynı olduğundan eminsen güven:</p>
           <code id="d-cert-hash" class="hash"></code>
           <button id="d-trust" class="primary small">Bu sertifikaya güven ve bağlan</button>
         </div>
@@ -71,7 +76,7 @@
         <summary>Ayarlar</summary>
         <form id="form" autocomplete="off">
           <div class="row">
-            <label class="grow">Ad<input name="name" required maxlength="64"></label>
+            <label class="grow">Ad<input name="name" required maxlength="64" placeholder="Örn. Merkez ofis"></label>
             <label class="kind">Tür
               <select name="kind">
                 <option value="fortinet">Fortinet SSL VPN</option>
@@ -81,6 +86,7 @@
               </select>
             </label>
           </div>
+          <p id="win-note" class="hint" hidden>Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) profilleri kullanılabilir. Tüneli Windows'un yerleşik IKEv2 istemcisi kurar; şifreleme ayarları ve tünelden geçecek ağlar ağ geçidinden alınır.</p>
           <label data-kinds="openconnect">Protokol
             <select name="oc_protocol">
               <option value="anyconnect">Cisco AnyConnect / ocserv</option>
@@ -108,7 +114,7 @@
                 <option value="2cert">IKEv2 (sertifika + EAP)</option>
               </select>
             </label>
-            <label class="grow">DH grubu
+            <label class="grow" data-nowin>DH grubu
               <select name="dh_group">
                 <option value="2">2 (modp1024, zayıf)</option>
                 <option value="5">5 (modp1536)</option>
@@ -121,43 +127,43 @@
               </select>
             </label>
           </div>
-          <div class="row" data-kinds="ipsec">
-            <label class="grow">Yerel kimlik <span class="muted">(Local ID, çoğu zaman boş)</span><input name="local_id" class="mono"></label>
+          <div class="row" data-kinds="ipsec" data-nowin>
+            <label class="grow"><span>Yerel kimlik <span class="muted">(Local ID, çoğu zaman boş)</span></span><input name="local_id" class="mono"></label>
             <label class="check"><input name="pfs" type="checkbox"> PFS</label>
             <label class="check" data-ike="1"><input name="aggressive" type="checkbox"> Agresif mod</label>
           </div>
-          <label data-kinds="ipsec">Tünelden geçecek ağlar <span class="muted">(boşsa ağ geçidi belirler)</span>
-            <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="192.168.10.0/24"></textarea>
-            <span class="hint">Her satıra bir ağ (IKEv1'de yalnızca bir). Ağ geçidi bütün trafiği isterse (tam tünel) buraya şirket ağlarını yazın; yalnızca bunlar tünelden geçer.</span>
+          <label data-kinds="ipsec" data-nowin><span>Tünelden geçecek ağlar <span class="muted">(boşsa ağ geçidi belirler)</span></span>
+            <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="203.0.113.0/24"></textarea>
+            <span class="hint">Her satıra bir ağ (IKEv1'de yalnızca bir tane). Ağ geçidi bütün trafiği tünele almak isterse (tam tünel) buraya şirket ağlarını yaz; yalnızca bunlar tünelden geçer.</span>
           </label>
           <label data-kinds="wireguard">WireGuard yapılandırması
             <textarea name="wgconf" rows="9" class="mono" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.8.0.2/32&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 10.8.0.0/24&#10;Endpoint = vpn.example.com:51820"></textarea>
-            <span class="hint">Anahtar Zinciri'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>
+            <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. PreUp/PostUp gibi komut satırları güvenlik nedeniyle kabul edilmez. <a href="#" id="wg-file">.conf dosyasından al…</a></span>
             <input type="file" id="wg-file-input" accept=".conf,text/plain" hidden>
           </label>
           <div class="row" data-kinds="fortinet openconnect">
-            <label class="grow" data-kinds="fortinet">Realm <span class="muted">(çoğu zaman boş)</span><input name="realm" class="mono"></label>
-            <label class="grow" data-kinds="openconnect">Grup <span class="muted">(authgroup, çoğu zaman boş)</span><input name="authgroup"></label>
+            <label class="grow" data-kinds="fortinet"><span>Realm <span class="muted">(çoğu zaman boş)</span></span><input name="realm" class="mono"></label>
+            <label class="grow" data-kinds="openconnect"><span>Grup <span class="muted">(authgroup, çoğu zaman boş)</span></span><input name="authgroup"></label>
             <label class="check"><input name="ask_otp" type="checkbox"> Doğrulama kodu iste</label>
           </div>
-          <label data-kinds="fortinet openconnect">Güvenilen sertifikalar <span class="muted">(her satıra bir tane)</span>
+          <label data-kinds="fortinet openconnect"><span>Güvenilen sertifikalar <span class="muted">(her satıra bir tane)</span></span>
             <textarea name="trusted_certs" rows="2" class="mono" spellcheck="false"></textarea>
           </label>
           <fieldset class="opts">
             <legend>Bağlantı</legend>
             <label class="opt"><input name="auto_reconnect" type="checkbox">
               <span>Bağlantı koparsa yeniden bağlan
-                <span class="hint">Bağlıyken düşerse 5, 10, 30 sn, sonra dakikada bir yeniden dener. “Bağlantıyı kes”, çıkış ya da yanlış parola denemeyi durdurur.</span>
+                <span class="hint">Bağlantı düşerse 5, 10 ve 30 saniye sonra, ardından dakikada bir yeniden dener. “Bağlantıyı kes”, uygulamadan çıkmak ya da yanlış parola denemeleri durdurur.</span>
               </span>
             </label>
             <label class="opt"><input name="connect_on_launch" type="checkbox">
               <span>Uygulama açılınca bağlan
-                <span class="hint">Yeniden bağlanmayla birlikte bağlantı hep açık kalır.</span>
+                <span class="hint">Yeniden bağlanma da açıksa bağlantı hep açık kalır.</span>
               </span>
             </label>
             <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="remember_password" type="checkbox">
-              <span>Parolayı Anahtar Zinciri'nde sakla
-                <span class="hint">Kapalıysa her bağlantıda sorulur<span data-kinds="ipsec">; ön paylaşımlı anahtar yine saklanır</span>.</span>
+              <span><span>Parolayı <span data-vault>Anahtar Zinciri</span>'nde sakla</span>
+                <span class="hint">Kapalıysa her bağlantıda sorulur<span data-kinds="ipsec" data-psk>; ön paylaşımlı anahtar yine saklanır</span>.</span>
               </span>
             </label>
             <label class="opt" data-kinds="fortinet openconnect ipsec" data-user><input name="ask_username" type="checkbox">
@@ -169,14 +175,19 @@
           </fieldset>
           <div class="form-actions">
             <button type="button" id="btn-delete" class="danger">Profili sil</button>
-            <button type="submit" class="primary">Kaydet</button>
+            <span class="spacer"></span>
+            <button type="button" id="btn-cancel" title="Değişiklikleri at (Esc)">Vazgeç</button>
+            <button type="submit" id="btn-save" class="primary">Kaydet</button>
           </div>
         </form>
       </details>
 
       <details class="card" id="logbox" open>
         <summary>Günlük</summary>
-        <pre id="log" class="log"></pre>
+        <pre id="log" class="log" tabindex="0" aria-label="Bağlantı günlüğü"></pre>
+        <div class="log-actions">
+          <button type="button" id="btn-copy-log" class="small">Günlüğü kopyala</button>
+        </div>
       </details>
     </section>
   </main>
