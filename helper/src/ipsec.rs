@@ -987,7 +987,8 @@ fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &st
     Ok(())
 }
 
-/// Profilin IKE SA'sı: (kurulu mu, sanal IP'ler).
+/// Profilin IKE SA'sı: (ayakta mı, sanal IP'ler). Yeniden anahtarlanan SA
+/// da ayakta sayılır (bkz. `ike_alive`).
 fn sa_state(id: &str) -> Option<(bool, Vec<String>)> {
     let mut v = Vici::open().ok()?;
     v.register("list-sa").ok()?;
@@ -1000,7 +1001,7 @@ fn sa_state(id: &str) -> Option<(bool, Vec<String>)> {
                 return;
             }
             if let Some(V::M(sa)) = m.get(id) {
-                let up = sa.str("state").as_deref() == Some("ESTABLISHED");
+                let up = sa.str("state").as_deref().is_some_and(ike_alive);
                 if up || found.is_none() {
                     found = Some((up, sa.strs("local-vips")));
                 }
@@ -1010,6 +1011,67 @@ fn sa_state(id: &str) -> Option<(bool, Vec<String>)> {
     .ok()?;
     found
 }
+
+/// charon günlük satırı: karşı tarafın gönderdiği kimlik gibi değerler
+/// içerebilir. Satır sonları ve öbür kontrol karakterleri (ESC vb.)
+/// boşluğa çevrilir, MULTIGATE- ile başlayan satırlar öneklenir; uygulama
+/// sahte bir işaret satırı göremez.
+fn charon_line(t: &str) -> String {
+    let t: String = t
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::engine_line(&t).into_owned()
+}
+
+/// IKE SA durumu tünelin ayakta olduğunu mu gösteriyor? Yeniden
+/// anahtarlama sırasında eski SA REKEYING/REKEYED olur, yenisi henüz
+/// kurulurken trafik eski SA'dan akmaya devam eder.
+fn ike_alive(state: &str) -> bool {
+    matches!(state, "ESTABLISHED" | "REKEYING" | "REKEYED")
+}
+
+/// Trafiği taşıyan CHILD SA'lardan biri kurulu (ya da yeniden
+/// anahtarlanıyor) mu? IKE SA ayakta kalıp CHILD SA silinirse tünel ölüdür.
+fn child_alive(sa: &Msg) -> bool {
+    let Some(V::M(children)) = sa.get("child-sas") else {
+        return false;
+    };
+    children.0.iter().any(|(_, c)| {
+        matches!(c, V::M(c) if matches!(
+            c.str("state").as_deref(),
+            Some("INSTALLED" | "INSTALLING" | "REKEYING" | "REKEYED" | "UPDATING")
+        ))
+    })
+}
+
+/// Bekçi için: Some(true) ayakta, Some(false) SA yok ya da ölü, None
+/// charon'a sorulamadı (geçici bir vici hatası tüneli düşürmez).
+fn sa_alive(id: &str) -> Option<bool> {
+    let mut v = Vici::open().ok()?;
+    v.register("list-sa").ok()?;
+    let mut alive = false;
+    v.call(
+        "list-sas",
+        Msg::default().kv("ike", id).kv("noblock", "yes"),
+        &mut |name, m| {
+            if name != "list-sa" {
+                return;
+            }
+            if let Some(V::M(sa)) = m.get(id) {
+                alive |= sa.str("state").as_deref().is_some_and(ike_alive) && child_alive(sa);
+            }
+        },
+    )
+    .ok()?;
+    Some(alive)
+}
+
+/// Bekçinin tüneli kapalı sayması için üst üste gereken olumsuz denetim
+/// (3 sn arayla): tek bir geçici hata ya da yeniden anahtarlama anı
+/// tüneli indirmesin.
+const DOWN_CHECKS: u32 = 3;
+const _: () = assert!(DOWN_CHECKS >= 2);
 
 /// charon'da bu kimlikle yüklü bir bağlantı var mı?
 pub fn loaded(id: &str) -> bool {
@@ -1156,7 +1218,7 @@ pub fn up(args: &[String]) -> R<u8> {
             &mut |name, m| {
                 if name == "control-log" {
                     if let Some(t) = m.str("msg") {
-                        say!("{t}");
+                        say!("{}", charon_line(&t));
                     }
                 }
             },
@@ -1191,6 +1253,7 @@ pub fn up(args: &[String]) -> R<u8> {
 
     // Bekçi: uygulama kapanırsa indir; SA karşı taraftan düşerse çık.
     let mut checked = Instant::now();
+    let mut misses = 0u32;
     let code = loop {
         thread::sleep(Duration::from_millis(300));
         if stop() {
@@ -1199,9 +1262,18 @@ pub fn up(args: &[String]) -> R<u8> {
         }
         if checked.elapsed() >= Duration::from_secs(3) {
             checked = Instant::now();
-            if !sa_state(&id).is_some_and(|(up, _)| up) {
-                say!("MULTIGATE-INFO: IPsec bağlantısı kapandı");
-                break 1;
+            match sa_alive(&id) {
+                Some(true) => misses = 0,
+                state => {
+                    misses += 1;
+                    if misses >= DOWN_CHECKS {
+                        say!("MULTIGATE-INFO: IPsec bağlantısı kapandı");
+                        break 1;
+                    }
+                    if state.is_none() {
+                        say!("MULTIGATE-INFO: charon'a sorulamadı, yeniden denenecek");
+                    }
+                }
             }
         }
     };
@@ -1224,6 +1296,10 @@ pub fn status_lines() -> Vec<String> {
         // Bekçisi olmayan (sahipsiz) bağlantılar açık tünel sayılmaz.
         .filter(|id| crate::valid_id(id) && id_busy(id))
         .filter_map(|id| {
+            // CHILD SA'ya burada bakılmaz: tek bir anlık denetim yeniden
+            // anahtarlama boşluğuna denk gelip açık tüneli kapalı
+            // gösterebilir. O kararı bekçi verir (DOWN_CHECKS): tüneli ölü
+            // bulursa indirip çıkar, kilit (id_busy) düşer.
             let (up, vips) = sa_state(&id)?;
             up.then(|| {
                 let iface = vips.first().and_then(|ip| iface_for(ip));
@@ -1558,6 +1634,33 @@ mod tests {
             }
             assert!(parse_opts(&s(&a)).is_err(), "{a:?}");
         }
+    }
+
+    #[test]
+    fn charon_lines_cannot_forge_marks() {
+        assert_eq!(
+            charon_line("received IDr x\nMULTIGATE-EXIT: 0"),
+            "received IDr x MULTIGATE-EXIT: 0"
+        );
+        assert!(charon_line("MULTIGATE-IPSEC-UP: 1.2.3.4 utun9").starts_with("motor: "));
+        assert_eq!(charon_line("selected proposal"), "selected proposal");
+        assert_eq!(charon_line("a\u{1b}[2Jb\0c"), "a [2Jb c");
+    }
+
+    #[test]
+    fn rekeying_counts_as_alive() {
+        for s in ["ESTABLISHED", "REKEYING", "REKEYED"] {
+            assert!(ike_alive(s), "{s}");
+        }
+        for s in ["CONNECTING", "DELETING", "DESTROYING", "CREATED", "PASSIVE"] {
+            assert!(!ike_alive(s), "{s}");
+        }
+        let child = |st: &str| Msg::default().sec("c1", Msg::default().kv("state", st));
+        let sa = |st: &str| Msg::default().sec("child-sas", child(st));
+        assert!(child_alive(&sa("INSTALLED")));
+        assert!(child_alive(&sa("REKEYING")));
+        assert!(!child_alive(&sa("DELETING")));
+        assert!(!child_alive(&Msg::default()));
     }
 
     #[test]

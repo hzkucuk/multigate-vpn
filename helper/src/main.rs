@@ -83,7 +83,8 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            say_err!("MULTIGATE-ERROR: {e}");
+            // Hata metni charon'dan (karşı taraftan) gelebilir: tek satır kalsın.
+            say_err!("MULTIGATE-ERROR: {}", e.replace(['\r', '\n'], " "));
             ExitCode::from(2)
         }
     }
