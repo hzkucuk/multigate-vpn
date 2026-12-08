@@ -604,6 +604,55 @@ fn quote(s: &str) -> String {
     }
 }
 
+/// stdin'den bir satır (en çok 1024 bayt), satır sonu atılır.
+// Uygulama bunları yalnız Windows'ta kullanır (macOS'ta yardımcı okur).
+#[allow(dead_code)]
+fn input_line(r: &mut impl std::io::BufRead) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let mut s = String::new();
+    r.take(1024).read_line(&mut s).map_err(|e| e.to_string())?;
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Parola: boş değil, en çok 256 bayt, kontrol karakteri ve baş/son boşluk yok.
+// Uygulama bunları yalnız Windows'ta kullanır (macOS'ta yardımcı okur).
+#[allow(dead_code)]
+fn password_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control()) && s.trim() == s
+}
+
+/// Tünel sürecinin stdin'i: parola satırı (kullanıcı yoksa boş), yapılandırma
+/// uzunluğu satırı, sonra o kadar bayt yapılandırma. stdin tünel boyunca açık
+/// kaldığı için EOF'a güvenilmez; sonrasındaki baytlara dokunulmaz.
+/// macOS yardımcısı (`ovpn-up`) ve Windows tünel süreci (`--ovpn-tunnel`)
+/// aynı biçimi okur.
+#[allow(dead_code)]
+pub fn read_input(
+    r: &mut impl std::io::BufRead,
+    has_user: bool,
+) -> Result<(String, String), String> {
+    let password = input_line(r)?;
+    let len: usize = input_line(r)?
+        .trim()
+        .parse()
+        .map_err(|_| "yapılandırma uzunluğu okunamadı")?;
+    if len == 0 || len > MAX_LEN {
+        return Err("OpenVPN yapılandırması boş ya da çok büyük".into());
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)
+        .map_err(|_| "yapılandırma eksik geldi")?;
+    let raw = String::from_utf8(buf).map_err(|_| "yapılandırma UTF-8 değil")?;
+    if has_user {
+        if !password_ok(&password) {
+            return Err("parola boş ya da geçersiz karakter içeriyor".into());
+        }
+    } else if !password.is_empty() {
+        return Err("kullanıcı adı olmadan parola verilemez".into());
+    }
+    Ok((password, raw))
+}
+
 /// OpenVPN istemci yapılandırmasını izin listesinden geçirir.
 pub fn sanitize(conf: &str) -> Result<Sanitized, String> {
     if conf.len() > MAX_LEN {

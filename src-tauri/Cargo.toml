@@ -1,6 +1,6 @@
 [package]
 name = "multigate-vpn"
-version = "0.6.0"
+version = "0.7.0"
 description = "Connect to several VPN gateways at once from the menu bar or system tray"
 license = "MIT"
 repository = "https://github.com/hzkucuk/multigate-vpn"
@@ -18,14 +18,28 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["n
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 plist = "1"
 libc = "0.2"
+zeroize = "1"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_Rras",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]

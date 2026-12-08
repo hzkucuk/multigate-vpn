@@ -36,11 +36,11 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user) and IPsec profiles that use a pre-shared key (name, gateway, user, IKE version, DH group, PFS, mode, local ID). FortiClient stores the pre-shared key encrypted, so you type it in once yourself.
 - **Fortinet IPsec through strongSwan.** IKEv1 aggressive mode (main mode optional) with a pre-shared key and XAuth, a virtual IP through mode-config, and the split-tunnel networks the gateway sends. IKEv2 is available as an option, with a pre-shared key and EAP, with the pre-shared key alone (0.3.1), or with a gateway certificate and EAP (0.4.0): the gateway proves itself with a Let's Encrypt certificate for its domain name, users sign in with a username and password, and there is no pre-shared key. You can set the DH group (2, 5, 14, 15, 16, 19, 20, 21), PFS, the local ID and, if needed, the networks that go through the tunnel. New in 0.3. IKEv1 with XAuth, IKEv2 with the pre-shared key alone and IKEv2 with certificate + EAP have been tested against real FortiGates; IKEv2 with PSK + EAP has not yet.
 - **FortiGate setup guide.** Click **FortiGate kurulum rehberi** (FortiGate setup guide) in the sidebar of the profile window. Pick one of four dial-up IPsec templates (IKEv2 certificate + EAP, IKEv2 PSK only, IKEv2 PSK + EAP, IKEv1 PSK + XAuth) and enter your values. The page generates the FortiGate CLI commands and the matching client profile settings, and shows which platforms each template has been tested on. The commands are built locally and are not sent anywhere. See [docs/FORTIGATE.md](docs/FORTIGATE.md).
-- **Secrets stay in the macOS Keychain.** Passwords, IPsec pre-shared keys, and WireGuard and OpenVPN configs are never written to the profile file.
+- **Secrets stay in the macOS Keychain** (Windows Credential Manager on Windows). Passwords, IPsec pre-shared keys, and WireGuard and OpenVPN configs are never written to the profile file.
 - **Certificate trust on first use** (SSL VPN and OpenConnect). An unknown gateway certificate is shown with its SHA-256 digest, and you approve it with one click.
 - **FortiToken / OTP support** for SSL VPN and OpenConnect profiles. Turn it on per profile and the app asks for the code before connecting. IPsec profiles do not support it yet.
 - **WireGuard configs stay safe.** Paste a config or open a `.conf` file. It is stored in the Keychain, and `PreUp`/`PostUp`-style hooks, which would run shell commands as root, are refused.
-- **OpenVPN profiles** (new in 0.6.0, macOS only, not yet tested against a real server). Paste a `.ovpn` config or open the file. It is stored in the Keychain and checked against an allow-list of client options: options that run scripts, load plugins or read files are refused, and certificates and keys must be inline (`<ca>…</ca>`). The app asks for a username and password only if the config contains `auth-user-pass`. The server certificate is checked by OpenVPN against the config's own `<ca>` (or `peer-fingerprint`), not through the trust-on-first-use prompt. See [OpenVPN limits](#openvpn-limits) below.
+- **OpenVPN profiles** (macOS since 0.6.0, Windows new in 0.7.0; not yet tested against a production server). Paste a `.ovpn` config or open the file. It is stored in the Keychain and checked against an allow-list of client options: options that run scripts, load plugins or read files are refused, and certificates and keys must be inline (`<ca>…</ca>`). The app asks for a username and password only if the config contains `auth-user-pass`. The server certificate is checked by OpenVPN against the config's own `<ca>` (or `peer-fingerprint`), not through the trust-on-first-use prompt. See [OpenVPN limits](#openvpn-limits) below.
 - **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks. The log is also written to `~/Library/Logs/MultiGate VPN/<profile>.log` (kept to about 1 MiB plus one older file), together with route-analysis results and warnings.
 - **No orphaned tunnels.** However the app ends (Quit, a crash, Force Quit, logging out), its tunnels go down with it.
 - **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it.
@@ -53,7 +53,7 @@ MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**.
 - **[strongSwan](https://www.strongswan.org/)** (`charon`) for **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 certificate + EAP or IKEv2 PSK only)
 - **[OpenConnect](https://www.infradead.org/openconnect/)** for Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 and Array
 - **[WireGuard](https://www.wireguard.com/)** (`wg-quick` and `wireguard-go`)
-- **[OpenVPN](https://openvpn.net/community/)** 2.7 for `.ovpn` profiles (macOS only)
+- **[OpenVPN](https://openvpn.net/community/)** 2.7 for `.ovpn` profiles (Homebrew on macOS, the official OpenVPN Community installer on Windows)
 
 ```
  menu bar / window (Tauri, HTML)
@@ -67,7 +67,7 @@ MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**.
 
 All IPsec profiles share one `charon` process, because only one process can listen on UDP 500 and 4500. The helper starts it for the first IPsec connection and stops it when the last one closes.
 
-This is the macOS design. The Windows version, still in development, uses Windows' built-in IKEv2 client instead and needs no root helper (see [below](#windows-in-development)).
+This is the macOS design. The Windows version, still in development, has no root helper: IPsec uses Windows' built-in IKEv2 client, and OpenVPN uses the Interactive Service that comes with the official OpenVPN installer (see [below](#windows-in-development)).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 
@@ -77,7 +77,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Available |
 | Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard already run there, so most of the work is packaging. |
-| Windows | 🛠 In development, first release coming soon. Fortinet **IPsec** IKEv2 (certificate + EAP) only, through Windows' built-in IKEv2 client. Not released yet: no installer, unsigned. See [Windows (in development)](#windows-in-development). OpenVPN on Windows is planned. Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
+| Windows | 🛠 In development, first release coming soon. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Not released yet: no installer, unsigned. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
 
 All platforms will share one version number.
@@ -88,7 +88,7 @@ All platforms will share one version number.
 | Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 certificate + EAP, IKEv2 PSK only) | ✅ via strongSwan, new in 0.3. IKEv1 XAuth, IKEv2 PSK only and IKEv2 certificate + EAP (new in 0.4) tested against real FortiGates; 🧪 IKEv2 PSK + EAP not yet tested, field reports welcome. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 via OpenConnect. New in 0.2, not yet tested against real servers; field reports welcome. |
 | WireGuard | 🧪 via wg-quick. New in 0.2, not yet tested against real servers; field reports welcome. |
-| OpenVPN | 🧪 via OpenVPN 2.7 (Homebrew), macOS only. New in 0.6.0, not yet tested against real servers; field reports welcome. Windows and Linux: 🛠 planned. |
+| OpenVPN | 🧪 via OpenVPN 2.7. macOS (Homebrew) new in 0.6.0, not yet tested against real servers. Windows (OpenVPN Community 2.7+) new in 0.7.0, tested only against a test server in a virtual machine, not yet through the app's window or against a production server. Field reports welcome. Linux: 🛠 planned. |
 
 ✅ tested against real gateways · 🧪 implemented, not yet tested against real gateways · 🛠 planned
 
@@ -122,6 +122,7 @@ Move the app to `/Applications` if you want to keep it.
 ## Good to know
 
 - **Ask for split tunnelling.** Two tunnels can only coexist if neither gateway pushes a default route. MultiGate VPN warns you when one does.
+- **IPsec after a reconnect (fixed in 0.7.0).** In earlier versions, after a FortiGate dropped and the app reconnected, an IPsec tunnel could show as connected while its network was routed past the tunnel, so nothing behind it was reachable. Disconnecting every IPsec profile at once and connecting again fixes it there. From 0.7.0 the helper installs and checks these routes itself and repairs them while the tunnel is up.
 - **Overlapping customer networks** cannot be reached through two tunnels at once. The app shows which subnets clash, and only one tunnel can carry traffic to them.
 - **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. For gateways on those releases, use a **Fortinet IPsec** profile. IPsec support is new in 0.3. IKEv1 with XAuth, IKEv2 with the pre-shared key alone and IKEv2 with certificate + EAP have been tested against real FortiGates; IKEv2 with PSK + EAP has not yet. Please report what works and what does not.
 - **IPsec limits in 0.4:**
@@ -140,7 +141,9 @@ Move the app to `/Applications` if you want to keep it.
 
 ### OpenVPN limits
 
-OpenVPN support is new in 0.6.0 and has **not been tested against a real OpenVPN server yet**. It is macOS only. It needs Homebrew's OpenVPN 2.7 or later (`brew install openvpn`; the helper looks for `openvpn` in `/opt/homebrew/sbin` and `/opt/homebrew/opt/openvpn/sbin`, or the `/usr/local` equivalents on Intel Macs). The config is checked when you save the profile, so a refused line is reported right away.
+OpenVPN support is new in 0.6.0 on macOS and in 0.7.0 on Windows. It has **not been tested against a production OpenVPN server yet**. On macOS it needs Homebrew's OpenVPN 2.7 or later (`brew install openvpn`; the helper looks for `openvpn` in `/opt/homebrew/sbin` and `/opt/homebrew/opt/openvpn/sbin`, or the `/usr/local` equivalents on Intel Macs). On Windows it needs the official OpenVPN Community client, see [OpenVPN on Windows](#openvpn-on-windows). The config is checked when you save the profile, so a refused line is reported right away.
+
+The rules below apply on both platforms unless a bullet says otherwise.
 
 - **Client options only.** Every line must be on an allow-list of client options. Options that run commands, load plugins or take a file path are refused: `up`, `down`, `route-up`, `script-security`, `plugin`, `config`, `log`, `status`, `management`, `http-proxy` and others. `cipher none` and `auth none` are refused as well. Unknown options are refused too.
 - **Inline certificates and keys.** `ca`, `cert`, `key`, `tls-auth`, `tls-crypt`, `tls-crypt-v2` and `extra-certs` are accepted only as inline blocks (`<ca>` … `</ca>`), not as file names. If your config says `ca ca.crt`, paste the file's content into a `<ca>` block instead.
@@ -149,14 +152,18 @@ OpenVPN support is new in 0.6.0 and has **not been tested against a real OpenVPN
 - **No compression.** Only `compress stub`, `compress stub-v2`, `comp-lzo no` and `allow-compression no` are accepted.
 - **Username and password** go into the profile, not the config: `auth-user-pass` must stand alone (no file name), and inline `<auth-user-pass>` blocks are refused. A wrong password ends the attempt instead of retrying. One-time codes (`static-challenge`) are not supported.
 - **Generated profiles.** Common extra lines from OpenVPN Access Server and install scripts (`setenv opt …`, `setenv FORWARD_COMPATIBLE 1`, `block-outside-dns`, `auth-retry interact`, `user nobody`, `group nogroup`) are accepted and ignored. Other `setenv` lines and `<connection>` blocks are refused; delete them before saving (a `<connection>` block can be replaced with plain `remote host port proto` lines).
-- **DNS pushed by the server is not applied.** The helper starts OpenVPN with `--dns-updown disable`, because OpenVPN's macOS DNS script can overwrite the DNS of your primary network service when it cannot set up split DNS, which would break other tunnels.
-- **Full tunnel.** If the server pushes `redirect-gateway`, all your traffic goes through that tunnel, and the app shows its full-tunnel warning.
+- **DNS on macOS: pushed DNS is not applied.** The helper starts OpenVPN with `--dns-updown disable`, because OpenVPN's macOS DNS script can overwrite the DNS of your primary network service when it cannot set up split DNS, which would break other tunnels.
+- **DNS on Windows: only the old form is applied.** A DNS server pushed as `dhcp-option DNS …` is set on that tunnel's own adapter only. Pushed `block-outside-dns` and the newer `dns …` options are ignored, because they would send all name lookups to one tunnel and break the others. The cost: split DNS through `dns … resolve-domains` does not work either.
+- **Full tunnel.** If the server pushes `redirect-gateway`, all your traffic goes through that tunnel. On macOS the app shows its full-tunnel warning; on Windows there is no route analysis yet, so there is no warning.
 
 ## Windows (in development)
 
 The Windows version is not released yet. There is no published installer, and builds are not signed. This is what the code does today:
 
-- **One profile type.** Only Fortinet IPsec profiles with **IKEv2 certificate + EAP** (EAP-MSCHAPv2) connect. This is the first template in the [FortiGate setup guide](docs/FORTIGATE.md). Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 "PSK only" are not available on Windows yet; they may come later. OpenVPN on Windows is planned; it needs a privileged service, which the Windows version does not have yet.
+- **Two profile types.** Fortinet IPsec profiles with **IKEv2 certificate + EAP** (EAP-MSCHAPv2), the first template in the [FortiGate setup guide](docs/FORTIGATE.md), and **OpenVPN** profiles (new in 0.7.0, see [below](#openvpn-on-windows)). The profile window lists only these types on Windows. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 "PSK only" are not available on Windows yet; they may come later.
+
+### Fortinet IPsec on Windows
+
 - **Windows' own IKEv2 client.** The tunnel is set up by the IKEv2 client built into Windows (the RAS API), not by strongSwan. No administrator rights, no root helper and no sudoers rule are involved.
 - **One process per tunnel.** The app starts its own `.exe` once per tunnel, in a `--ras-tunnel` mode. That process hangs up the connection when its stdin closes, so tunnels do not outlive the app, the same as on macOS. The same profile cannot be connected twice.
 - **Fixed encryption:** AES-GCM 128, SHA-256, DH group 14, PFS group 14. The profile's DH group and PFS settings are not used. The FortiGate template accepts these values.
@@ -167,10 +174,26 @@ The Windows version is not released yet. There is no published installer, and bu
 
 **Tested:** in a Windows 11 ARM virtual machine, connected to two real FortiGates (two different gateways) at the same time. The split routes were correct and traffic passed.
 
-**Not done or not tested yet:**
+### OpenVPN on Windows
 
-- the app's Windows interface (window and notification area icon) has not been tried by hand,
-- there is no route-conflict analysis on Windows,
+New in 0.7.0. The same config rules apply as on macOS (see [OpenVPN limits](#openvpn-limits)).
+
+- **Install OpenVPN yourself.** The app needs the official OpenVPN Community client, version 2.7 or later, from <https://openvpn.net/community-downloads/>. Keep **OpenVPN Interactive Service** selected in the installer. The app does not download or install OpenVPN. If it is missing or too old, the profile shows a note and a button that opens the download page.
+- **No administrator rights for the app.** OpenVPN's Interactive Service, which runs as SYSTEM, sets up the adapter, routes and DNS. `openvpn.exe` itself runs under your account. The service only accepts a config from outside its own config folder if your account is in the **Administrators** or **OpenVPN Administrators** group. If it is not, the window shows **OpenVPN için yetki ver** (Authorize OpenVPN): after you confirm a short explanation, one administrator prompt (UAC) adds your account to "OpenVPN Administrators" and creates the group if needed. After that no prompt is needed. Every program running under your account can then start OpenVPN tunnels without a prompt, and the membership stays if you uninstall the app; see [SECURITY.md](docs/SECURITY.md) for how to undo it. If Windows does not see the new membership, sign out and back in.
+- **Several tunnels at once.** Each tunnel gets its own adapter (OpenVPN's Data Channel Offload adapter by default), so several OpenVPN tunnels, and IPsec tunnels next to them, can be up at the same time.
+- **Secrets.** The config (private key included) and the password are kept in Windows Credential Manager. A long config is split into several entries, because one entry holds about 2.5 KB. The password is never written to disk: the app gives it to OpenVPN through OpenVPN's local management connection.
+- **Config file.** OpenVPN needs the config as a file. The app writes the filtered config to `%LOCALAPPDATA%\MultiGate VPN\ovpn\`, accessible only to your account and SYSTEM, and deletes it as soon as OpenVPN has read it, normally within a few seconds.
+- **Tunnels do not outlive the app.** When the app quits or crashes, its tunnels go down, as on macOS. If only a tunnel's own process is killed, `openvpn.exe` can stay up for a moment; the app closes it when it notices, at its next start, or when the next OpenVPN tunnel starts.
+- **A wrong password** ends the attempt instead of retrying.
+
+**Tested:** in a Windows 11 ARM virtual machine against a test OpenVPN server: connect, disconnect, a wrong password, and two OpenVPN tunnels at the same time. These tests did not go through the app's window.
+
+### Not done or not tested yet on Windows
+
+- the app's Windows interface (window and notification area icon) has not been tried by hand, and OpenVPN on Windows has not been tried through it,
+- OpenVPN on Windows has not been tried against a production OpenVPN server,
+- the one-time group setup for an account that is not an administrator has not been tried,
+- there is no route-conflict analysis on Windows, so there is no full-tunnel or overlap warning,
 - FortiClient profile import is macOS-only,
 - no installer (NSIS) has been published, and builds are unsigned.
 

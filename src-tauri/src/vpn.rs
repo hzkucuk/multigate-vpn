@@ -375,6 +375,17 @@ fn ovpn_error(msg: &str) -> Option<String> {
     Some(s)
 }
 
+/// Windows tünel sürecinin "MULTIGATE-OVPN-UP: <ipv4|-> <adaptör|->" satırı.
+/// Adaptör adı boşluk içerebilir ("OpenVPN Data Channel Offload #2").
+fn ovpn_win_up(line: &str) -> Option<(Option<String>, Option<String>)> {
+    let rest = helper_mark(line, crate::ovpn_win::MARK_UP)?.trim();
+    let (ip, iface) = rest.split_once(' ').unwrap_or((rest, "-"));
+    let ip = leading_ipv4(ip).filter(|v| v == ip);
+    let iface = iface.trim();
+    let iface = (!iface.is_empty() && iface != "-").then(|| iface.to_string());
+    Some((ip, iface))
+}
+
 /// Satırdaki ilk "utunN" sözcüğü.
 fn utun_token(line: &str) -> Option<String> {
     let i = line.find("utun")?;
@@ -628,7 +639,21 @@ impl Manager {
                 }
                 Kind::Openvpn => {
                     let m = ovpn_msg(line);
-                    if ovpn_soft_restart(m) {
+                    if let Some((ip, iface)) = ovpn_win_up(line) {
+                        // Windows tünel süreci: management'tan CONNECTED.
+                        i.ip = ip.or(i.ip.take());
+                        i.iface = iface.or(i.iface.take());
+                        went_up = i.state != State::Connected;
+                    } else if helper_mark(line, crate::ovpn_win::MARK_RECONNECTING).is_some() {
+                        // Sayım "SIGUSR1[soft,…]" satırından yapılır; bu
+                        // işaret yalnız "Bağlı" görünmeyi bitirir.
+                        if i.state == State::Connected {
+                            i.state = State::Connecting;
+                            i.error = Some(
+                                "Sunucuyla bağlantı koptu; OpenVPN yeniden bağlanıyor…".into(),
+                            );
+                        }
+                    } else if ovpn_soft_restart(m) {
                         soft_restart = true;
                     } else if ovpn_up(m) {
                         // Yumuşak yeniden başlatmadan (ping-restart) sonra da
@@ -816,14 +841,20 @@ impl Manager {
         }
         self.changed();
 
-        // Windows: uygulamanın kendi .exe'si `--ras-tunnel` kipinde, tüneli
-        // Windows'un IKEv2 istemcisiyle kurar (bkz. ras.rs).
+        // Windows: uygulamanın kendi .exe'si `--ras-tunnel` kipinde tüneli
+        // Windows'un IKEv2 istemcisiyle (bkz. ras.rs), `--ovpn-tunnel`
+        // kipinde OpenVPN Interactive Service'le (bkz. ovpn_win.rs) kurar.
         #[cfg(windows)]
         let (program, args, stdin_text) = {
             let _ = otp;
-            match crate::ras::tunnel_command(p, secret) {
+            let cmd = if p.kind == Kind::Openvpn {
+                crate::ovpn_win::tunnel_command(p, secret)
+            } else {
+                crate::ras::tunnel_command(p, secret)
+            };
+            match cmd {
                 Ok((exe, args, stdin_text)) => {
-                    if !p.split_nets.is_empty() {
+                    if p.kind == Kind::Ipsec && !p.split_nets.is_empty() {
                         self.push_log(
                             &p.id,
                             "[windows] Tünelden geçen ağlar ağ geçidinden alınır; profildeki ağ listesi kullanılmaz.",
@@ -1011,7 +1042,11 @@ impl Manager {
         // Windows: RAS bağlantısının sahibi Windows'tur; tünel süreci
         // öldürüldüyse bağlantı açık kalabilir. Sahipsizse kapatılır.
         #[cfg(windows)]
-        crate::ras::hangup_if_unowned(id);
+        {
+            crate::ras::hangup_if_unowned(id);
+            // OpenVPN: tünel süreci öldürüldüyse openvpn sahipsiz kalır.
+            crate::ovpn_win::reap_orphans();
+        }
         let mut retry = None;
         let mut stopped = None;
         {
@@ -1175,15 +1210,18 @@ impl Manager {
         self.quitting.store(false, Ordering::SeqCst);
     }
 
-    /// Windows: sahibi yaşayan RAS bağlantıları: kimlik -> girdi adı.
+    /// Windows: sahibi yaşayan RAS bağlantıları (kimlik -> girdi adı) ve
+    /// OpenVPN tünelleri (arayüz adı bilinmez).
     #[cfg(windows)]
     fn helper_status() -> Option<HashMap<String, Option<String>>> {
-        Some(
-            crate::ras::status()
-                .into_iter()
-                .map(|(id, entry)| (id, Some(entry)))
-                .collect(),
-        )
+        let mut m: HashMap<String, Option<String>> = crate::ras::status()
+            .into_iter()
+            .map(|(id, entry)| (id, Some(entry)))
+            .collect();
+        for id in crate::ovpn_win::owned_status() {
+            m.entry(id).or_insert(None);
+        }
+        Some(m)
     }
 
     /// Yardımcıya göre şu an açık olan tüneller: kimlik -> (wg ise arayüz).
@@ -1214,7 +1252,10 @@ impl Manager {
         // Windows: sahibi (tünel süreci) ölmüş bağlantılar açık kalmasın.
         // macOS'ta yardımcı bunu kendisi yapar.
         #[cfg(windows)]
-        crate::ras::reap_orphans();
+        {
+            crate::ras::reap_orphans();
+            crate::ovpn_win::reap_orphans();
+        }
         let Some(running) = Self::helper_status() else {
             return;
         };
@@ -1416,7 +1457,10 @@ impl Manager {
 /// kapatılan tüneli indirir.
 fn stop_tunnel(id: &str) {
     #[cfg(windows)]
-    let _ = crate::ras::hangup(id);
+    {
+        let _ = crate::ras::hangup(id);
+        crate::ovpn_win::stop(id);
+    }
     #[cfg(not(windows))]
     let _ = Command::new(SUDO)
         .args(["-n", HELPER, "disconnect", id])
@@ -1638,6 +1682,69 @@ mod tests {
         // Bağlıyken kimlik hatası gösterilir.
         m.handle_line(id, "AUTH: Received control message: AUTH_FAILED");
         assert!(state(&m).error.is_some());
+    }
+
+    #[test]
+    fn openvpn_windows_marks() {
+        assert_eq!(
+            ovpn_win_up("MULTIGATE-OVPN-UP: 10.8.0.6 OpenVPN Data Channel Offload #2"),
+            Some((
+                Some("10.8.0.6".into()),
+                Some("OpenVPN Data Channel Offload #2".into())
+            ))
+        );
+        assert_eq!(ovpn_win_up("MULTIGATE-OVPN-UP: - -"), Some((None, None)));
+        assert_eq!(
+            ovpn_win_up("MULTIGATE-OVPN-UP: 10.1.2.3x -"),
+            Some((None, None))
+        );
+        assert_eq!(ovpn_win_up("openvpn: MULTIGATE-OVPN-UP: 1.2.3.4 x"), None);
+
+        let m = Manager::new();
+        let id = "ovpn-win";
+        let state = |m: &Arc<Manager>| m.conns.lock().unwrap()[id].info.clone();
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry(id.into()).or_default();
+            c.kind = Kind::Openvpn;
+            c.info.state = State::Connecting;
+        }
+        // Tünel sürecinin ilettiği openvpn günlük satırları ve işaretler
+        // (Windows'ta management `>LOG:` iletisinin metni, zaman damgasız).
+        m.handle_line(
+            id,
+            "ovpn-dco device [OpenVPN Data Channel Offload #2] opened",
+        );
+        m.handle_line(id, "Initialization Sequence Completed");
+        m.handle_line(
+            id,
+            "MULTIGATE-OVPN-UP: 10.8.0.6 OpenVPN Data Channel Offload #2",
+        );
+        let i = state(&m);
+        assert_eq!(i.state, State::Connected);
+        assert_eq!(i.ip.as_deref(), Some("10.8.0.6"));
+        assert_eq!(i.iface.as_deref(), Some("OpenVPN Data Channel Offload #2"));
+
+        // Yeniden bağlanma: işaret ve SIGUSR1 satırı birlikte gelir; ikisi
+        // de "Bağlı"yı bitirir, ilk bağlantı denemesi sayılmaz.
+        m.handle_line(id, "MULTIGATE-OVPN-RECONNECTING");
+        m.handle_line(
+            id,
+            "SIGUSR1[soft,ping-restart] received, process restarting",
+        );
+        let i = state(&m);
+        assert_eq!(i.state, State::Connecting);
+        assert!(i.error.is_some());
+        assert_eq!(m.conns.lock().unwrap()[id].soft_restarts, 0);
+        m.handle_line(id, "MULTIGATE-OVPN-UP: 10.8.0.6 -");
+        let i = state(&m);
+        assert_eq!(i.state, State::Connected);
+        assert!(i.error.is_none());
+        // Adaptör adı bilinmiyorsa öncekisi kalır.
+        assert_eq!(i.iface.as_deref(), Some("OpenVPN Data Channel Offload #2"));
+
+        // Yanlış parola: yeniden deneme yok.
+        assert!(auth_failure(Kind::Openvpn, "MULTIGATE-AUTH-FAILED"));
     }
 
     #[test]

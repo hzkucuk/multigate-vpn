@@ -2039,14 +2039,14 @@ dependencies = [
 
 [[package]]
 name = "multigate-helper"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "multigate-vpn"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "keyring",
  "libc",
@@ -2058,6 +2058,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-updater",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

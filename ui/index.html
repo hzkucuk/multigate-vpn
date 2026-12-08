@@ -144,7 +144,7 @@
           </label>
           <label data-kinds="openvpn">OpenVPN yapılandırması
             <textarea name="ovpnconf" rows="9" class="mono" spellcheck="false" placeholder="client&#10;dev tun&#10;proto udp&#10;remote vpn.example.com 1194&#10;auth-user-pass&#10;&lt;ca&gt;&#10;-----BEGIN CERTIFICATE-----&#10;…&#10;&lt;/ca&gt;"></textarea>
-            <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. Sertifika ve anahtarlar dosya yolu olarak değil, satır içi (&lt;ca&gt;…&lt;/ca&gt;) olmalı; betik çalıştıran ya da dosya yolu alan satırlar ve parolalı özel anahtarlar kabul edilmez. Sunucunun ittiği DNS ayarları uygulanmaz. Yapılandırmada <code>auth-user-pass</code> varsa kullanıcı adı ve parola sorulur. <a href="#" id="ovpn-file">.ovpn dosyasından al…</a></span>
+            <span class="hint"><span data-vault>Anahtar Zinciri</span>'nde saklanır. Sertifika ve anahtarlar dosya yolu olarak değil, satır içi (&lt;ca&gt;…&lt;/ca&gt;) olmalı; betik çalıştıran ya da dosya yolu alan satırlar ve parolalı özel anahtarlar kabul edilmez. <span id="ovpn-dns-note">Sunucunun ittiği DNS ayarları uygulanmaz.</span> Yapılandırmada <code>auth-user-pass</code> varsa kullanıcı adı ve parola sorulur. <a href="#" id="ovpn-file">.ovpn dosyasından al…</a></span>
             <input type="file" id="ovpn-file-input" accept=".ovpn,.conf,text/plain" hidden>
           </label>
           <div class="row" data-kinds="fortinet openconnect">

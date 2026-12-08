@@ -24,7 +24,8 @@ pub enum Kind {
     Wireguard,
     /// Fortinet IPsec (IKEv1 XAuth ya da IKEv2 EAP), strongSwan ile.
     Ipsec,
-    /// OpenVPN (yalnız macOS), .ovpn yapılandırmasıyla.
+    /// OpenVPN, .ovpn yapılandırmasıyla (macOS'ta yardımcı, Windows'ta
+    /// OpenVPN Interactive Service).
     Openvpn,
 }
 
@@ -958,7 +959,218 @@ pub fn set_secret(kind: Kind, id: &str, secret: &str) -> Result<(), String> {
             }
         }
     }
-    entry(id)?.set_password(secret).map_err(|e| e.to_string())
+    store_secret(id, secret)
+}
+
+// Windows Kimlik Bilgisi Yöneticisi bir kaydı 2560 baytla sınırlar; keyring
+// metni UTF-16 yazar (1280 birim). Satır içi sertifikalı bir OpenVPN
+// yapılandırması buna sığmaz: Windows'ta uzun kayıt `<id>#<nesil>#1`,
+// `<id>#<nesil>#2`, … parçalarına bölünür; ana kayıtta yalnız başlık durur
+// (nesil, parça sayısı, bütün metnin SHA-256 özeti). Yeni nesil önce
+// parçalarıyla yazılır, başlık en son: yazım yarıda kesilirse ana kayıt eski
+// nesli gösterir ve eski parçalar yerindedir. Okurken özet tutmazsa kayıt yok
+// sayılır.
+
+/// Parça başına UTF-16 birimi (sınırın altında).
+#[cfg_attr(not(windows), allow(dead_code))]
+const CRED_UNITS: usize = 1200;
+/// En çok parça: OpenVPN yapılandırması en çok 64 KB.
+const MAX_CHUNKS: usize = 64;
+/// Ana kaydın parça başlığı. Gerçek bir gizli bilgi kontrol karakteriyle başlamaz.
+const CHUNK_MARK: &str = "\u{1}multigate-chunks:";
+
+/// Metni, her biri `CRED_UNITS` UTF-16 biriminden kısa parçalara böler
+/// (karakter ortasından bölmez).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_chunks(secret: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut units) = (0, 0);
+    for (i, c) in secret.char_indices() {
+        if units + c.len_utf16() > CRED_UNITS {
+            out.push(&secret[start..i]);
+            start = i;
+            units = 0;
+        }
+        units += c.len_utf16();
+    }
+    if start < secret.len() || out.is_empty() {
+        out.push(&secret[start..]);
+    }
+    out
+}
+
+/// Parçalı kaydın başlığı.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChunkHeader {
+    generation: u32,
+    count: usize,
+    sha256: String,
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn chunk_header(h: &ChunkHeader) -> String {
+    format!("{CHUNK_MARK}v2:{}:{}:{}", h.generation, h.count, h.sha256)
+}
+
+/// Geçerli bir başlık değilse (eski biçim dahil) `None`.
+fn parse_chunk_header(s: &str) -> Option<ChunkHeader> {
+    let mut it = s.strip_prefix(CHUNK_MARK)?.strip_prefix("v2:")?.split(':');
+    let generation: u32 = it.next()?.parse().ok().filter(|g| *g != 0)?;
+    let count: usize = it
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| (2..=MAX_CHUNKS).contains(n))?;
+    let sha256 = it.next()?;
+    let hex = sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (hex && it.next().is_none()).then(|| ChunkHeader {
+        generation,
+        count,
+        sha256: sha256.to_string(),
+    })
+}
+
+/// Şimdiki neslin bir sonrakisi (hiçbir zaman şimdikine eşit değil, 0 değil).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn next_generation(current: Option<u32>) -> u32 {
+    match current {
+        Some(g) if g < u32::MAX => g + 1,
+        _ => 1,
+    }
+}
+
+fn chunk_key(id: &str, generation: u32, i: usize) -> String {
+    format!("{id}#{generation}#{i}")
+}
+
+/// Nesilsiz eski biçimin parça adı (`<id>#<i>`): yalnız silinir.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn legacy_chunk_key(id: &str, i: usize) -> String {
+    format!("{id}#{i}")
+}
+
+/// Gizli bilgi deposu: gerçekte işletim sisteminin anahtar deposu, testlerde
+/// bellek.
+trait SecretStore {
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, value: &str) -> Result<(), String>;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn delete(&self, key: &str) -> Result<(), String>;
+}
+
+/// macOS Anahtar Zinciri ya da Windows Kimlik Bilgisi Yöneticisi.
+struct Keyring;
+
+impl SecretStore for Keyring {
+    fn get(&self, key: &str) -> Option<String> {
+        entry(key).ok()?.get_password().ok()
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        entry(key)?.set_password(value).map_err(|e| e.to_string())
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        entry(key)?.delete_credential().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn current_generation(s: &impl SecretStore, id: &str) -> Option<u32> {
+    s.get(id)
+        .and_then(|m| parse_chunk_header(&m))
+        .map(|h| h.generation)
+}
+
+/// Bir neslin (`None`: eski biçimin) `from` ve sonrasındaki parçalarını
+/// siler. Eksik parça ya da hata aramayı durdurmaz: aradaki bir boşluk
+/// sonrakileri yetim bırakmasın.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn delete_chunks(s: &impl SecretStore, id: &str, generation: Option<u32>, from: usize) {
+    for i in from.max(1)..=MAX_CHUNKS {
+        let key = match generation {
+            Some(g) => chunk_key(id, g, i),
+            None => legacy_chunk_key(id, i),
+        };
+        let _ = s.delete(&key);
+    }
+}
+
+/// Bu kimliğin bütün parçaları: şimdiki nesil, yarıda kalmış bir yazımın
+/// bırakmış olabileceği sonraki nesil ve eski biçim.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn delete_all_chunks(s: &impl SecretStore, id: &str) {
+    let current = current_generation(s, id);
+    if let Some(g) = current {
+        delete_chunks(s, id, Some(g), 1);
+    }
+    delete_chunks(s, id, Some(next_generation(current)), 1);
+    delete_chunks(s, id, None, 1);
+}
+
+/// Uzun gizli bilgiyi parçalara bölerek yazar (bkz. yukarıdaki açıklama).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn store_chunked(s: &impl SecretStore, id: &str, secret: &str) -> Result<(), String> {
+    let parts = split_chunks(secret);
+    if parts.len() > MAX_CHUNKS {
+        return Err("Gizli bilgi Kimlik Bilgisi Yöneticisi'ne sığmayacak kadar büyük".into());
+    }
+    let old = current_generation(s, id);
+    let generation = next_generation(old);
+    if parts.len() == 1 {
+        s.set(id, secret)?;
+        delete_chunks(s, id, Some(generation), 1);
+    } else {
+        for (i, p) in parts.iter().enumerate() {
+            s.set(&chunk_key(id, generation, i + 1), p)?;
+        }
+        let header = ChunkHeader {
+            generation,
+            count: parts.len(),
+            sha256: sha256_hex(secret),
+        };
+        s.set(id, &chunk_header(&header))?;
+        // Önceki yarım yazımdan bu neslin fazla parçaları kalmış olabilir.
+        delete_chunks(s, id, Some(generation), parts.len() + 1);
+    }
+    if let Some(g) = old {
+        delete_chunks(s, id, Some(g), 1);
+    }
+    delete_chunks(s, id, None, 1);
+    Ok(())
+}
+
+/// Ana kayıt parça başlığıysa parçaları birleştirir ve özeti doğrular.
+fn load_chunked(s: &impl SecretStore, id: &str) -> Option<String> {
+    let main = s.get(id)?;
+    if !main.starts_with(CHUNK_MARK) {
+        return Some(main);
+    }
+    let h = parse_chunk_header(&main)?;
+    let mut out = String::new();
+    for i in 1..=h.count {
+        out.push_str(&s.get(&chunk_key(id, h.generation, i))?);
+    }
+    (sha256_hex(&out) == h.sha256).then_some(out)
+}
+
+#[cfg(not(windows))]
+fn store_secret(id: &str, secret: &str) -> Result<(), String> {
+    Keyring.set(id, secret)
+}
+
+#[cfg(windows)]
+fn store_secret(id: &str, secret: &str) -> Result<(), String> {
+    store_chunked(&Keyring, id, secret)
 }
 
 /// IPsec gizli bilgisi: Anahtar Zinciri'nde tek kayıt (tek izin sorusu).
@@ -997,7 +1209,7 @@ pub fn split_ipsec(secret: &str) -> Option<(&str, &str)> {
 }
 
 pub fn get_secret(id: &str) -> Option<String> {
-    entry(id).ok()?.get_password().ok()
+    load_chunked(&Keyring, id)
 }
 
 /// Anahtar Zinciri'ne gerçekten bakar (izin sorusu açabilir). Yalnızca
@@ -1007,12 +1219,193 @@ pub fn keychain_has_secret(id: &str) -> bool {
 }
 
 pub fn delete_secret(id: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    delete_all_chunks(&Keyring, id);
     entry(id)?.delete_credential().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_secrets_are_chunked() {
+        assert_eq!(split_chunks("kısa"), vec!["kısa"]);
+        assert_eq!(split_chunks(""), vec![""]);
+        let s = "a".repeat(CRED_UNITS);
+        assert_eq!(split_chunks(&s).len(), 1);
+        let s = format!("{}b", "a".repeat(CRED_UNITS));
+        assert_eq!(split_chunks(&s), vec![&s[..CRED_UNITS], "b"]);
+        // Çok baytlı ve vekil çiftli karakterler ortadan bölünmez; parçalar
+        // UTF-16 sınırının altında kalır ve birleşince aslı çıkar.
+        let s = "ş𝄞x".repeat(2000);
+        let parts = split_chunks(&s);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= CRED_UNITS));
+        assert!(parts.iter().all(|p| p.encode_utf16().count() * 2 <= 2560));
+        assert_eq!(parts.concat(), s);
+        // 64 KB yapılandırma sığar.
+        assert!(split_chunks(&"a".repeat(64 * 1024 + 300)).len() <= MAX_CHUNKS);
+
+        let h = ChunkHeader {
+            generation: 7,
+            count: 3,
+            sha256: sha256_hex("x"),
+        };
+        assert_eq!(parse_chunk_header(&chunk_header(&h)), Some(h.clone()));
+        let with = |generation, count, sha256: &str| {
+            chunk_header(&ChunkHeader {
+                generation,
+                count,
+                sha256: sha256.into(),
+            })
+        };
+        let hx = sha256_hex("x");
+        assert_eq!(parse_chunk_header(&with(7, 1, &hx)), None);
+        assert_eq!(parse_chunk_header(&with(7, MAX_CHUNKS + 1, &hx)), None);
+        assert_eq!(parse_chunk_header(&with(0, 3, &hx)), None);
+        assert_eq!(parse_chunk_header(&with(7, 3, &hx.to_uppercase())), None);
+        assert_eq!(parse_chunk_header(&with(7, 3, &hx[1..])), None);
+        assert_eq!(parse_chunk_header(&format!("{}:x", chunk_header(&h))), None);
+        // Nesilsiz eski biçim ve işaretsiz metin başlık değildir.
+        assert_eq!(parse_chunk_header(&format!("{CHUNK_MARK}3")), None);
+        assert_eq!(parse_chunk_header("multigate-chunks:v2:1:3:x"), None);
+        assert_eq!(parse_chunk_header("pw"), None);
+        // Başlık, hiçbir geçerli gizli bilgiyle karışmaz.
+        let hdr = chunk_header(&h);
+        assert!(split_ovpn(&hdr).is_none());
+        assert!(split_ipsec(&hdr).is_none());
+        assert!(!plain(&hdr, 256));
+        assert_eq!(next_generation(None), 1);
+        assert_eq!(next_generation(Some(4)), 5);
+        assert_eq!(next_generation(Some(u32::MAX)), 1);
+    }
+
+    /// Bellekte anahtar deposu; `fail_after` yazımdan sonra yazımlar hata
+    /// verir (yarıda kesilen kayıt).
+    #[derive(Default)]
+    struct MemStore {
+        map: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+        fail_after: std::cell::Cell<Option<usize>>,
+        fail_deletes: std::cell::Cell<bool>,
+    }
+
+    impl SecretStore for MemStore {
+        fn get(&self, key: &str) -> Option<String> {
+            self.map.borrow().get(key).cloned()
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            match self.fail_after.get() {
+                Some(0) => return Err("kesildi".into()),
+                Some(n) => self.fail_after.set(Some(n - 1)),
+                None => {}
+            }
+            self.map.borrow_mut().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            if self.fail_deletes.get() {
+                return Err("silinemedi".into());
+            }
+            self.map
+                .borrow_mut()
+                .remove(key)
+                .map(|_| ())
+                .ok_or_else(|| "yok".into())
+        }
+    }
+
+    impl MemStore {
+        fn keys(&self) -> Vec<String> {
+            self.map.borrow().keys().cloned().collect()
+        }
+    }
+
+    fn long(c: char, n: usize) -> String {
+        std::iter::repeat_n(c, n).collect()
+    }
+
+    #[test]
+    fn chunked_secret_round_trip_and_generations() {
+        let s = MemStore::default();
+        let a = long('a', CRED_UNITS * 2 + 10);
+        store_chunked(&s, "p", &a).unwrap();
+        assert_eq!(s.keys(), ["p", "p#1#1", "p#1#2", "p#1#3"]);
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        // Yeni nesil yazılınca eskisi silinir.
+        let b = long('b', CRED_UNITS + 1);
+        store_chunked(&s, "p", &b).unwrap();
+        assert_eq!(s.keys(), ["p", "p#2#1", "p#2#2"]);
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(b.as_str()));
+        // Tek parçaya dönünce bütün parçalar gider.
+        store_chunked(&s, "p", "kısa").unwrap();
+        assert_eq!(s.keys(), ["p"]);
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some("kısa"));
+        // Başka profilin parçalarına dokunulmaz.
+        store_chunked(&s, "q", &a).unwrap();
+        store_chunked(&s, "p", &b).unwrap();
+        assert_eq!(load_chunked(&s, "q").as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn interrupted_write_keeps_old_secret() {
+        let s = MemStore::default();
+        let a = long('a', CRED_UNITS * 3 + 5);
+        store_chunked(&s, "p", &a).unwrap();
+        // Yeni neslin ikinci parçasında kesilir: başlık eski nesilde kalır.
+        let b = long('b', CRED_UNITS * 3 + 5);
+        s.fail_after.set(Some(1));
+        assert!(store_chunked(&s, "p", &b).is_err());
+        s.fail_after.set(None);
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        // Başlıktan hemen önce kesilir: eski kayıt yine bütün.
+        s.fail_after.set(Some(4));
+        assert!(store_chunked(&s, "p", &b).is_err());
+        s.fail_after.set(None);
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        // Sonraki başarılı yazım yarım neslin artıklarını da temizler.
+        let c = long('c', CRED_UNITS + 5);
+        store_chunked(&s, "p", &c).unwrap();
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(c.as_str()));
+        assert_eq!(s.keys(), ["p", "p#2#1", "p#2#2"]);
+    }
+
+    #[test]
+    fn chunk_digest_is_verified() {
+        let s = MemStore::default();
+        let a = long('a', CRED_UNITS * 2);
+        store_chunked(&s, "p", &a).unwrap();
+        // Başka bir yazımın parçasıyla karışmış kayıt okunmaz.
+        s.map.borrow_mut().insert("p#1#2".into(), "b".into());
+        assert_eq!(load_chunked(&s, "p"), None);
+        // Eksik parça.
+        s.map.borrow_mut().remove("p#1#2");
+        assert_eq!(load_chunked(&s, "p"), None);
+        // Eski (nesilsiz) başlık gizli bilgi diye döndürülmez.
+        s.map
+            .borrow_mut()
+            .insert("p".into(), format!("{CHUNK_MARK}2"));
+        assert_eq!(load_chunked(&s, "p"), None);
+    }
+
+    #[test]
+    fn deleting_chunks_ignores_gaps_and_errors() {
+        let s = MemStore::default();
+        let a = long('a', CRED_UNITS * 4);
+        store_chunked(&s, "p", &a).unwrap();
+        // Aradaki eksik parça ve eski biçim, yarım kalmış sonraki nesil.
+        s.map.borrow_mut().remove("p#1#2");
+        for k in ["p#1", "p#5", "p#2#1", "p#2#9"] {
+            s.map.borrow_mut().insert(k.into(), "x".into());
+        }
+        delete_all_chunks(&s, "p");
+        assert_eq!(s.keys(), ["p"]);
+        // Silme hataları yazımı bozmaz.
+        store_chunked(&s, "p", &a).unwrap();
+        s.fail_deletes.set(true);
+        let b = long('b', CRED_UNITS * 2);
+        store_chunked(&s, "p", &b).unwrap();
+        assert_eq!(load_chunked(&s, "p").as_deref(), Some(b.as_str()));
+    }
 
     #[test]
     fn old_profiles_still_load() {

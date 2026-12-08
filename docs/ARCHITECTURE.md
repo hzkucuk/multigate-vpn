@@ -10,7 +10,8 @@ multigate-vpn/
 │       ├── vpn.rs        one supervised tunnel process per profile, log parsing, state
 │       ├── routes.rs     reads the routing table, finds overlapping networks
 │       ├── profiles.rs   profile store (JSON), Keychain, FortiClient import
-│       └── ras.rs        Windows only (in development): tunnels through Windows' IKEv2 client
+│       ├── ras.rs        Windows only (in development): tunnels through Windows' IKEv2 client
+│       └── ovpn_win.rs   Windows only (in development): OpenVPN through OpenVPN's Interactive Service
 ├── helper/               multigate-helper: the only code that runs as root
 │   └── src/
 │       ├── main.rs       subcommands, input validation, openfortivpn/openconnect/wg-quick/openvpn
@@ -56,6 +57,7 @@ New in 0.3. IKEv1 with XAuth (aggressive mode, PSK) has been tested against real
 - **Everything goes through vici.** The control socket is `/var/run/multigate-vpn/ipsec/charon.vici`, inside the root-only directory. The helper speaks the vici protocol itself (`helper/src/ipsec.rs`) and loads the connection, the pre-shared key and the XAuth/EAP password as structured messages, from memory. No connection file or secrets file is written. Because one charon holds the secrets of every IPsec profile, each secret's only owner is its gateway's identity: the gateway's IP address in the PSK modes (the gateway's identity is pinned to that address), or `CN=<server name>` in certificate mode (which no username or local ID can equal, since they may not contain `=`). A second connection to a gateway address that already has one loaded is refused, and so is a connection whose username or local ID equals a loaded connection's gateway identity, or the other way round. A secret can therefore only be offered to the gateway it belongs to.
 - **Connection.** IKEv1 by default, aggressive mode (main mode optional), authenticated with the pre-shared key and then XAuth. IKEv2 uses EAP-MSCHAPv2 instead of XAuth, or, in a "PSK only" profile, the pre-shared key alone. In a "certificate + EAP" profile (`--auth cert`, new in 0.4) there is no pre-shared key: the gateway authenticates with a certificate (`auth = pubkey`) that must chain to one of the two Let's Encrypt roots built into the helper (ISRG Root X1 and X2), and the user then signs in with EAP-MSCHAPv2. The expected gateway identity is the certificate's subject DN, `CN=<server name>` (lowercased): FortiGate sends that DN as its IKE identity when its `localid` is empty, and vici offers no looser matching against the subjectAltName, so a gateway that sends a domain name as its identity is refused. The profile's server must be a domain name, not an IP address. Revocation is not checked. The profile's DH group is used for phase 1 and, when PFS is on, for phase 2. IKEv1 proposals are AES-128/256 with SHA-1/SHA-256. IKEv2 offers AES-GCM first for IKE and AES-128/256 with SHA-256 or SHA-1 for ESP (GCM for ESP is not offered until it is confirmed to work with the macOS kernel). With IKEv2 the client always rekeys first (IKE after about 18 hours, ESP after about 8, each with up to an hour of jitter), before FortiGate's default lifetimes run out, and never reauthenticates; ESP is always UDP-encapsulated. charon asks for a virtual IP through mode-config and has Cisco Unity enabled, so the split-tunnel networks the gateway sends decide what goes through the tunnel. That works for IKEv1. With IKEv2, FortiGate sends its split networks as `INTERNAL_IP4_SUBNET` attributes, which charon does not act on, so the client asks for `0.0.0.0/0` and only gets a split tunnel if the gateway narrows the traffic selectors (its phase 2 local selector set to the split networks). A profile can instead list its networks (`--net`), which then become the traffic selectors the client asks for. DNS servers sent by the gateway are ignored.
 - **Lifetime.** `ipsec-up` loads the connection, starts it with `initiate` and passes charon's control log to the app line by line. When the SA is up it prints `MULTIGATE-IPSEC-UP: <virtual IP> <utunN>`. Then it stays up as a watchdog: it checks the SA every 3 seconds and watches its stdin. When stdin closes, the helper receives SIGTERM, SIGHUP or SIGINT, or the gateway drops the SA, it terminates the SA and unloads the connection and both secrets. A connection whose watchdog is gone (it no longer holds its profile lock) is unloaded the next time any IPsec tunnel starts or stops.
+- **Routes (new in 0.7.0).** charon is told not to install routes (`install_routes = no`); the helper installs them itself. Before 0.7.0, a reconnect could leave a tunnel's network routed through the physical interface: charon sends the route to the kernel without checking where it ends up, the kernel first attaches it to the interface of the next hop and only then moves it to the `utun` device, and if that move fails the route stays on `en0`. Because charon then thinks the route exists, it is never fixed, the tunnel shows as connected and traffic does not go through it. Now, when the CHILD_SA is up, the helper reads the remote traffic selectors from charon and, for each one, adds `route -n add -net <net> -interface <utunN>` and checks the result with `route -n get`. A route left on the wrong interface (no gateway, not a local network) is replaced; another tunnel's route, a static route with a gateway or the LAN's own route is left alone and only reported. `0.0.0.0/0` is split into two `/1` routes, and if a selector covers the gateway's own address, a host route to the gateway through the current next hop is added first. `MULTIGATE-IPSEC-UP` is printed only after the routes are checked; if they cannot be installed, the tunnel is taken down. The watchdog checks the routes every 10 seconds, repairs them, and takes the tunnel down after two rounds it cannot repair, so the app reconnects. On the way down, the helper removes a route only if the `utun` device still carries its own virtual IP, so a new tunnel that reused the same `utunN` name keeps its routes.
 - **Logs.** charon writes to syslog with the identifier `multigate-charon`.
 
 ### The OpenVPN engine (`openvpn`)
@@ -86,11 +88,13 @@ Secrets per kind: Fortinet and OpenConnect keep a password in the Keychain. Wire
 
 ## Windows (in development)
 
-The Windows version is not released yet. Everything above describes macOS. On Windows the same app (`src-tauri`) runs as a notification area app, but there is no root helper, no sudoers rule and no third-party engine. The tunnel is set up by Windows' built-in IKEv2 client through the RAS API (`src-tauri/src/ras.rs`).
+The Windows version is not released yet. Everything above describes macOS. On Windows the same app (`src-tauri`) runs as a notification area app, with no root helper and no sudoers rule. IPsec tunnels are set up by Windows' built-in IKEv2 client through the RAS API (`src-tauri/src/ras.rs`). OpenVPN tunnels (new in 0.7.0) are set up by the Interactive Service of the official OpenVPN Community client, which the user installs (`src-tauri/src/ovpn_win.rs`, see [OpenVPN on Windows](#openvpn-on-windows)).
 
-Status: two tunnels to two different real FortiGates were up at the same time in a Windows 11 ARM virtual machine, with correct split routes and traffic passing. The app's Windows interface (window and notification area icon) has not been tried by hand yet, and no installer has been published.
+Status: two IPsec tunnels to two different real FortiGates were up at the same time in a Windows 11 ARM virtual machine, with correct split routes and traffic passing. OpenVPN was tried in the same virtual machine against a test server only. The app's Windows interface (window and notification area icon) has not been tried by hand yet, and no installer has been published.
 
-**Supported profiles.** Only Fortinet IPsec with IKEv2, gateway certificate and EAP-MSCHAPv2 (the "certificate + EAP" template in [FORTIGATE.md](FORTIGATE.md)). Any other profile is refused before a process is started. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 PSK only may follow later. OpenVPN is planned; it needs a privileged service, which the Windows version does not have yet.
+**Supported profiles.** Fortinet IPsec with IKEv2, gateway certificate and EAP-MSCHAPv2 (the "certificate + EAP" template in [FORTIGATE.md](FORTIGATE.md)), and OpenVPN. Any other profile is refused before a process is started. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 PSK only may follow later.
+
+### IPsec on Windows
 
 **One tunnel process per profile.** For each connection the app starts its own executable, without a console window:
 
@@ -115,14 +119,40 @@ Exit codes: 0 when the user disconnected, 1 when the connection dropped, 2 when 
 
 **Split tunnel.** The routes come from the traffic selectors the gateway sends, so the FortiGate's phase 2 `src-subnet` must be set to the split networks. The profile's network list (`--net` on macOS) is not used on Windows; the app writes a note to the log when a profile has one.
 
-**Other differences from macOS:**
+### OpenVPN on Windows
 
-- Secrets are kept in Windows Credential Manager (service `MultiGate VPN`) instead of the Keychain.
+New in 0.7.0. Tested in a Windows 11 ARM virtual machine against a test server (connect, disconnect, wrong password, two tunnels at once), not through the app's window and not against a production server. The management message formats were taken from OpenVPN 2.7.10's source and are covered by unit tests.
+
+- **Engine.** The official OpenVPN Community client, 2.7 or later, with its Interactive Service (`OpenVPNServiceInteractive`, runs as SYSTEM). The app finds `openvpn.exe` through OpenVPN's registry key (`HKLM\SOFTWARE\OpenVPN`) and reads its file version. If it is missing or older than 2.7, the profile shows a note and a button that opens <https://openvpn.net/community-downloads/>. The app does not download or install anything.
+- **Authorization.** The service starts a config from outside its own config folder only for members of Administrators or "OpenVPN Administrators" (the group name can be changed in OpenVPN's registry key). The app checks this the same way the service does. If the user is in neither group, the window offers **OpenVPN için yetki ver**: after a second confirming click, the app runs System32's `powershell.exe` once, elevated through UAC, with a fixed script (`-EncodedCommand`) that creates the group if needed and adds the user's SID. The app's own executable is never elevated.
+- **One tunnel process per profile.** As with IPsec, the app starts its own executable, without a console window:
+
+  ```
+  multigate-vpn.exe --ovpn-tunnel <id> [--user <user>]
+  ```
+
+  The password line, the config's length and the config arrive on stdin, in the same framing as the macOS helper's `ovpn-up`. The tunnel process:
+
+  1. Runs the config through the same allow-list (`helper/src/ovpn.rs`), and appends `client`, `dev tun` and, when needed, `auth-user-pass` without a file.
+  2. Takes a named mutex for the profile (`Local\MultiGateVPN-ovpn-<id>`), so the same profile cannot be opened twice, and ends any ownerless OpenVPN session left from an earlier run.
+  3. Writes the config to `%LOCALAPPDATA%\MultiGate VPN\ovpn\<id>.ovpn` (protected ACL: SYSTEM and the user only), and a `<id>.run` file with the name of a per-start exit event and, once known, OpenVPN's PID.
+  4. Sends the start request to the service over `\\.\pipe\openvpn\service`, after checking that the pipe's server is the service process. The options put `--pull-filter ignore` for `verb`, `mute`, `block-outside-dns`, `dns` and `route-method` before the config, and `--service <event> 0`, `--auth-retry none`, `--script-security 1`, `--verb 3`, `--management 127.0.0.1 <port> stdin`, `--management-query-passwords` and `--management-hold` after it. The management password is random and goes to OpenVPN through the service's stdin field.
+  5. Connects to the management port, checks that the process on the other end is the PID the service reported, then logs in, releases the hold and answers the username/password request. The config file is deleted at the first hold, once OpenVPN has read it.
+  6. Prints the same kind of `MULTIGATE-` lines as the macOS helper: `MULTIGATE-OVPN-UP: <ip> <adapter>` on `>STATE:…,CONNECTED`, `MULTIGATE-OVPN-RECONNECTING`, `MULTIGATE-AUTH-FAILED` and `MULTIGATE-ERROR: …` / `MULTIGATE-INFO: …`. The adapter name comes from OpenVPN's `… device [<name>] opened` log line. Text from OpenVPN and the server is reduced to one line and cannot start with `MULTIGATE-`.
+
+  Exit codes: 0 when the user disconnected, 1 when the connection dropped, 2 when it could not connect.
+- **Several tunnels.** Each OpenVPN process gets its own adapter (Data Channel Offload by default), so tunnels do not share an interface.
+- **DNS.** Pushed `block-outside-dns` and `dns` options are filtered out, because the service would turn them into rules that send every name lookup to one tunnel. A pushed `dhcp-option DNS` is applied by the service to that tunnel's adapter only. Split DNS through `dns … resolve-domains` is therefore not available.
+- **Lifetime.** When the tunnel process's stdin closes, it signals the exit event and OpenVPN shuts down; after a few seconds it is terminated. If the tunnel process is killed, OpenVPN keeps running without an owner. The app ends such sessions, using the event name in `<id>.run`, when a tunnel process exits, at startup and when the next OpenVPN tunnel starts. OpenVPN sessions whose tunnel process is still alive are shown as connected at startup.
+
+### Other differences from macOS
+
+- Secrets are kept in Windows Credential Manager (service `MultiGate VPN`) instead of the Keychain. One entry holds at most 2560 bytes, so a longer secret (an OpenVPN config with inline certificates) is split into numbered entries (`<id>#1`, `<id>#2`, …), and the main entry only records how many there are.
 - Profiles are kept in the app's configuration directory (`%APPDATA%\com.hzkucuk.multigatevpn\profiles.json`).
 - Logs are written to `%LOCALAPPDATA%\MultiGate VPN\Logs\<profile>.log`.
 - Route-conflict analysis (`routes.rs`) parses macOS `netstat` output and does not run on Windows.
 - FortiClient import reads FortiClient's macOS settings file and has no Windows counterpart.
-- Deleting a profile also deletes its phone-book entry.
+- Deleting an IPsec profile also deletes its phone-book entry.
 
 ## Adding another engine
 

@@ -1260,26 +1260,8 @@ fn write_private(path: &Path, text: &str) -> R<()> {
 /// yapılandırmanın bayt sayısı, ardından tam o kadar yapılandırma. Okuma
 /// çerçevenin sonunda durur; stdin açık kalır ve bekçi onu izler.
 fn read_ovpn_input(r: &mut impl BufRead, has_user: bool) -> R<(String, String)> {
-    let password = read_line(r)?;
-    let len: usize = read_line(r)?
-        .trim()
-        .parse()
-        .map_err(|_| "yapılandırma uzunluğu okunamadı")?;
-    if len == 0 || len > ovpn::MAX_LEN {
-        return Err("OpenVPN yapılandırması boş ya da çok büyük".into());
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .map_err(|_| "yapılandırma eksik geldi")?;
-    let raw = String::from_utf8(buf).map_err(|_| "yapılandırma UTF-8 değil")?;
-    if has_user {
-        if !valid_value(&password, 256) {
-            return Err("parola boş ya da geçersiz karakter içeriyor".into());
-        }
-    } else if !password.is_empty() {
-        return Err("kullanıcı adı olmadan parola verilemez".into());
-    }
-    Ok((password, raw))
+    // Windows tünel süreci de aynı biçimi okur: işlev ortak dosyada.
+    ovpn::read_input(r, has_user)
 }
 
 /// openvpn 2.7 öncesi `--dns-updown`'u tanımaz. `openvpn --version` ilk

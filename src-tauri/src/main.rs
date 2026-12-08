@@ -6,6 +6,7 @@ mod badge;
 /// kullanıcıya aynı hatayı erken göstermek için.
 #[path = "../../helper/src/ovpn.rs"]
 mod ovpn;
+mod ovpn_win;
 mod profiles;
 mod ras;
 mod routes;
@@ -54,6 +55,9 @@ struct SetupStatus {
     wireguard: bool,
     strongswan: bool,
     openvpn: bool,
+    /// Windows'ta OpenVPN: "ok" | "missing" | "outdated" | "unauthorized";
+    /// macOS'ta boş.
+    ovpn: &'static str,
     helper: &'static str, // "ok" | "missing" | "outdated"
     /// "macos" | "windows": arayüz desteklenen türleri buna göre gösterir.
     platform: &'static str,
@@ -454,13 +458,16 @@ async fn import_forticlient(app: TState<'_, App>, handle: AppHandle) -> Result<u
 #[cfg(windows)]
 #[tauri::command]
 async fn setup_status() -> Result<SetupStatus, String> {
-    // Yalnız IPsec IKEv2, Windows'un yerleşik istemcisiyle.
+    // IPsec IKEv2 Windows'un yerleşik istemcisiyle, OpenVPN kullanıcının
+    // kurduğu OpenVPN'in Interactive Service'iyle.
+    let ovpn = ovpn_win::setup_state();
     Ok(SetupStatus {
         openfortivpn: false,
         openconnect: false,
         wireguard: false,
         strongswan: true,
-        openvpn: false,
+        openvpn: matches!(ovpn, "ok" | "unauthorized"),
+        ovpn,
         helper: helper_state(),
         platform: "windows",
     })
@@ -499,9 +506,56 @@ async fn setup_status() -> Result<SetupStatus, String> {
         wireguard,
         strongswan,
         openvpn,
+        ovpn: "",
         helper,
         platform: "macos",
     })
+}
+
+/// Windows: onay metni için OpenVPN yöneticileri grubunun adı ve
+/// kullanıcının hesap adı (`ETKİ ALANI\ad`, okunamazsa boş).
+#[cfg(windows)]
+#[tauri::command]
+async fn ovpn_grant_info() -> Result<(String, String), String> {
+    tauri::async_runtime::spawn_blocking(ovpn_win::grant_info)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn ovpn_grant_info() -> Result<(String, String), String> {
+    Err("Yalnız Windows'ta gerekir".into())
+}
+
+/// Windows: kullanıcıyı bir kerelik UAC onayıyla OpenVPN yöneticileri
+/// grubuna ekler (bkz. ovpn_win::authorize). Arayüz bunu, kalıcı üyeliği
+/// anlatan metin ikinci kez onaylandıktan sonra çağırır.
+#[cfg(windows)]
+#[tauri::command]
+async fn ovpn_authorize() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(ovpn_win::authorize)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn ovpn_authorize() -> Result<(), String> {
+    Err("Yalnız Windows'ta gerekir".into())
+}
+
+/// Windows: OpenVPN'in resmî indirme sayfasını tarayıcıda açar.
+#[cfg(windows)]
+#[tauri::command]
+async fn ovpn_download() -> Result<(), String> {
+    ovpn_win::download()
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn ovpn_download() -> Result<(), String> {
+    Err("Yalnız Windows'ta gerekir".into())
 }
 
 /// Windows'ta kurulacak yardımcı yok.
@@ -827,6 +881,10 @@ fn main() {
         if args.first().map(String::as_str) == Some("--ras-tunnel") {
             std::process::exit(ras::tunnel_main(&args[1..]));
         }
+        // OpenVPN tünel alt süreci (bkz. ovpn_win.rs).
+        if args.first().map(String::as_str) == Some("--ovpn-tunnel") {
+            std::process::exit(ovpn_win::tunnel_main(&args[1..]));
+        }
         // İkinci örnek açılmaz: birincinin tünellerini kendi açılışında
         // "önceki oturumdan" sayıp çıkışta keserdi.
         if !ras::single_instance() {
@@ -936,6 +994,9 @@ fn main() {
             import_forticlient,
             setup_status,
             install_helper,
+            ovpn_authorize,
+            ovpn_grant_info,
+            ovpn_download,
             quit
         ])
         .build(tauri::generate_context!())

@@ -29,12 +29,14 @@ const ENGINE = {
 let profiles = [];
 let setup = null;
 
-// Windows'ta tüneli Windows'un kendi IKEv2 istemcisi kurar; şimdilik yalnız
-// Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır.
+// Windows'ta Fortinet IPsec IKEv2 (sertifika + EAP) tünelini Windows'un kendi
+// istemcisi, OpenVPN tünelini kullanıcının kurduğu OpenVPN (Interactive
+// Service) kurar.
 const onWindows = () => !!setup && setup.platform === "windows";
-const windowsSupported = (p) => p.kind === "ipsec" && p.ike_version === 2 && !!p.gw_cert && !p.psk_only;
+const windowsSupported = (p) =>
+  p.kind === "openvpn" || (p.kind === "ipsec" && p.ike_version === 2 && !!p.gw_cert && !p.psk_only);
 
-const WIN_KINDS = ["ipsec"];
+const WIN_KINDS = ["ipsec", "openvpn"];
 const WIN_IKE = ["2cert"];
 
 /** Gizli bilginin saklandığı yer: macOS'ta Anahtar Zinciri, Windows'ta Kimlik Bilgisi Yöneticisi. */
@@ -74,6 +76,9 @@ function applyPlatform() {
   syncOptions(f.kind, win ? WIN_KINDS : null, v ? f.kind.value : null);
   syncOptions(f.ike_version, win ? WIN_IKE : null, v ? f.ike_version.value : null);
   $("btn-import").hidden = win; // FortiClient aktarımı macOS'a özgü
+  $("ovpn-dns-note").textContent = win
+    ? "Sunucunun ittiği DNS sunucusu (dhcp-option DNS) yalnız bu tünelin bağdaştırıcısına yazılır; bütün adları tünele yönlendiren dns ve block-outside-dns ayarları uygulanmaz."
+    : "Sunucunun ittiği DNS ayarları uygulanmaz.";
   applySecretHints(v);
   applyKind();
 }
@@ -375,7 +380,17 @@ function renderDetail() {
     engBox.textContent = (p.kind === "fortinet" || !p.kind
       ? "Fortinet SSL VPN Windows'ta desteklenmiyor."
       : "Bu profil türü Windows'ta desteklenmiyor.")
-      + " Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır.";
+      + " Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) ve OpenVPN profilleri bağlanır.";
+  } else if (engineMissing && onWindows() && p.kind === "openvpn") {
+    const dl = el("button", "small", "İndirme sayfasını aç");
+    dl.type = "button";
+    dl.onclick = () => call("ovpn_download").catch(() => {});
+    engBox.replaceChildren(
+      setup.ovpn === "outdated"
+        ? "Kurulu OpenVPN eski: 2.7 ya da sonrası gerekli. Yeni sürümü resmî sayfadan indirip kur, sonra bu pencereye dön. "
+        : "OpenVPN kurulu değil. OpenVPN 2.7 ya da sonrasını resmî sayfadan indirip kur (OpenVPN Interactive Service seçili kalsın), sonra bu pencereye dön. ",
+      dl,
+    );
   } else if (engineMissing) {
     engBox.replaceChildren(
       `Bu tür için gereken motor (${eng[0]}) kurulu değil. Kurmak için Terminal'de şunu çalıştır: `,
@@ -450,6 +465,7 @@ async function refresh() {
   renderList();
   renderDetail();
   loadLog();
+  renderSetup();
 }
 
 function select(id) {
@@ -707,12 +723,76 @@ async function checkSetup() {
     applyPlatform();
     renderDetail();
   }
+  renderSetup();
+}
+
+/** Üstteki kurulum uyarısı: macOS'ta yardımcı, Windows'ta OpenVPN yetkisi
+ *  (yalnız bir OpenVPN profili varsa). */
+function renderSetup() {
+  const s = setup;
+  if (!s) return;
   const b = $("setup");
+  const needGrant = s.ovpn === "unauthorized" && profiles.some((v) => v.profile.kind === "openvpn");
+  const key = `${s.helper}|${needGrant}`;
   // Yalnız durum değişince yeniden kurulur: kurulum sürerken düğme kilitli kalsın.
-  if (b.dataset.state === s.helper) return;
-  b.dataset.state = s.helper;
+  if (b.dataset.state === key) return;
+  b.dataset.state = key;
   b.replaceChildren();
-  if (s.helper !== "ok") {
+  if (needGrant) {
+    // Grup üyeliği kalıcı ve geniş bir yetki: UAC'den önce ne olacağı açıkça
+    // yazılır ve ikinci bir tıklamayla onay istenir.
+    const intro =
+      "OpenVPN tünellerini açabilmek için hesabının bir kez OpenVPN yöneticileri grubuna eklenmesi gerekiyor (yönetici onayı istenir).";
+    const msg = el("span", null, intro);
+    const btn = el("button", "primary small", "OpenVPN için yetki ver");
+    const cancel = el("button", "small", "Vazgeç");
+    cancel.type = "button";
+    cancel.hidden = true;
+    const reset = () => {
+      delete btn.dataset.armed;
+      btn.textContent = "OpenVPN için yetki ver";
+      msg.textContent = intro;
+      cancel.hidden = true;
+    };
+    cancel.onclick = reset;
+    btn.onclick = async () => {
+      if (!btn.dataset.armed) {
+        btn.disabled = true;
+        let info;
+        try {
+          info = await call("ovpn_grant_info");
+        } catch {
+          return; // hata bildirildi
+        } finally {
+          btn.disabled = false;
+        }
+        const [group, user] = info;
+        const who = user || "<kullanıcı-adın>";
+        msg.textContent =
+          `Bu, Windows hesabını (${who}) “${group}” grubuna ekler. Bundan sonra hesabında çalışan her program, ` +
+          "onay sorulmadan OpenVPN tüneli kurabilir ve trafiği yönlendirebilir. Uygulamayı kaldırsan da üyelik kalır; " +
+          `geri almak için yönetici komut isteminde: net localgroup "${group}" "${who}" /delete`;
+        btn.dataset.armed = "1";
+        btn.textContent = "Anladım, gruba ekle";
+        cancel.hidden = false;
+        return;
+      }
+      btn.disabled = true;
+      cancel.disabled = true;
+      try {
+        await call("ovpn_authorize");
+        toast("OpenVPN için yetki verildi.");
+      } catch {
+        // hata bildirildi
+      } finally {
+        btn.disabled = false;
+        cancel.disabled = false;
+        reset();
+        checkSetup();
+      }
+    };
+    b.append(msg, btn, cancel);
+  } else if (s.helper !== "ok") {
     b.append(
       el("span", null,
         s.helper === "outdated"

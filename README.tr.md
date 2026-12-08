@@ -36,11 +36,11 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **FortiClient'tan profil aktarma.** İlk açılışta mevcut SSL VPN profillerinizi (ad, sunucu, port, kullanıcı) ve ön paylaşımlı anahtar kullanan IPsec profillerinizi (ad, sunucu, kullanıcı, IKE sürümü, DH grubu, PFS, mod, yerel kimlik) içeri alır. FortiClient ön paylaşımlı anahtarı şifreli sakladığı için onu bir kez kendiniz girersiniz.
 - **strongSwan ile Fortinet IPsec.** IKEv1 agresif mod (isteğe bağlı ana mod), ön paylaşımlı anahtar ve XAuth, mode-config ile sanal IP ve ağ geçidinin gönderdiği split-tunnel ağları. Seçenek olarak IKEv2 de var: ön paylaşımlı anahtar ve EAP ile, yalnızca ön paylaşımlı anahtarla (0.3.1) ya da ağ geçidi sertifikası ve EAP ile (0.4.0). Sonuncusunda ağ geçidi kendini alan adına verilmiş bir Let's Encrypt sertifikasıyla kanıtlar, kullanıcı adı ve parolayla girilir, ön paylaşımlı anahtar yoktur. DH grubu (2, 5, 14, 15, 16, 19, 20, 21), PFS, yerel kimlik ve gerekirse tünelden geçecek ağlar ayarlanabilir. 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi.
 - **FortiGate kurulum rehberi.** Profil penceresinin kenar çubuğunda **FortiGate kurulum rehberi**'ne tıklayın. Dört dial-up IPsec şablonundan birini seçin (IKEv2 sertifika + EAP, IKEv2 yalnız PSK, IKEv2 PSK + EAP, IKEv1 PSK + XAuth) ve kendi değerlerinizi girin. Sayfa FortiGate CLI komutlarını ve istemcide seçilecek profil ayarlarını üretir, her şablonun hangi platformlarda denendiğini gösterir. Komutlar yerelde üretilir, hiçbir yere gönderilmez. Bkz. [docs/FORTIGATE.md](docs/FORTIGATE.md) (İngilizce).
-- **Gizli bilgiler macOS Anahtar Zinciri'nde durur.** Parolalar, IPsec ön paylaşımlı anahtarları, WireGuard ve OpenVPN yapılandırmaları profil dosyasına asla yazılmaz.
+- **Gizli bilgiler macOS Anahtar Zinciri'nde durur** (Windows'ta Kimlik Bilgisi Yöneticisi'nde). Parolalar, IPsec ön paylaşımlı anahtarları, WireGuard ve OpenVPN yapılandırmaları profil dosyasına asla yazılmaz.
 - **İlk kullanımda sertifika onayı** (SSL VPN ve OpenConnect). Tanınmayan bir sunucu sertifikasının SHA-256 özeti gösterilir, tek tıkla güvenirsiniz.
 - **FortiToken / tek kullanımlık kod desteği** (SSL VPN ve OpenConnect profilleri). Profil başına açılır, bağlanmadan önce kod sorulur. IPsec profillerinde henüz yok.
 - **WireGuard yapılandırmaları güvende.** Yapılandırmayı yapıştırın ya da `.conf` dosyasını açın. Anahtar Zinciri'nde saklanır. Root olarak kabuk komutu çalıştıracak `PreUp`/`PostUp` türü satırlar reddedilir.
-- **OpenVPN profilleri** (0.6.0'da yeni, yalnız macOS, henüz gerçek bir sunucuda denenmedi). `.ovpn` yapılandırmasını yapıştırın ya da dosyadan açın. Anahtar Zinciri'nde saklanır ve istemci seçeneklerinden oluşan bir izin listesiyle denetlenir: betik çalıştıran, eklenti yükleyen ya da dosya okuyan seçenekler reddedilir, sertifika ve anahtarlar satır içi (`<ca>…</ca>`) olmalıdır. Kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa sorulur. Sunucu sertifikasını OpenVPN, yapılandırmanın kendi `<ca>` bloğuna (ya da `peer-fingerprint` satırına) göre doğrular; ilk kullanımda sertifika onayı burada yoktur. Bkz. aşağıdaki [OpenVPN sınırları](#openvpn-sınırları).
+- **OpenVPN profilleri** (macOS'ta 0.6.0'dan beri, Windows'ta 0.7.0'da yeni; henüz üretimdeki bir sunucuda denenmedi). `.ovpn` yapılandırmasını yapıştırın ya da dosyadan açın. Anahtar Zinciri'nde saklanır ve istemci seçeneklerinden oluşan bir izin listesiyle denetlenir: betik çalıştıran, eklenti yükleyen ya da dosya okuyan seçenekler reddedilir, sertifika ve anahtarlar satır içi (`<ca>…</ca>`) olmalıdır. Kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa sorulur. Sunucu sertifikasını OpenVPN, yapılandırmanın kendi `<ca>` bloğuna (ya da `peer-fingerprint` satırına) göre doğrular; ilk kullanımda sertifika onayı burada yoktur. Bkz. aşağıdaki [OpenVPN sınırları](#openvpn-sınırları).
 - **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar. Günlük ayrıca `~/Library/Logs/MultiGate VPN/<profil>.log` dosyasına, rota analizi sonuçları ve uyarılarla birlikte yazılır (yaklaşık 1 MiB, artı bir eski dosya).
 - **Sahipsiz tünel kalmaz.** Uygulama nasıl kapanırsa kapansın (Çık, çökme, zorla çıkma, oturumu kapatma), tünelleri de onunla birlikte iner.
 - **GitHub Releases üzerinden otomatik güncelleme** (0.5.1'de yeni). Uygulama açıldıktan 20 saniye sonra, ardından 6 saatte bir yeni sürüm olup olmadığına bakar. Yeni sürüm bulunursa menüde ve pencerede gösterilir; **Yükle ve yeniden başlat**'a tıklamadan hiçbir şey kurulmaz. Kurulum uygulamayı yeniden başlattığı için açık tüneller önce kapatılır. Her güncelleme imzalıdır ve imzası uygulamaya gömülü açık anahtarla eşleşmezse kurulmaz.
@@ -53,7 +53,7 @@ MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı
 - **Fortinet FortiGate IPsec** (dial-up, IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 sertifika + EAP ya da IKEv2 yalnız PSK) için **[strongSwan](https://www.strongswan.org/)** (`charon`)
 - Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse) Connect Secure, Juniper, F5 ve Array için **[OpenConnect](https://www.infradead.org/openconnect/)**
 - **[WireGuard](https://www.wireguard.com/)** (`wg-quick` ve `wireguard-go`)
-- `.ovpn` profilleri için **[OpenVPN](https://openvpn.net/community/)** 2.7 (yalnız macOS)
+- `.ovpn` profilleri için **[OpenVPN](https://openvpn.net/community/)** 2.7 (macOS'ta Homebrew'dan, Windows'ta resmî OpenVPN Community yükleyicisinden)
 
 ```
  menü çubuğu / pencere (Tauri, HTML)
@@ -67,7 +67,7 @@ MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı
 
 Bütün IPsec profilleri tek bir `charon` sürecini paylaşır, çünkü UDP 500 ve 4500'ü yalnızca bir süreç dinleyebilir. Yardımcı onu ilk IPsec bağlantısında başlatır, son bağlantı kapanınca durdurur.
 
-Bu, macOS'taki yapı. Hâlâ geliştirilen Windows sürümü bunun yerine Windows'un yerleşik IKEv2 istemcisini kullanır ve root yardımcısına ihtiyaç duymaz ([aşağıda](#windows-geliştiriliyor)).
+Bu, macOS'taki yapı. Hâlâ geliştirilen Windows sürümünde root yardımcısı yoktur: IPsec için Windows'un yerleşik IKEv2 istemcisi, OpenVPN için resmî OpenVPN yükleyicisiyle gelen Interactive Service kullanılır ([aşağıda](#windows-geliştiriliyor)).
 
 Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 
@@ -77,7 +77,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Var |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect, OpenVPN ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
-| Windows | 🛠 Geliştiriliyor, ilk sürüm yakında. Yalnızca Fortinet **IPsec** IKEv2 (sertifika + EAP), Windows'un yerleşik IKEv2 istemcisiyle. Henüz yayımlanmadı: yükleyici yok, imzasız. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta OpenVPN planlandı. Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
+| Windows | 🛠 Geliştiriliyor, ilk sürüm yakında. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Henüz yayımlanmadı: yükleyici yok, imzasız. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
 
 Bütün platformlar tek bir sürüm numarasını paylaşacak.
@@ -88,7 +88,7 @@ Bütün platformlar tek bir sürüm numarasını paylaşacak.
 | Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 sertifika + EAP, IKEv2 yalnız PSK) | ✅ strongSwan ile, 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP (0.4'te yeni) gerçek FortiGate'lerde denendi; 🧪 IKEv2 PSK + EAP henüz denenmedi, deneyimlerinizi bekliyoruz. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 OpenConnect ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
 | WireGuard | 🧪 wg-quick ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
-| OpenVPN | 🧪 OpenVPN 2.7 (Homebrew) ile, yalnız macOS. 0.6.0'da yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. Windows ve Linux: 🛠 planlandı. |
+| OpenVPN | 🧪 OpenVPN 2.7 ile. macOS (Homebrew) 0.6.0'da yeni, henüz gerçek sunucularda denenmedi. Windows (OpenVPN Community 2.7+) 0.7.0'da yeni, yalnızca sanal makinede bir test sunucusuyla denendi; uygulama penceresi üzerinden ve üretimdeki bir sunucuda henüz denenmedi. Deneyimlerinizi bekliyoruz. Linux: 🛠 planlandı. |
 
 ✅ gerçek ağ geçitlerinde denendi · 🧪 kodlandı, henüz gerçek ağ geçitlerinde denenmedi · 🛠 planlandı
 
@@ -122,6 +122,7 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 ## Bilinmesi gerekenler
 
 - **Split tunnel isteyin.** İki tünelin aynı anda çalışabilmesi için ağ geçitlerinden hiçbiri varsayılan yolu (default route) dağıtmamalı. MultiGate VPN bu durumda uyarır.
+- **Yeniden bağlanmadan sonra IPsec (0.7.0'da düzeltildi).** Önceki sürümlerde FortiGate bağlantıyı düşürüp uygulama yeniden bağlandığında, IPsec tüneli bağlı görünürken ağına giden yol tünelin dışından gidebiliyordu; tünelin arkasındaki hiçbir yere ulaşılamıyordu. O sürümlerde bütün IPsec profillerini birden kesip yeniden bağlamak sorunu çözer. 0.7.0'dan itibaren bu rotaları yardımcı kendisi kurar, denetler ve tünel açıkken bozulursa onarır.
 - **Çakışan müşteri ağlarına** iki tünelden aynı anda ulaşılamaz. Uygulama hangi alt ağların çakıştığını gösterir; o adreslere giden trafiği tünellerden yalnızca biri taşıyabilir.
 - **FortiOS 7.6.3 ve sonrası** SSL VPN tünel modunu bırakıp IPsec'e geçiyor. Bu sürümlerdeki ağ geçitleri için **Fortinet IPsec** profili kullanın. IPsec desteği 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi. Neyin çalışıp neyin çalışmadığını bildirirseniz seviniriz.
 - **0.4'te IPsec sınırları:**
@@ -140,7 +141,9 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 
 ### OpenVPN sınırları
 
-OpenVPN desteği 0.6.0'da yeni ve **henüz gerçek bir OpenVPN sunucusunda denenmedi**. Yalnızca macOS'ta var. Homebrew'un OpenVPN 2.7 ya da sonraki sürümü gerekir (`brew install openvpn`; yardımcı `openvpn`'i `/opt/homebrew/sbin` ve `/opt/homebrew/opt/openvpn/sbin` altında, Intel Mac'lerde `/usr/local` karşılıklarında arar). Yapılandırma profil kaydedilirken denetlenir; reddedilen satır hemen bildirilir.
+OpenVPN desteği macOS'ta 0.6.0'da, Windows'ta 0.7.0'da yeni. **Henüz üretimdeki bir OpenVPN sunucusunda denenmedi**. macOS'ta Homebrew'un OpenVPN 2.7 ya da sonraki sürümü gerekir (`brew install openvpn`; yardımcı `openvpn`'i `/opt/homebrew/sbin` ve `/opt/homebrew/opt/openvpn/sbin` altında, Intel Mac'lerde `/usr/local` karşılıklarında arar). Windows'ta resmî OpenVPN Community istemcisi gerekir, bkz. [Windows'ta OpenVPN](#windowsta-openvpn). Yapılandırma profil kaydedilirken denetlenir; reddedilen satır hemen bildirilir.
+
+Aksi yazılmadıkça aşağıdaki kurallar iki platformda da geçerlidir.
 
 - **Yalnız istemci seçenekleri.** Her satır, istemci seçeneklerinden oluşan bir izin listesinde olmalı. Komut çalıştıran, eklenti yükleyen ya da dosya yolu alan seçenekler reddedilir: `up`, `down`, `route-up`, `script-security`, `plugin`, `config`, `log`, `status`, `management`, `http-proxy` ve benzerleri. `cipher none` ve `auth none` da reddedilir. Bilinmeyen seçenekler de reddedilir.
 - **Satır içi sertifika ve anahtarlar.** `ca`, `cert`, `key`, `tls-auth`, `tls-crypt`, `tls-crypt-v2` ve `extra-certs` yalnızca satır içi blok olarak (`<ca>` … `</ca>`) kabul edilir, dosya adı olarak değil. Yapılandırmada `ca ca.crt` yazıyorsa dosyanın içeriğini bir `<ca>` bloğuna yapıştırın.
@@ -149,14 +152,18 @@ OpenVPN desteği 0.6.0'da yeni ve **henüz gerçek bir OpenVPN sunucusunda denen
 - **Sıkıştırma yok.** Yalnızca `compress stub`, `compress stub-v2`, `comp-lzo no` ve `allow-compression no` kabul edilir.
 - **Kullanıcı adı ve parola** yapılandırmaya değil profile girilir: `auth-user-pass` tek başına durmalı (dosya adı almaz), satır içi `<auth-user-pass>` blokları reddedilir. Yanlış parolada yeniden denenmez, bağlantı girişimi biter. Tek kullanımlık kod (`static-challenge`) desteklenmiyor.
 - **Üretilmiş profiller.** OpenVPN Access Server'ın ve kurulum betiklerinin sık eklediği satırlar (`setenv opt …`, `setenv FORWARD_COMPATIBLE 1`, `block-outside-dns`, `auth-retry interact`, `user nobody`, `group nogroup`) kabul edilir ve yok sayılır. Diğer `setenv` satırları ve `<connection>` blokları reddedilir; kaydetmeden önce bunları silin (`<connection>` bloğunun yerine düz `remote ana-makine port protokol` satırları yazılabilir).
-- **Sunucunun ittiği DNS uygulanmaz.** Yardımcı OpenVPN'i `--dns-updown disable` ile başlatır, çünkü OpenVPN'in macOS DNS betiği bölünmüş DNS kuramadığında birincil ağ servisinin DNS'ini ezebilir; bu da açık diğer tünelleri bozar.
-- **Tam tünel.** Sunucu `redirect-gateway` gönderirse bütün trafiğiniz o tünelden geçer ve uygulama tam tünel uyarısını gösterir.
+- **macOS'ta DNS: sunucunun ittiği DNS uygulanmaz.** Yardımcı OpenVPN'i `--dns-updown disable` ile başlatır, çünkü OpenVPN'in macOS DNS betiği bölünmüş DNS kuramadığında birincil ağ servisinin DNS'ini ezebilir; bu da açık diğer tünelleri bozar.
+- **Windows'ta DNS: yalnız eski biçim uygulanır.** `dhcp-option DNS …` ile itilen DNS sunucusu yalnızca o tünelin kendi bağdaştırıcısına yazılır. İtilen `block-outside-dns` ve yeni biçim `dns …` seçenekleri yok sayılır, çünkü bütün ad sorgularını tek bir tünele çekip diğerlerini bozarlar. Bedeli: `dns … resolve-domains` ile bölünmüş DNS de çalışmaz.
+- **Tam tünel.** Sunucu `redirect-gateway` gönderirse bütün trafiğiniz o tünelden geçer. macOS'ta uygulama tam tünel uyarısını gösterir; Windows'ta henüz rota analizi olmadığı için uyarı da yoktur.
 
 ## Windows (geliştiriliyor)
 
 Windows sürümü henüz yayımlanmadı. Yayımlanmış bir yükleyici yok, derlemeler imzasız. Kod bugün şunları yapıyor:
 
-- **Tek profil türü.** Yalnızca **IKEv2 sertifika + EAP** (EAP-MSCHAPv2) kullanan Fortinet IPsec profilleri bağlanır. Bu, [FortiGate kurulum rehberi](docs/FORTIGATE.md)'ndeki ilk şablondur. Windows'ta Fortinet SSL VPN planlanmıyor. OpenConnect, WireGuard, IKEv1 ve IKEv2 "yalnız PSK" Windows'ta henüz yok; ileride gelebilir. Windows'ta OpenVPN planlandı; ayrıcalıklı bir hizmet gerektiriyor ve Windows sürümünde henüz böyle bir hizmet yok.
+- **İki profil türü.** [FortiGate kurulum rehberi](docs/FORTIGATE.md)'ndeki ilk şablon olan **IKEv2 sertifika + EAP** (EAP-MSCHAPv2) kullanan Fortinet IPsec profilleri ve **OpenVPN** profilleri (0.7.0'da yeni, bkz. [aşağıda](#windowsta-openvpn)). Profil penceresi Windows'ta yalnızca bu türleri listeler. Windows'ta Fortinet SSL VPN planlanmıyor. OpenConnect, WireGuard, IKEv1 ve IKEv2 "yalnız PSK" Windows'ta henüz yok; ileride gelebilir.
+
+### Windows'ta Fortinet IPsec
+
 - **Windows'un kendi IKEv2 istemcisi.** Tüneli strongSwan değil, Windows'a yerleşik IKEv2 istemcisi (RAS API) kurar. Yönetici yetkisi, root yardımcısı ya da sudoers kuralı yoktur.
 - **Her tünel için bir süreç.** Uygulama her tünel için kendi `.exe`'sini `--ras-tunnel` kipinde başlatır. Bu süreç stdin'i kapanınca bağlantıyı keser; macOS'taki gibi tüneller uygulamadan uzun yaşamaz. Aynı profil iki kez bağlanamaz.
 - **Sabit şifreleme:** AES-GCM 128, SHA-256, DH grubu 14, PFS grubu 14. Profildeki DH grubu ve PFS ayarları kullanılmaz. FortiGate şablonu bu değerleri kabul eder.
@@ -167,10 +174,26 @@ Windows sürümü henüz yayımlanmadı. Yayımlanmış bir yükleyici yok, derl
 
 **Denendi:** Windows 11 ARM sanal makinede, iki gerçek FortiGate'e (iki farklı ağ geçidi) aynı anda bağlanıldı. Split rotalar doğruydu, trafik geçti.
 
-**Henüz yapılmadı ya da denenmedi:**
+### Windows'ta OpenVPN
 
-- uygulamanın Windows arayüzü (pencere ve bildirim alanı simgesi) elle denenmedi,
-- Windows'ta rota çakışma analizi yok,
+0.7.0'da yeni. Yapılandırma kuralları macOS'takiyle aynıdır (bkz. [OpenVPN sınırları](#openvpn-sınırları)).
+
+- **OpenVPN'i kendiniz kurarsınız.** Uygulama resmî OpenVPN Community istemcisinin 2.7 ya da sonraki sürümünü ister: <https://openvpn.net/community-downloads/>. Yükleyicide **OpenVPN Interactive Service** seçili kalmalı. Uygulama OpenVPN'i indirmez, kurmaz. Kurulu değilse ya da eskiyse profilde bir not ve indirme sayfasını açan bir düğme görünür.
+- **Uygulama yönetici yetkisi almaz.** Bağdaştırıcıyı, rotaları ve DNS'i SYSTEM olarak çalışan OpenVPN Interactive Service kurar. `openvpn.exe` sizin hesabınızla çalışır. Hizmet, kendi yapılandırma klasörü dışındaki bir yapılandırmayı yalnızca hesabınız **Administrators** ya da **OpenVPN Administrators** grubundaysa açar. Değilse pencerede **OpenVPN için yetki ver** düğmesi görünür: kısa bir açıklamayı onayladıktan sonra tek bir yönetici onayı (UAC) hesabınızı "OpenVPN Administrators" grubuna ekler, grup yoksa oluşturur. Sonrasında onay gerekmez. Bundan sonra hesabınızda çalışan her program onay sorulmadan OpenVPN tüneli kurabilir ve uygulamayı kaldırsanız da üyelik kalır; nasıl geri alınacağı [SECURITY.md](docs/SECURITY.md)'de (İngilizce). Windows yeni üyeliği görmezse oturumu kapatıp yeniden açın.
+- **Aynı anda birden çok tünel.** Her tünel kendi bağdaştırıcısını alır (varsayılan olarak OpenVPN'in Data Channel Offload bağdaştırıcısı). Böylece birden çok OpenVPN tüneli, yanlarında IPsec tünelleriyle birlikte aynı anda açık durabilir.
+- **Gizli bilgiler.** Yapılandırma (özel anahtar dahil) ve parola Windows Kimlik Bilgisi Yöneticisi'nde saklanır. Bir kayıt yaklaşık 2,5 KB tuttuğu için uzun yapılandırmalar birkaç kayda bölünür. Parola diske yazılmaz: uygulama onu OpenVPN'e OpenVPN'in yerel yönetim (management) bağlantısından verir.
+- **Yapılandırma dosyası.** OpenVPN yapılandırmayı dosya olarak ister. Uygulama süzülmüş yapılandırmayı yalnızca sizin hesabınıza ve SYSTEM'e açık `%LOCALAPPDATA%\MultiGate VPN\ovpn\` klasörüne yazar ve OpenVPN okur okumaz, genellikle birkaç saniye içinde siler.
+- **Tüneller uygulamadan uzun yaşamaz.** Uygulama kapanınca ya da çökünce tünelleri de iner, macOS'taki gibi. Yalnızca tünelin kendi süreci öldürülürse `openvpn.exe` bir süre açık kalabilir; uygulama bunu fark edince, bir sonraki açılışta ya da bir sonraki OpenVPN tüneli başlarken kapatır.
+- **Yanlış parola** yeniden denenmez, bağlantı girişimi biter.
+
+**Denendi:** Windows 11 ARM sanal makinede bir test OpenVPN sunucusuyla: bağlanma, kesme, yanlış parola ve aynı anda iki OpenVPN tüneli. Bu denemeler uygulama penceresi üzerinden yapılmadı.
+
+### Windows'ta henüz yapılmayan ya da denenmeyenler
+
+- uygulamanın Windows arayüzü (pencere ve bildirim alanı simgesi) elle denenmedi; Windows'ta OpenVPN de bu arayüz üzerinden denenmedi,
+- Windows'ta OpenVPN üretimdeki bir OpenVPN sunucusunda denenmedi,
+- yönetici olmayan bir hesapta bir kerelik grup ekleme denenmedi,
+- Windows'ta rota çakışma analizi yok, bu yüzden tam tünel ya da çakışma uyarısı da yok,
 - FortiClient'tan profil aktarma yalnızca macOS'ta,
 - yükleyici (NSIS) yayımlanmadı, derlemeler imzasız.
 

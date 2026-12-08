@@ -5,7 +5,15 @@ fn main() {
     // root'a ait kopya bununla doğrulanır.
     // Windows'ta root yardımcısı yok: tüneli Windows'un kendi IKEv2 istemcisi
     // (RAS) kurar, uygulama kullanıcı yetkisiyle çalışır.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // Windows: uygulama kullanıcının yazabildiği bir klasörde durur. Bağımlı
+    // DLL'ler (VERSION, IPHLPAPI, NETAPI32… KnownDLLs değil) yalnız
+    // System32'den yüklensin: exe'nin yanına bırakılan bir DLL yüklenmez
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800).
+    if os == "windows" && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+    }
+    if os != "macos" {
         println!("cargo:rustc-env=HELPER_SHA256=");
         tauri_build::build();
         return;
