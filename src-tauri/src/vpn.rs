@@ -21,6 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg_attr(windows, allow(dead_code))]
 pub const HELPER: &str = "/usr/local/libexec/multigate-helper";
 const LOG_LINES: usize = 600;
+/// Yardımcının `status` yanıtı için en uzun bekleme.
+#[cfg(not(windows))]
+const HELPER_STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Başlatılmış tünel süreci: stdin, stdout, stderr ve bitişini bekleyen iş.
 type Spawned = (
@@ -209,6 +212,24 @@ struct Conn {
     dns_probe: Option<(Vec<String>, String)>,
     /// Deneme sonucu uyarı (analiz her seferinde uyarılara ekler).
     dns_warning: Option<String>,
+    /// Yardımcının bildirdiği uyarı (`MULTIGATE-WARN:`; ör. başka bir tünel
+    /// yüzünden kurulmayan rotalar). Analiz uyarılara ekler.
+    helper_warning: Option<String>,
+    /// Windows: bu tünelin kurduğu tünel DNS alanları (NRPT kuralları).
+    /// Aynı alan ikinci bir tünelde kurulmaz.
+    #[cfg(windows)]
+    dns_domains: Vec<String>,
+}
+
+/// Yardımcının uyarı satırı: `Some(Some(metin))` uyarıyı koyar ya da
+/// değiştirir, `Some(None)` kaldırır (`MULTIGATE-WARN-CLEAR`). Yalnız satır
+/// başında sayılır; motor satırlarını yardımcı önekler.
+fn helper_warning_line(line: &str) -> Option<Option<String>> {
+    if let Some(rest) = helper_mark(line, "MULTIGATE-WARN: ") {
+        let text = rest.trim();
+        return (!text.is_empty()).then(|| Some(text.to_string()));
+    }
+    (line == "MULTIGATE-WARN-CLEAR").then_some(None)
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -550,9 +571,18 @@ impl Manager {
         self.push_log(id, line);
 
         let mut went_up = false;
+        let mut reanalyze = false;
         {
             let mut conns = self.conns.lock().unwrap();
             let c = conns.entry(id.to_string()).or_default();
+            if let Some(w) = helper_warning_line(line) {
+                if c.helper_warning != w {
+                    c.helper_warning = w;
+                    // Bağlıyken gelen uyarı hemen görünsün; bağlanırken
+                    // gelen, bağlanınca yapılan analizde görünür.
+                    reanalyze = c.info.state == State::Connected;
+                }
+            }
             let kind = c.kind;
             let ever_up = c.ever_up;
             let mut soft_restart = false;
@@ -754,6 +784,8 @@ impl Manager {
             self.schedule_analyze();
             #[cfg(not(windows))]
             self.probe_dns(id);
+        } else if reanalyze {
+            self.analyze();
         } else {
             self.changed();
         }
@@ -929,8 +961,36 @@ impl Manager {
 
     /// Yardımcıyı başlatır. Durum önceden `Connecting` yapılmış olmalı.
     fn start(self: &Arc<Self>, p: &Profile, secret: &str, otp: Option<&str>) -> Result<(), String> {
+        #[cfg(windows)]
+        let names = self.names.lock().unwrap().clone();
+        #[cfg(windows)]
+        let win_dns: Vec<String>;
         {
             let mut conns = self.conns.lock().unwrap();
+            // Windows: başka bir açık tünelin kurduğu alan bu tünelde
+            // kurulmaz (aynı ada iki kural hangi sunucuya sorulacağını
+            // belirsizleştirir). macOS'ta yardımcı aynı kuralı uygular.
+            #[cfg(windows)]
+            let (keep, taken_notes) = {
+                let taken: Vec<(String, Vec<String>)> = conns
+                    .iter()
+                    .filter(|(k, c)| {
+                        **k != p.id
+                            && matches!(c.info.state, State::Connecting | State::Connected)
+                            && !c.dns_domains.is_empty()
+                    })
+                    .map(|(k, c)| {
+                        let who = names.get(k).cloned().unwrap_or_else(|| k.clone());
+                        (who, c.dns_domains.clone())
+                    })
+                    .collect();
+                let mine = if p.kind == Kind::Ipsec {
+                    &p.dns_domains[..]
+                } else {
+                    &[]
+                };
+                crate::ras::split_taken(mine, &taken)
+            };
             let c = conns.entry(p.id.clone()).or_default();
             if c.info.state != State::Connecting {
                 // Bu arada kullanıcı kesti.
@@ -945,6 +1005,18 @@ impl Manager {
                 })
                 .flatten();
             c.dns_warning = None;
+            c.helper_warning = None;
+            #[cfg(windows)]
+            {
+                if !taken_notes.is_empty() {
+                    c.dns_warning = Some(format!(
+                        "Tünel DNS'i bu tünelde kurulmadı: {}. Bu alandaki adlar o profilin DNS sunucusundan çözülür.",
+                        taken_notes.join("; ")
+                    ));
+                }
+                c.dns_domains = keep.clone();
+                win_dns = keep;
+            }
             c.ever_up = false;
             c.fatal = false;
             c.soft_restarts = 0;
@@ -973,10 +1045,19 @@ impl Manager {
             let cmd = if p.kind == Kind::Openvpn {
                 crate::ovpn_win::tunnel_command(p, secret)
             } else {
-                crate::ras::tunnel_command(p, secret)
+                crate::ras::tunnel_command(p, secret, &win_dns)
             };
             match cmd {
                 Ok((exe, args, stdin_text)) => {
+                    let warning = self
+                        .conns
+                        .lock()
+                        .unwrap()
+                        .get(&p.id)
+                        .and_then(|c| c.dns_warning.clone());
+                    if let Some(w) = warning {
+                        self.push_log(&p.id, &format!("[dns] {w}"));
+                    }
                     if p.kind == Kind::Ipsec && !p.split_nets.is_empty() {
                         self.push_log(
                             &p.id,
@@ -1369,7 +1450,10 @@ impl Manager {
     /// Yardımcıya göre şu an açık olan tüneller: kimlik -> (wg ise arayüz).
     #[cfg(not(windows))]
     fn helper_status() -> Option<HashMap<String, Option<String>>> {
-        let (ok, text) = crate::helper::output(&["status".into()]).ok()?;
+        // Takılan bir yardımcı (ör. yanıt vermeyen charon) durum turunu
+        // bekletmesin; süre dolarsa bu tur durum bilinmiyor sayılır.
+        let (ok, text) =
+            crate::helper::output_within(&["status".into()], HELPER_STATUS_TIMEOUT).ok()?;
         if !ok {
             return None;
         }
@@ -1570,6 +1654,9 @@ impl Manager {
                         warnings.push(format!("Yerel ağınla çakışıyor: {a} ↔ {l} ({liface})."));
                     }
                 }
+            }
+            if let Some(w) = &c.helper_warning {
+                warnings.push(w.clone());
             }
             if let Some(w) = &c.dns_warning {
                 warnings.push(w.clone());
@@ -1825,6 +1912,43 @@ mod tests {
         // Bağlıyken kimlik hatası gösterilir.
         m.handle_line(id, "AUTH: Received control message: AUTH_FAILED");
         assert!(state(&m).error.is_some());
+    }
+
+    #[test]
+    fn helper_warning_lines() {
+        // Yardımcının birleşik uyarı satırı (bkz. helper ipsec::warning_text).
+        let text = "Başka bir tünelle çakıştığı için bu tünele alınmayan ağlar: \
+                    10.0.0.0/24 (başka bir tünelin 10.0.0.0/16 rotası içinde, utun5); \
+                    bu ağlara giden trafik bu tünelden geçmez. Başka bir tünelin geniş \
+                    rotasının içinden bu tünele alınan ağlar: 10.1.2.0/24 (başka bir \
+                    tünelin 10.0.0.0/8 rotasının içinden alındı, ppp0). Özel ağ dışında \
+                    olup bu tünele alınan ağlar: 192.0.2.0/24.";
+        assert_eq!(
+            helper_warning_line(&format!("MULTIGATE-WARN: {text}")),
+            Some(Some(text.to_string()))
+        );
+        assert_eq!(helper_warning_line("MULTIGATE-WARN-CLEAR"), Some(None));
+        // Motor satırları (yardımcı önekler) ve boş uyarı sayılmaz.
+        assert_eq!(helper_warning_line("motor: MULTIGATE-WARN: x"), None);
+        assert_eq!(helper_warning_line("MULTIGATE-WARN: "), None);
+        assert_eq!(helper_warning_line("MULTIGATE-WARN-CLEARX"), None);
+        assert_eq!(helper_warning_line("MULTIGATE-INFO: x"), None);
+
+        let m = Manager::new();
+        let id = "ipsec-warn";
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry(id.into()).or_default();
+            c.kind = Kind::Ipsec;
+            c.info.state = State::Connecting;
+        }
+        let warning = |m: &Arc<Manager>| m.conns.lock().unwrap()[id].helper_warning.clone();
+        m.handle_line(id, &format!("MULTIGATE-WARN: {text}"));
+        assert_eq!(warning(&m).as_deref(), Some(text));
+        // IPsec hatası sanılmaz.
+        assert!(m.conns.lock().unwrap()[id].info.error.is_none());
+        m.handle_line(id, "MULTIGATE-WARN-CLEAR");
+        assert_eq!(warning(&m), None);
     }
 
     #[test]

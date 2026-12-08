@@ -2039,24 +2039,27 @@ dependencies = [
 
 [[package]]
 name = "multigate-helper"
-version = "0.8.0"
+version = "0.8.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "multigate-vpn"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "flate2",
  "keyring",
  "libc",
  "objc2",
  "objc2-foundation",
  "objc2-service-management",
  "plist",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",

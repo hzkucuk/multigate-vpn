@@ -26,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    catch_signals, id_busy, input_done, lock_id, parse_flags, read_line, run_dir, signalled,
-    take_id, valid_host, valid_value, watch_stdin, R, RUN_DIR, SAFE_PATH,
+    catch_signals, id_busy, input_done, parse_flags, read_line, run_dir, signalled, take_id,
+    valid_host, valid_value, watch_stdin, R, RUN_DIR, SAFE_PATH,
 };
 
 const CHARON: [&str; 2] = [
@@ -285,12 +285,27 @@ impl Msg {
 
 pub struct Vici(UnixStream);
 
+/// Yükleme, başlatma ve sonlandırma gibi işlemlerin okuma zaman aşımı.
+const VICI_READ: Duration = Duration::from_secs(60);
+/// Salt okuma sorgularının (status, sahiplik denetimi, bekçinin seçici
+/// sorgusu) okuma zaman aşımı: takılan bir charon `status`u ve bekçi
+/// turunu dakikalarca bekletmesin.
+const VICI_QUICK: Duration = Duration::from_secs(3);
+
 impl Vici {
     fn open() -> R<Vici> {
-        let s = UnixStream::connect(socket_path())
-            .map_err(|e| format!("charon'a bağlanılamadı: {e}"))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        Self::open_for(VICI_READ).map_err(|e| format!("charon'a bağlanılamadı: {e}"))
+    }
+
+    /// Salt okuma sorguları için (bkz. VICI_QUICK).
+    fn open_quick() -> R<Vici> {
+        Self::open_for(VICI_QUICK).map_err(|e| format!("charon'a bağlanılamadı: {e}"))
+    }
+
+    fn open_for(read: Duration) -> io::Result<Vici> {
+        let s = UnixStream::connect(socket_path())?;
+        s.set_read_timeout(Some(read))?;
+        s.set_write_timeout(Some(Duration::from_secs(10)))?;
         Ok(Vici(s))
     }
 
@@ -1005,7 +1020,7 @@ fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &st
 /// Profilin IKE SA'sı: (ayakta mı, sanal IP'ler). Yeniden anahtarlanan SA
 /// da ayakta sayılır (bkz. `ike_alive`).
 fn sa_state(id: &str) -> Option<(bool, Vec<String>)> {
-    let mut v = Vici::open().ok()?;
+    let mut v = Vici::open_quick().ok()?;
     v.register("list-sa").ok()?;
     let mut found: Option<(bool, Vec<String>)> = None;
     v.call(
@@ -1088,12 +1103,99 @@ fn sa_alive(id: &str) -> Option<bool> {
 const DOWN_CHECKS: u32 = 3;
 const _: () = assert!(DOWN_CHECKS >= 2);
 
-/// charon'da bu kimlikle yüklü bir bağlantı var mı?
-pub fn loaded(id: &str) -> bool {
-    Vici::open()
-        .and_then(|mut v| v.simple("get-conns", Msg::default()))
-        .map(|m| m.strs("conns").iter().any(|c| c == id))
-        .unwrap_or(false)
+/// charon'da bir bağlantının yüklü olup olmadığı.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loaded {
+    Yes,
+    No,
+    /// charon'a sorulamadı (yanıt vermedi ya da bozuk yanıt): çağıran
+    /// güvenli tarafta kalır (bkz. `crate::maybe_live`).
+    Unknown,
+}
+
+/// `loaded` sorgusunun sonucu (karar `loaded_verdict`te).
+#[derive(Debug)]
+enum ConnsQuery {
+    /// vici soketi yok: charon çalışmıyor.
+    NoSocket,
+    /// Soket var ama bağlantıyı reddetti. `charon`: pid dosyasındaki süreç
+    /// bizim charon'umuz olarak yaşıyor mu? Yaşamıyorsa charon ölmüş, soket
+    /// kalmıştır; yaşıyorsa (ör. yeniden başlıyor ya da dinleme kuyruğu
+    /// dolu) bağlantıların durumu bilinemez.
+    Refused {
+        charon: bool,
+    },
+    /// Bağlanıldı ama yanıt alınamadı (zaman aşımı, bozuk yanıt).
+    Failed,
+    Conns(Vec<String>),
+}
+
+fn loaded_verdict(q: &ConnsQuery, id: &str) -> Loaded {
+    match q {
+        ConnsQuery::NoSocket | ConnsQuery::Refused { charon: false } => Loaded::No,
+        ConnsQuery::Refused { charon: true } | ConnsQuery::Failed => Loaded::Unknown,
+        ConnsQuery::Conns(c) if c.iter().any(|c| c == id) => Loaded::Yes,
+        ConnsQuery::Conns(_) => Loaded::No,
+    }
+}
+
+fn query_conns() -> ConnsQuery {
+    if !Path::new(&socket_path()).exists() {
+        return ConnsQuery::NoSocket;
+    }
+    let mut v = match Vici::open_for(VICI_QUICK) {
+        Ok(v) => v,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            return ConnsQuery::Refused {
+                charon: charon_running(),
+            }
+        }
+        Err(_) => return ConnsQuery::Failed,
+    };
+    match v.simple("get-conns", Msg::default()) {
+        Ok(m) => ConnsQuery::Conns(m.strs("conns")),
+        Err(_) => ConnsQuery::Failed,
+    }
+}
+
+/// pid dosyasındaki süreç bizim başlattığımız root charon mu?
+fn charon_running() -> bool {
+    let mut text = String::new();
+    File::open(charon_pid_path())
+        .and_then(|f| f.take(32).read_to_string(&mut text))
+        .is_ok()
+        && text
+            .trim()
+            .parse::<i32>()
+            .is_ok_and(|p| p > 0 && is_charon(p))
+}
+
+/// charon'daki yüklü bağlantıların tek bir sorguyla alınmış görüntüsü:
+/// `status` her sahiplik kaydı için charon'a ayrı ayrı sormaz.
+pub struct Conns(ConnsQuery);
+
+impl Conns {
+    /// charon'u başlatmaz: vici soketi yoksa sorulmaz. Kısa zaman aşımıyla
+    /// sorulur (VICI_QUICK).
+    pub fn query() -> Conns {
+        Conns(query_conns())
+    }
+
+    /// Bu kimlikle yüklü bir bağlantı var mı? Yanıt alınamadıysa
+    /// "bilinmiyor".
+    pub fn loaded(&self, id: &str) -> Loaded {
+        loaded_verdict(&self.0, id)
+    }
+}
+
+/// charon'da bu kimlikle yüklü bir bağlantı var mı? (bkz. `Conns`)
+pub fn loaded(id: &str) -> Loaded {
+    Conns::query().loaded(id)
 }
 
 /// `status` için: sanal IP'yi taşıyan utun. Adres birden çok arayüzde
@@ -1301,6 +1403,68 @@ struct Plan {
     exclude_peer: bool,
     /// Rota kurulmayan seçiciler (günlük için).
     skipped: Vec<String>,
+    /// Başka bir tünel yüzünden rota kurulmayan seçiciler (uygulamaya uyarı).
+    blocked: Vec<String>,
+    /// Başka bir tünelin geniş (/8–/15) rotasının içinden alınan seçiciler:
+    /// kurulur, uyarı olarak bildirilir. (ağ, uyarıdaki metin)
+    inside: Vec<(Net, String)>,
+    /// Kurulan ama özel ağ dışında kalan seçiciler (/2 ve daha dar).
+    public: Vec<String>,
+    /// Kurulan seçicilerin kapsadığı başka tünel ağ geçitleri: bunlara
+    /// istisna rotası gerekir (bkz. `Routes::place_foreign`).
+    cover: Vec<u32>,
+}
+
+/// Tüneller arası IPsec rota kilidi (bkz. `Routes::install`). "_" profil
+/// kimliklerinde geçemez; hiçbir profilin kilidiyle çakışmaz.
+const IPSEC_ROUTES_LOCK: &str = "_ipsec_routes.lock";
+
+/// Başka tünellerin rotaları ve ağ geçitleri (bkz. `foreign`).
+#[derive(Debug, Default, PartialEq)]
+struct Foreign {
+    /// Başka bir tünel arayüzündeki rotalar: (ağ, arayüz).
+    nets: Vec<(Net, String)>,
+    /// Başka tünellerin ağ geçidi adresleri.
+    peers: Vec<u32>,
+}
+
+/// Özel adres blokları (RFC 1918 ve paylaşımlı adres alanı, RFC 6598).
+const PRIVATE: [Net; 4] = [
+    (0x0A00_0000, 8),
+    (0xAC10_0000, 12),
+    (0xC0A8_0000, 16),
+    (0x6440_0000, 10),
+];
+
+/// Yabancı bir rotanın seçicileri engellemesi için en kısa öneki.
+const FOREIGN_MIN_PREFIX: u8 = 16;
+/// Bundan kısa önekli yabancı rotalar (tam tünel, 0/2 dörtlüsü) hiç
+/// sayılmaz; /8–/15 arası "geniş" rotalar yalnız uyarı içindir.
+const FOREIGN_WIDE_PREFIX: u8 = 8;
+
+/// Rota tablosunda başka bir tünelin arayüzündeki kapsamsız rotalar. Bu
+/// tünelin arayüzü, kapsamlı (I), türetilmiş (W) ve reddeden (R, B)
+/// satırlar sayılmaz. Öneki 16 ya da daha uzun olan rotalar seçicileri
+/// engeller; daha geniş bir yabancı rotanın (10/8) içindeki dar seçici
+/// kurulur, en uzun önek eşleşmesiyle o ağ bu tünele gider, uyarı olarak
+/// bildirilir. Engelleseydi önce bağlanan geniş bir ağ geçidi, sonra gelen
+/// her tünelin seçicilerini açılış sırasına göre elinden alırdı. /8'den
+/// geniş (tam tünel benzeri) rotalar hiç sayılmaz.
+fn foreign_nets(rows: &[TableRow], iface: &str) -> Vec<(Net, String)> {
+    let mut v: Vec<(Net, String)> = Vec::new();
+    for r in rows {
+        if r.iface == iface
+            || !is_tunnel_iface(&r.iface)
+            || r.dest.1 < FOREIGN_WIDE_PREFIX
+            || r.flags.contains(['I', 'W', 'R', 'B'])
+        {
+            continue;
+        }
+        if !v.iter().any(|(n, _)| *n == r.dest) {
+            v.push((r.dest, r.iface.clone()));
+        }
+    }
+    v
 }
 
 /// Uzak trafik seçicilerinden kurulacak rotalar. 0.0.0.0/0, charon gibi
@@ -1309,7 +1473,20 @@ struct Plan {
 /// (onun içinde kalan) seçiciler atlanır: ağ geçidi yerel ağı, yönlendiriciyi
 /// ya da link-local bloğu tünele çekemez. Bağlı ağdan geniş bir seçici
 /// (ör. tam tünel) kurulur; yerel ağın daha dar rotası yine önce gelir.
-fn route_plan(ts: &[String], peer: u32, local: &[Net]) -> Plan {
+///
+/// Başka tünellere karşı (`foreign`): başka bir tünelin dar (/16 ve daha
+/// uzun, bkz. `foreign_nets`) rotasının içinde kalan (ona eşit ya da daha
+/// dar) seçici o ağı ondan alırdı; başka bir tünelin ağ geçidinin kendisi
+/// (/32) olan seçici o tünelin paketlerini bu tünele çekerdi. İkisi de
+/// atlanır ve `blocked`a yazılır (uygulama uyarı gösterir). Geniş bir
+/// yabancı rotanın içindeki seçici kurulur, `inside`a yazılır. Başka bir
+/// tünelin ağ geçidini kapsayan daha geniş seçici (ör. tam tünel) kurulur;
+/// kapsanan ağ geçitleri `cover`a yazılır, onlara istisna rotası kurulur.
+/// `keep`teki ağlar (bu tünelin zaten kurduğu) engelleme denetimlerinden
+/// muaftır: sonradan açılan bir tünel onları silemez. Özel ağ dışındaki
+/// seçiciler (/1 yarıları hariç; onlar tam tünel) kurulur ama `public`e
+/// yazılır.
+fn route_plan(ts: &[String], peer: u32, local: &[Net], foreign: &Foreign, keep: &[Net]) -> Plan {
     let mut plan = Plan::default();
     for t in ts {
         let Some((a, p)) = parse_ts(t) else {
@@ -1335,14 +1512,64 @@ fn route_plan(ts: &[String], peer: u32, local: &[Net]) -> Plan {
             ));
             continue;
         }
-        if net_overlaps(a, p, peer, 32) {
-            plan.exclude_peer = true;
-        }
         let parts: &[Net] = if p == 0 {
             &[(0, 1), (0x8000_0000, 1)]
         } else {
             &[(a, p)]
         };
+        let kept = parts.iter().all(|n| keep.contains(n));
+        if !kept {
+            if let Some((n, ifc)) = foreign
+                .nets
+                .iter()
+                .find(|(n, _)| n.1 >= FOREIGN_MIN_PREFIX && within((a, p), *n))
+            {
+                plan.blocked.push(format!(
+                    "{} (başka bir tünelin {} rotası içinde, {ifc})",
+                    net_text((a, p)),
+                    net_text(*n)
+                ));
+                continue;
+            }
+            if let Some(g) = foreign
+                .peers
+                .iter()
+                .find(|g| **g != peer && (a, p) == (**g, 32))
+            {
+                plan.blocked.push(format!(
+                    "{} (başka bir tünelin ağ geçidi)",
+                    Ipv4Addr::from(*g)
+                ));
+                continue;
+            }
+            // En dar kapsayan geniş rota.
+            if let Some((n, ifc)) = foreign
+                .nets
+                .iter()
+                .filter(|(n, _)| n.1 < FOREIGN_MIN_PREFIX && within((a, p), *n))
+                .max_by_key(|(n, _)| n.1)
+            {
+                plan.inside.push((
+                    (a, p),
+                    format!(
+                        "{} (başka bir tünelin {} rotasının içinden alındı, {ifc})",
+                        net_text((a, p)),
+                        net_text(*n)
+                    ),
+                ));
+            }
+        }
+        for g in &foreign.peers {
+            if *g != peer && net_overlaps(a, p, *g, 32) && !plan.cover.contains(g) {
+                plan.cover.push(*g);
+            }
+        }
+        if p >= 2 && !PRIVATE.iter().any(|r| within((a, p), *r)) {
+            plan.public.push(net_text((a, p)));
+        }
+        if net_overlaps(a, p, peer, 32) {
+            plan.exclude_peer = true;
+        }
         for n in parts {
             if !plan.nets.contains(n) && plan.nets.len() < MAX_TUNNEL_ROUTES {
                 plan.nets.push(*n);
@@ -1498,6 +1725,109 @@ fn table_suspects(rows: &[TableRow], nets: &[Net], iface: &str) -> Vec<Net> {
         .collect()
 }
 
+fn netstat_rows() -> Vec<TableRow> {
+    let mut cmd = Command::new(NETSTAT);
+    crate::clean(&mut cmd)
+        .args(["-rn", "-f", "inet"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| parse_netstat(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn ipv4_of(s: &str) -> Option<u32> {
+    let ip = s.parse::<Ipv4Addr>().ok()?;
+    (ip.octets()[0] != 0 && !ip.is_loopback()).then(|| u32::from(ip))
+}
+
+/// `list-sa` olayı: `except` dışındaki IKE SA'ların karşı adresi.
+fn sa_peers(m: &Msg, except: &str, out: &mut Vec<u32>) {
+    for (name, sa) in &m.0 {
+        let V::M(sa) = sa else { continue };
+        if name == except {
+            continue;
+        }
+        if let Some(ip) = sa.str("remote-host").as_deref().and_then(ipv4_of) {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+}
+
+/// `list-conn` olayı: `except` dışındaki yüklü bağlantıların ağ geçidi
+/// adresleri (bağlanmakta olanlar da, SA'ları henüz kurulmamış olsa bile).
+fn conn_peers(m: &Msg, except: &str, out: &mut Vec<u32>) {
+    for (name, c) in &m.0 {
+        let V::M(c) = c else { continue };
+        if name == except {
+            continue;
+        }
+        for ip in c.strs("remote_addrs").iter().filter_map(|a| ipv4_of(a)) {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+}
+
+/// charon'daki öbür IPsec bağlantılarının ağ geçitleri. Salt okuma: kısa
+/// zaman aşımıyla (VICI_QUICK) sorulur, takılan bir charon bekçi turunu
+/// bekletmez. Sorulamadıysa None (liste eksik olabilir).
+fn ipsec_peers(except: &str) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut v = Vici::open_quick().ok()?;
+    v.register("list-sa").ok()?;
+    v.register("list-conn").ok()?;
+    v.call(
+        "list-sas",
+        Msg::default().kv("noblock", "yes"),
+        &mut |name, m| {
+            if name == "list-sa" {
+                sa_peers(m, except, &mut out);
+            }
+        },
+    )
+    .ok()?;
+    v.call("list-conns", Msg::default(), &mut |name, m| {
+        if name == "list-conn" {
+            conn_peers(m, except, &mut out);
+        }
+    })
+    .ok()?;
+    Some(out)
+}
+
+/// Başka tünellerin rotaları (tablodan) ve ağ geçitleri: charon'daki öbür
+/// bağlantılar, canlı motor süreçleri ve WireGuard uç noktaları. Bu
+/// tünelin ağ geçidi listeye girmez.
+fn foreign(id: &str, iface: &str, peer: u32, rows: &[TableRow]) -> Foreign {
+    Foreign {
+        nets: foreign_nets(rows, iface),
+        peers: other_peers(id, peer).0,
+    }
+}
+
+/// Başka tünellerin ağ geçitleri (bkz. `foreign`) ve listenin tam olup
+/// olmadığı: charon'a sorulamadıysa liste eksiktir, çağıran listede
+/// olmayanı "artık yok" saymamalı.
+fn other_peers(id: &str, peer: u32) -> (Vec<u32>, bool) {
+    let ipsec = ipsec_peers(id);
+    let complete = ipsec.is_some();
+    let mut peers = ipsec.unwrap_or_default();
+    for ip in crate::peers::engine_peers(id)
+        .into_iter()
+        .chain(crate::peers::wg_peers())
+    {
+        if !peers.contains(&ip) {
+            peers.push(ip);
+        }
+    }
+    peers.retain(|p| *p != peer);
+    (peers, complete)
+}
+
 fn run_route(args: &[String]) -> String {
     let mut cmd = Command::new(ROUTE);
     crate::clean(&mut cmd)
@@ -1628,39 +1958,89 @@ fn ensure_net(net: Net, iface: &str, own: &[String], vip: u32, addrs: &[IfAddr])
     }
 }
 
-// ---------- ağ geçidine istisna rotası ----------
+// ---------- ağ geçitlerine istisna rotası ----------
 //
-// Kurulan `-host <ağ geçidi> <yönlendirici>` rotası root'a ait 0600 bir
-// dosyaya (`<id>.excl`) yazılır: yardımcı öldürülse de (SIGKILL) bir sonraki
-// IPsec işlemi sahibi yaşamayan rotayı temizler. Aynı ağ geçidini canlı
-// başka bir bekçi de kullanıyorsa rota silinmez.
+// Kurulan `-host <ağ geçidi> <yönlendirici>` rotaları root'a ait 0600 bir
+// dosyaya (`<id>.excl`) yazılır: satır başına "ağ geçidi yönlendirici".
+// İlk satır genelde bu tünelin kendi ağ geçidi, ardından seçicilerin
+// kapsadığı başka tünel ağ geçitleri gelir (0.8.1 ve öncesi yalnız tek
+// satır yazardı; aynı biçimdir). Yardımcı öldürülse de (SIGKILL) bir
+// sonraki IPsec işlemi sahibi yaşamayan rotaları temizler. Aynı adresi
+// canlı başka bir bekçinin kaydı da tutuyorsa rota silinmez.
+
+/// Bir kayıtta en çok bu kadar satır okunur ve yazılır.
+const MAX_EXCL: usize = 32;
+/// Bir kaydın en çok bu kadar baytı okunur ve yazılır.
+const MAX_EXCL_BYTES: usize = 4096;
+/// Başka tünel ağ geçitlerinden en çok bu kadarına istisna kurulur: bir
+/// satır bu tünelin kendi ağ geçidine kalır. Fazlası uyarıya gider.
+const MAX_FOREIGN: usize = MAX_EXCL - 1;
+const _: () = assert!(MAX_EXCL * 32 <= MAX_EXCL_BYTES);
+
+/// (ağ geçidi, yönlendirici)
+type ExclRoute = (u32, u32);
 
 fn excl_path(id: &str) -> String {
     format!("{}/{id}.excl", dir())
 }
 
-fn parse_excl(s: &str) -> Option<(u32, u32)> {
-    let mut it = s.split_whitespace();
-    let peer = it.next()?.parse::<Ipv4Addr>().ok()?;
-    let gw = it.next()?.parse::<Ipv4Addr>().ok()?;
-    it.next()
-        .is_none()
-        .then(|| (u32::from(peer), u32::from(gw)))
+/// Kayıt metni: bozuk satırlar atlanır, yinelenenler bir kez sayılır.
+fn parse_excl(s: &str) -> Vec<ExclRoute> {
+    let mut v = Vec::new();
+    for l in s.lines().take(MAX_EXCL) {
+        let mut it = l.split_whitespace();
+        let (Some(p), Some(g), None) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(p), Ok(g)) = (p.parse::<Ipv4Addr>(), g.parse::<Ipv4Addr>()) else {
+            continue;
+        };
+        let e = (u32::from(p), u32::from(g));
+        if !v.contains(&e) {
+            v.push(e);
+        }
+    }
+    v
 }
 
-fn write_excl(id: &str, peer: u32, gw: u32) {
+/// Kayıt metni; okuma sınırlarıyla (MAX_EXCL satır, MAX_EXCL_BYTES) aynı
+/// sınırda kesilir: okunmayacak satır yazılmaz.
+fn excl_text(list: &[ExclRoute]) -> String {
+    let mut text = String::new();
+    for (p, g) in list.iter().take(MAX_EXCL) {
+        let line = format!("{} {}\n", Ipv4Addr::from(*p), Ipv4Addr::from(*g));
+        if text.len() + line.len() > MAX_EXCL_BYTES {
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
+}
+
+/// Kaydı yazar (boş listede siler). Önce geçici dosyaya, sonra yerine:
+/// paylaşımı denetleyen başka bir bekçi kaydı yarım ya da yok görmesin.
+fn write_excl(id: &str, list: &[ExclRoute]) {
     let p = excl_path(id);
-    let _ = fs::remove_file(&p);
-    let _ = OpenOptions::new()
+    if list.is_empty() {
+        let _ = fs::remove_file(&p);
+        return;
+    }
+    let tmp = format!("{p}.tmp");
+    let _ = fs::remove_file(&tmp);
+    let written = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&p)
-        .and_then(|mut f| writeln!(f, "{} {}", Ipv4Addr::from(peer), Ipv4Addr::from(gw)));
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(excl_text(list).as_bytes()));
+    if written.is_ok() && fs::rename(&tmp, &p).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
 }
 
-/// Kayıtlı istisna rotaları: (profil, ağ geçidi, yönlendirici).
-fn excl_records() -> Vec<(String, u32, u32)> {
+/// Kayıtlı istisna rotaları: (profil, rotalar).
+fn excl_records() -> Vec<(String, Vec<ExclRoute>)> {
     let Ok(rd) = fs::read_dir(dir()) else {
         return Vec::new();
     };
@@ -1671,10 +2051,27 @@ fn excl_records() -> Vec<(String, u32, u32)> {
             if !crate::valid_id(&id) {
                 return None;
             }
-            let (peer, gw) = parse_excl(&fs::read_to_string(e.path()).ok()?)?;
-            Some((id, peer, gw))
+            let mut text = String::new();
+            File::open(e.path())
+                .ok()?
+                .take(MAX_EXCL_BYTES as u64)
+                .read_to_string(&mut text)
+                .ok()?;
+            Some((id, parse_excl(&text)))
         })
         .collect()
+}
+
+/// `peer` adresini `id` dışında, bekçisi yaşayan bir kayıt tutuyor mu?
+fn excl_shared(
+    records: &[(String, Vec<ExclRoute>)],
+    id: &str,
+    peer: u32,
+    busy: impl Fn(&str) -> bool,
+) -> bool {
+    records
+        .iter()
+        .any(|(o, l)| o != id && l.iter().any(|(p, _)| *p == peer) && busy(o))
 }
 
 /// Ağ geçidinin rotası `gw` üzerinden kurulmuş kalıcı bir ana makine rotası mı?
@@ -1684,33 +2081,96 @@ fn is_excl_route(peer: u32, gw: u32) -> bool {
     classify(&g, host, g.iface.as_deref().unwrap_or("")) == NetRoute::Ok && g.gateway == Some(gw)
 }
 
-/// İstisna rotasını siler; aynı ağ geçidini kullanan canlı başka bir bekçi
-/// varsa dokunmaz. Kaydı her durumda siler.
-fn drop_excl(id: &str, peer: u32, gw: u32) {
-    let shared = excl_records()
-        .iter()
-        .any(|(o, p, _)| o != id && *p == peer && id_busy(o));
-    if !shared && is_excl_route(peer, gw) {
-        route_del((peer, 32));
-    }
-    let _ = fs::remove_file(excl_path(id));
+/// `route -n delete -host <ağ geçidi> <yönlendirici>`: yalnız o
+/// yönlendirici üzerinden kurulmuş ana makine rotası hedeflenir.
+fn excl_del_args((peer, gw): ExclRoute) -> Vec<String> {
+    vec![
+        "-n".into(),
+        "delete".into(),
+        "-host".into(),
+        Ipv4Addr::from(peer).to_string(),
+        Ipv4Addr::from(gw).to_string(),
+    ]
 }
 
+/// İstisna rotasını siler; aynı adresi canlı başka bir bekçinin kaydı da
+/// tutuyorsa dokunmaz. Kayda dokunmaz (çağıran yeniden yazar). Çağıran
+/// tüneller arası rota kilidini (IPSEC_ROUTES_LOCK) tutmalı: paylaşım
+/// denetimiyle silme arasında başka bir bekçi aynı rotayı sahiplenmesin.
+fn release_excl_locked(id: &str, e: ExclRoute) {
+    if !excl_shared(&excl_records(), id, e.0, id_busy) && is_excl_route(e.0, e.1) {
+        run_route(&excl_del_args(e));
+    }
+}
+
+/// İstisna silmelerinde rota kilidi için bekleme: bekçi turu kısa bekler,
+/// alamazsa silmeyi sonraki tura bırakır.
+const EXCL_LOCK_TURN: Duration = Duration::from_secs(1);
+/// Kapanışta ve sahipsiz kayıtların temizliğinde bekleme.
+const EXCL_LOCK_CLOSE: Duration = Duration::from_secs(5);
+
 /// Sahibi yaşamayan (yardımcısı öldürülmüş) istisna rotalarını temizler.
+/// Rota kilidi alınamazsa dokunmaz; kayıtlar sonraki IPsec işlemine kalır.
 fn reap_excl(except: &str) {
-    for (id, peer, gw) in excl_records() {
-        if id != except && !id_busy(&id) {
-            drop_excl(&id, peer, gw);
+    let orphans: Vec<(String, Vec<ExclRoute>)> = excl_records()
+        .into_iter()
+        .filter(|(id, _)| id != except && !id_busy(id))
+        .collect();
+    if orphans.is_empty() {
+        return;
+    }
+    let Some(_guard) = crate::flock_named(IPSEC_ROUTES_LOCK, EXCL_LOCK_CLOSE) else {
+        return;
+    };
+    for (id, list) in orphans {
+        // Kilit beklenirken sahibi dönmüş olabilir.
+        if id_busy(&id) {
+            continue;
+        }
+        for e in list {
+            release_excl_locked(&id, e);
+        }
+        let _ = fs::remove_file(excl_path(&id));
+    }
+}
+
+/// `status` temizliği: yarıda kalmış kayıt yazımlarının (`<id>.excl.tmp`)
+/// kimliği.
+fn excl_tmp_id(name: &str) -> Option<&str> {
+    name.strip_suffix(".excl.tmp")
+        .filter(|id| crate::valid_id(id))
+}
+
+/// Sahibi (bekçisi) yaşamayan `.excl.tmp` artıklarını siler.
+pub fn reap_excl_tmp() {
+    let Ok(rd) = fs::read_dir(dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if excl_tmp_id(&name).is_some_and(|id| !id_busy(id)) {
+            let _ = fs::remove_file(e.path());
         }
     }
 }
 
-/// Sistemin varsayılan rotasının yönlendiricisi (tünelin arayüzünde değilse).
-fn default_gw(iface: &str) -> Option<u32> {
-    let g = parse_route_get(&run_route(&["-n".into(), "get".into(), "default".into()]));
-    (g.iface.as_deref() != Some(iface) && g.flag("GATEWAY"))
+/// `route get default` sonucundan istisna yönlendiricisi: varsayılan rota
+/// fiziksel bir arayüzde bir yönlendirici üzerinden olmalı. Bu tünelin ya
+/// da başka bir tünelin arayüzündeki varsayılan rota (tam tünel) sayılmaz:
+/// istisna o tünele girerdi.
+fn default_gw_of(g: &RouteGet, iface: &str) -> Option<u32> {
+    let ifc = g.iface.as_deref()?;
+    (ifc != iface && !is_tunnel_iface(ifc) && g.flag("GATEWAY"))
         .then_some(g.gateway)
         .flatten()
+}
+
+/// Sistemin varsayılan rotasının yönlendiricisi (bkz. `default_gw_of`).
+fn default_gw(iface: &str) -> Option<u32> {
+    default_gw_of(
+        &parse_route_get(&run_route(&["-n".into(), "get".into(), "default".into()])),
+        iface,
+    )
 }
 
 /// `-host peer gw` kurar ve doğrular.
@@ -1725,6 +2185,81 @@ fn add_excl_via(peer: u32, gw: u32) -> bool {
     is_excl_route(peer, gw)
 }
 
+/// `place_excl` sonucu.
+#[derive(Debug, PartialEq)]
+enum Excl {
+    /// Kuruldu (ya da canlı başka bir bekçiyle paylaşılan rotamız var):
+    /// kayda yazılır.
+    Ours(u32),
+    /// Adrese zaten başkasının kalıcı ana makine rotası var (ör. motorun
+    /// kendi ağ geçidine kurduğu): dokunulmaz, sahiplenilmez.
+    Theirs,
+    Failed,
+}
+
+/// `peer`e istisna rotası. Zaten kalıcı bir ana makine rotası varsa ona
+/// dokunmaz: canlı başka bir bekçinin kaydındaysa paylaşılır, değilse
+/// başkasınındır. Yoksa `gw()`nin verdiği yönlendirici üzerinden kurar.
+fn place_excl(id: &str, peer: u32, gw: impl FnOnce() -> Option<u32>) -> Excl {
+    let host = (peer, 32);
+    let g = route_get(host);
+    let existing = classify(&g, host, g.iface.as_deref().unwrap_or("")) == NetRoute::Ok
+        && !g.flag("WASCLONED")
+        && !g.flag("IFSCOPE");
+    if existing {
+        let records = excl_records();
+        return match g.gateway {
+            Some(w)
+                if records
+                    .iter()
+                    .any(|(o, l)| *o != id && l.contains(&(peer, w)) && id_busy(o)) =>
+            {
+                Excl::Ours(w)
+            }
+            _ => Excl::Theirs,
+        };
+    }
+    match gw() {
+        Some(w) if add_excl_via(peer, w) => Excl::Ours(w),
+        _ => Excl::Failed,
+    }
+}
+
+/// `route get <adres>` sonucunun eşleştiği rotanın öneki. Türetilmiş
+/// (WASCLONED) kaydın üst rotası bilinmediği için 0 sayılır.
+fn matched_prefix(g: &RouteGet) -> u8 {
+    if g.flag("WASCLONED") {
+        0
+    } else if g.flag("HOST") {
+        32
+    } else {
+        g.mask.map(|m| m.count_ones() as u8).unwrap_or(0)
+    }
+}
+
+/// Başka bir tünelin ağ geçidine (`route get` sonucu `to`) istisna rotası
+/// gerekiyor mu, gerekiyorsa hangi yönlendirici üzerinden? `cap`: bu
+/// tünelin adresi kapsayan en dar rotasının öneki.
+/// - None: gerekmez; adresin şimdiki rotası bizimkinden dar (ana makine
+///   rotası, yerel ağ, başka bir tünelin dar rotası), en uzun önek
+///   eşleşmesiyle bizim tünele girmez.
+/// - Some(Some(gw)): şimdiki yol fiziksel bir arayüzde bir yönlendirici
+///   üzerinden; aynı yol korunur.
+/// - Some(None): sistemin varsayılan yönlendiricisi üzerinden.
+fn foreign_excl_via(to: &RouteGet, iface: &str, cap: u8) -> Option<Option<u32>> {
+    if to.iface.as_deref() == Some(iface) {
+        return Some(None);
+    }
+    if matched_prefix(to) > cap {
+        return None;
+    }
+    let physical = to.iface.as_deref().is_some_and(|i| !is_tunnel_iface(i));
+    if physical && to.flag("GATEWAY") && !to.flag("REJECT") && !to.flag("BLACKHOLE") {
+        return Some(to.gateway);
+    }
+    Some(None)
+}
+
 /// Bir tünelin yardımcı tarafından kurulan rotaları.
 struct Routes {
     id: String,
@@ -1737,9 +2272,209 @@ struct Routes {
     /// Ağ geçidine kurulan ana makine rotasının yönlendiricisi (bizimse).
     exclude: Option<u32>,
     exclude_needed: bool,
+    /// Seçicilerin kapsadığı başka tünel ağ geçitleri (istisna gerekir).
+    /// En çok MAX_FOREIGN adres; fazlası `foreign_over`a.
+    foreign_peers: Vec<u32>,
+    /// Onlara kurulan (ya da paylaşılan) istisna rotaları.
+    foreign_excl: Vec<ExclRoute>,
+    /// İstisnası kurulamayan başka tünel ağ geçitleri (uyarı).
+    excl_failed: Vec<u32>,
+    /// Sınır (MAX_FOREIGN) yüzünden istisna kurulmayan ağ geçitleri (uyarı).
+    foreign_over: Vec<u32>,
+    /// Son yabancı görüntüsünde görünmeyen ağ geçitleri: bir sonrakinde de
+    /// görünmezlerse istisnaları bırakılır (bkz. `reconcile_foreign`).
+    foreign_missing: Vec<u32>,
+    /// Ağ geçidi listesinin en son ne zaman yenilendiği (bkz. `check_foreign`).
+    peers_seen: Option<Instant>,
+    /// Bırakılan ama henüz silinmemiş istisnalar: silme rota kilidi altında
+    /// yapılır (bkz. `flush_excl`); kilit alınamazsa sonraki tura kalır.
+    /// Silinene dek kayıtta durur.
+    pending: Vec<ExclRoute>,
+    /// `install` tüneller arası rota kilidini tutuyor.
+    in_install: bool,
+    /// Bu turda alınan rota kilidi (tur sonunda bırakılır).
+    lock: Option<File>,
     conflicts: Vec<String>,
     skipped: Vec<String>,
+    blocked: Vec<String>,
+    inside: Vec<(Net, String)>,
+    public: Vec<String>,
+    /// Uygulamaya son bildirilen uyarı metni.
+    warning: Option<String>,
+    /// Son yabancı görüntüsü: hangi yeni aday ağlar için, ne zaman alındı.
+    /// Bir seçici başka bir tünel yüzünden kalıcı atlanıyorsa her turda
+    /// öbür tüneller yeniden sorulmasın (bkz. `refresh`).
+    foreign_cache: Option<(Vec<Net>, Instant, Foreign)>,
     fails: u32,
+}
+
+/// Aynı aday ağlar için yabancı görüntüsü bu süre boyunca yeniden alınmaz.
+const FOREIGN_TTL: Duration = Duration::from_secs(60);
+/// Uyarıda her listeden en çok bu kadar öğe sayılır; kalanı sayıyla
+/// belirtilir.
+const WARN_LIST_MAX: usize = 6;
+/// Uyarı satırının en uzun hâli (karakter).
+const WARN_MAX_CHARS: usize = 1500;
+
+/// Yeni ağ geçidi görüntüsüyle yabancı listesinin güncellenmesi.
+#[derive(Debug, Default, PartialEq)]
+struct ForeignUpdate {
+    peers: Vec<u32>,
+    over: Vec<u32>,
+    missing: Vec<u32>,
+}
+
+/// `peers`: eldeki liste, `missing`: önceki görüntüde de görünmeyenler,
+/// `covered`: yeni görüntüde kurulu ağların kapsadığı başka tünel ağ
+/// geçitleri. Yeni görüntüde olmayan bir adres hemen düşürülmez (`lsof` ya
+/// da WireGuard yoklaması bir turda eksik kalmış olabilir): art arda iki
+/// görüntüde yoksa düşer. Liste MAX_FOREIGN ile sınırlı; önce eldekiler
+/// (istisnaları kurulu olabilir), sonra yeniler; fazlası `over`.
+fn reconcile_foreign(peers: &[u32], missing: &[u32], covered: &[u32]) -> ForeignUpdate {
+    let mut u = ForeignUpdate::default();
+    for g in peers {
+        if covered.contains(g) {
+            u.peers.push(*g);
+        } else if !missing.contains(g) {
+            u.peers.push(*g);
+            u.missing.push(*g);
+        }
+    }
+    for g in covered {
+        if !u.peers.contains(g) {
+            u.peers.push(*g);
+        }
+    }
+    if u.peers.len() > MAX_FOREIGN {
+        u.over = u.peers.split_off(MAX_FOREIGN);
+        u.missing.retain(|g| !u.over.contains(g));
+    }
+    u
+}
+
+/// Kurulu ağların kapsadığı ağ geçitleri.
+fn covered_peers(nets: &[Net], peers: &[u32], own: u32) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    for g in peers {
+        if *g != own && nets.iter().any(|n| net_overlaps(n.0, n.1, *g, 32)) && !v.contains(g) {
+            v.push(*g);
+        }
+    }
+    v
+}
+
+/// Yabancı görüntüsü aynı aday ağlar için alınmış ve FOREIGN_TTL'den yeni mi?
+fn cache_valid(cache: Option<&(Vec<Net>, Instant, Foreign)>, fresh: &[Net], now: Instant) -> bool {
+    cache.is_some_and(|(c, at, _)| c == fresh && now.saturating_duration_since(*at) < FOREIGN_TTL)
+}
+
+fn warn_list(list: &[String], noun: &str) -> String {
+    let mut text = list
+        .iter()
+        .take(WARN_LIST_MAX)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if list.len() > WARN_LIST_MAX {
+        text.push_str(&format!(" ve {} {noun} daha", list.len() - WARN_LIST_MAX));
+    }
+    text
+}
+
+/// Uygulamaya gidecek tek, birleşik uyarı metni (tek satır, sınırlı
+/// uzunlukta). Liste yoksa None (uyarı kalkar).
+fn warning_text(
+    blocked: &[String],
+    inside: &[String],
+    public: &[String],
+    failed: &[String],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if !blocked.is_empty() {
+        parts.push(format!(
+            "Başka bir tünelle çakıştığı için bu tünele alınmayan ağlar: {}; \
+             bu ağlara giden trafik bu tünelden geçmez.",
+            warn_list(blocked, "ağ")
+        ));
+    }
+    if !inside.is_empty() {
+        parts.push(format!(
+            "Başka bir tünelin geniş rotasının içinden bu tünele alınan ağlar: {}.",
+            warn_list(inside, "ağ")
+        ));
+    }
+    if !public.is_empty() {
+        parts.push(format!(
+            "Özel ağ dışında olup bu tünele alınan ağlar: {}.",
+            warn_list(public, "ağ")
+        ));
+    }
+    if !failed.is_empty() {
+        parts.push(format!(
+            "Başka tünellerin ağ geçitlerine istisna rotası kurulamadı: {}; \
+             o tünellerin trafiği bu tünele girebilir.",
+            warn_list(failed, "adres")
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let text: String = parts
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().count() <= WARN_MAX_CHARS {
+        return Some(text);
+    }
+    let mut cut: String = text.chars().take(WARN_MAX_CHARS - 1).collect();
+    cut.push('…');
+    Some(cut)
+}
+
+/// Uyarı satırı: değiştiyse `MULTIGATE-WARN: …`, kalktıysa
+/// `MULTIGATE-WARN-CLEAR`; aynıysa None.
+fn warning_line(last: Option<&str>, now: Option<&str>) -> Option<String> {
+    if last == now {
+        return None;
+    }
+    Some(match now {
+        Some(t) => format!("MULTIGATE-WARN: {t}"),
+        None => "MULTIGATE-WARN-CLEAR".to_string(),
+    })
+}
+
+#[cfg(test)]
+impl Routes {
+    fn blank() -> Routes {
+        Routes {
+            id: "ofis".into(),
+            vip: 0,
+            iface: "utun4".into(),
+            own: Vec::new(),
+            peer: 0,
+            nets: Vec::new(),
+            exclude: None,
+            exclude_needed: false,
+            foreign_peers: Vec::new(),
+            foreign_excl: Vec::new(),
+            excl_failed: Vec::new(),
+            foreign_over: Vec::new(),
+            foreign_missing: Vec::new(),
+            peers_seen: None,
+            pending: Vec::new(),
+            in_install: false,
+            lock: None,
+            conflicts: Vec::new(),
+            skipped: Vec::new(),
+            blocked: Vec::new(),
+            inside: Vec::new(),
+            public: Vec::new(),
+            warning: None,
+            foreign_cache: None,
+            fails: 0,
+        }
+    }
 }
 
 impl Routes {
@@ -1758,8 +2493,18 @@ impl Routes {
         if !valid_utun(iface) {
             return Err(format!("beklenmeyen tünel arayüzü: {iface}"));
         }
+        // Yabancı görüntüsünden rotalar kurulana dek tüneller arası kilit:
+        // aynı anda kurulan iki IPsec tüneli birbirinin rotalarını görmeden
+        // aynı ağı ya da birbirinin ağ geçidini almasın. Fortinet'in rota
+        // kilidinden (`_routes.lock`) ayrıdır: o, tünel açılana dek (90 sn'ye
+        // kadar) tutulur; IPsec kurulumu onu beklemesin.
+        let _guard = crate::flock_named(IPSEC_ROUTES_LOCK, Duration::from_secs(20));
+        if _guard.is_none() {
+            say!("MULTIGATE-INFO: IPsec rota kilidi alınamadı, rotalar kilitsiz kuruluyor");
+        }
         let (_, addrs) = ifconfig();
-        let plan = route_plan(ts, peer, &connected(&addrs));
+        let others = foreign(id, iface, peer, &netstat_rows());
+        let plan = route_plan(ts, peer, &connected(&addrs), &others, &[]);
         let mut r = Routes {
             id: id.to_string(),
             vip,
@@ -1769,18 +2514,40 @@ impl Routes {
             nets: Vec::new(),
             exclude: None,
             exclude_needed: false,
+            foreign_peers: Vec::new(),
+            foreign_excl: Vec::new(),
+            excl_failed: Vec::new(),
+            foreign_over: Vec::new(),
+            foreign_missing: Vec::new(),
+            peers_seen: Some(Instant::now()),
+            pending: Vec::new(),
+            in_install: _guard.is_some(),
+            lock: None,
             conflicts: Vec::new(),
             skipped: Vec::new(),
+            blocked: Vec::new(),
+            inside: Vec::new(),
+            public: Vec::new(),
+            warning: None,
+            foreign_cache: None,
             fails: 0,
         };
         r.note_skipped(plan.skipped);
+        r.blocked = plan.blocked;
+        r.inside = plan.inside;
+        r.public = plan.public;
         if plan.nets.is_empty() {
+            r.note_warning();
             return Err("ağ geçidi rota kurulabilecek bir ağ bildirmedi".into());
         }
         r.nets = plan.nets;
         r.exclude_needed = plan.exclude_peer;
-        // Önce ağ geçidinin rotası: tünel rotaları kurulunca `route get`
-        // ağ geçidi için de tüneli gösterirdi.
+        for g in plan.cover {
+            r.add_foreign(g);
+        }
+        // Önce ağ geçitlerinin rotaları: tünel rotaları kurulunca `route
+        // get` ağ geçidi için de tüneli gösterirdi (ve başka tünellerin
+        // paketleri bir an bu tünele girerdi).
         if r.exclude_needed {
             let g = route_to(peer);
             // Doğrudan bağlıysa (yönlendirici yok) gerekmez.
@@ -1790,9 +2557,11 @@ impl Routes {
                 }
             }
         }
+        r.place_foreign();
         let mut conflicts = Vec::new();
         for n in r.nets.clone() {
             if stop() {
+                r.in_install = false;
                 return Ok(r);
             }
             match ensure_net(n, iface, &r.own, vip, &addrs) {
@@ -1812,7 +2581,10 @@ impl Routes {
             r.remove();
             return Err(e);
         }
+        r.check_foreign(&addrs);
         r.note_conflicts(conflicts);
+        r.note_warning();
+        r.in_install = false;
         Ok(r)
     }
 
@@ -1840,30 +2612,220 @@ impl Routes {
         }
     }
 
+    /// Engellenen, başka bir tünelin geniş rotası içinden alınan, özel ağ
+    /// dışındaki seçiciler ve kurulamayan istisnalar tek bir uyarıda
+    /// uygulamaya gider (uygulamada tek uyarı yuvası var). Metin
+    /// değişince `MULTIGATE-WARN:`, hepsi boşalınca `MULTIGATE-WARN-CLEAR`.
+    fn note_warning(&mut self) {
+        let inside: Vec<String> = self.inside.iter().map(|(_, t)| t.clone()).collect();
+        let failed: Vec<String> = self
+            .excl_failed
+            .iter()
+            .chain(&self.foreign_over)
+            .map(|g| Ipv4Addr::from(*g).to_string())
+            .collect();
+        let now = warning_text(&self.blocked, &inside, &self.public, &failed);
+        if let Some(line) = warning_line(self.warning.as_deref(), now.as_deref()) {
+            say!("{line}");
+            self.warning = now;
+        }
+    }
+
+    /// Kaydı eldeki istisnalarla yeniden yazar.
+    /// Bırakılıp henüz silinmemiş istisnalar da yazılır (sonda): yardımcı
+    /// bu arada öldürülse de temizlik onları bilir.
+    fn save_excl(&self) {
+        let mut list: Vec<ExclRoute> = self.exclude.map(|w| (self.peer, w)).into_iter().collect();
+        for e in self.foreign_excl.iter().chain(&self.pending) {
+            if !list.contains(e) {
+                list.push(*e);
+            }
+        }
+        write_excl(&self.id, &list);
+    }
+
+    /// Başka bir tünelin ağ geçidini listeye ekler (MAX_FOREIGN sınırıyla;
+    /// fazlası `foreign_over`a, uyarıya).
+    fn add_foreign(&mut self, g: u32) {
+        self.foreign_missing.retain(|m| *m != g);
+        if self.foreign_peers.contains(&g) || self.foreign_over.contains(&g) {
+            return;
+        }
+        if self.foreign_peers.len() < MAX_FOREIGN {
+            self.foreign_peers.push(g);
+        } else {
+            self.foreign_over.push(g);
+        }
+    }
+
+    /// İstisnayı bırakılacaklara ekler; silme `flush_excl`te.
+    fn release(&mut self, e: ExclRoute) {
+        if !self.pending.contains(&e) {
+            self.pending.push(e);
+        }
+    }
+
+    /// Tüneller arası rota kilidi tutuluyor mu? Tutulmuyorsa en çok `wait`
+    /// bekleyip alır; tur sonunda (`end_turn`) bırakılır.
+    fn hold_lock(&mut self, wait: Duration) -> bool {
+        if self.in_install || self.lock.is_some() {
+            return true;
+        }
+        self.lock = crate::flock_named(IPSEC_ROUTES_LOCK, wait);
+        self.lock.is_some()
+    }
+
+    fn end_turn(&mut self) {
+        self.lock = None;
+    }
+
+    /// Bırakılan istisnaları rota kilidi altında siler (paylaşım denetimi
+    /// dahil). Kilit alınamazsa silmez, sonraki tura bırakır; `force`
+    /// (kapanış) yine de siler. Yeniden sahiplenilmiş olan silinmez.
+    fn flush_excl(&mut self, wait: Duration, force: bool) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if !self.hold_lock(wait) && !force {
+            return;
+        }
+        for e in std::mem::take(&mut self.pending) {
+            let active =
+                self.exclude.map(|w| (self.peer, w)) == Some(e) || self.foreign_excl.contains(&e);
+            if !active {
+                release_excl_locked(&self.id, e);
+            }
+        }
+        self.save_excl();
+    }
+
     /// Ağ geçidine `gw` üzerinden istisna rotası kurar; kaydeder. Zaten
     /// kalıcı bir ana makine rotası varsa (başkasının) ona dokunmaz.
     fn set_excl(&mut self, gw: u32) {
-        let host = (self.peer, 32);
-        let g = route_get(host);
-        let existing = classify(&g, host, g.iface.as_deref().unwrap_or("")) == NetRoute::Ok
-            && !g.flag("WASCLONED")
-            && !g.flag("IFSCOPE");
-        if existing {
-            // Canlı başka bir bekçinin kurduğu rotaysa paylaşılır (silerken
-            // paylaşım denetlenir); değilse kullanıcınındır, sahiplenilmez.
-            let shared = excl_records()
-                .iter()
-                .any(|(o, p, w)| *o != self.id && *p == self.peer && *w == gw && id_busy(o));
-            if shared && g.gateway == Some(gw) {
-                self.exclude = Some(gw);
-                write_excl(&self.id, self.peer, gw);
+        if let Excl::Ours(w) = place_excl(&self.id, self.peer, || Some(gw)) {
+            self.exclude = Some(w);
+            self.save_excl();
+        }
+    }
+
+    fn drop_own_excl(&mut self) {
+        if let Some(gw) = self.exclude.take() {
+            self.release((self.peer, gw));
+            self.save_excl();
+            self.flush_excl(EXCL_LOCK_TURN, false);
+        }
+    }
+
+    /// Seçicilerin kapsadığı başka tünel ağ geçitlerine, henüz yoksa,
+    /// istisna rotası kurar. Adresin şimdiki rotası bizimkinden darsa
+    /// (motorun kendi ağ geçidine kurduğu ana makine rotası gibi) gerekmez;
+    /// başkasının rotasına dokunulmaz. Kurulamayanlar uyarıya gider.
+    fn place_foreign(&mut self) {
+        let mut failed = Vec::new();
+        let mut changed = false;
+        for g in self.foreign_peers.clone() {
+            if self.foreign_excl.iter().any(|(p, _)| *p == g) {
+                continue;
             }
+            // Eski istisnası silinmeyi bekliyor (rota kilidi alınamadı):
+            // yenisi o silindikten sonra kurulur.
+            if self.pending.iter().any(|(p, _)| *p == g) {
+                continue;
+            }
+            let Some(cap) = self
+                .nets
+                .iter()
+                .filter(|n| net_overlaps(n.0, n.1, g, 32))
+                .map(|n| n.1)
+                .max()
+            else {
+                continue;
+            };
+            let Some(hint) = foreign_excl_via(&route_to(g), &self.iface, cap) else {
+                continue;
+            };
+            let iface = self.iface.clone();
+            match place_excl(&self.id, g, || hint.or_else(|| default_gw(&iface))) {
+                Excl::Ours(w) => {
+                    self.foreign_excl.push((g, w));
+                    changed = true;
+                }
+                Excl::Theirs => {}
+                Excl::Failed => failed.push(g),
+            }
+        }
+        if changed {
+            self.save_excl();
+        }
+        if failed != self.excl_failed {
+            for g in &failed {
+                say!(
+                    "MULTIGATE-INFO: başka bir tünelin ağ geçidine ({}) istisna rotası kurulamadı",
+                    Ipv4Addr::from(*g)
+                );
+            }
+            self.excl_failed = failed;
+        }
+    }
+
+    /// Bekçi turu: başka tünellerin istisnaları. Yönlendiricisi artık bağlı
+    /// bir ağda olmayan (ağ değişmiş) ya da kaybolmuş (adres tünele
+    /// giriyor) istisna bırakılır; eksikler `place_foreign` ile yeniden
+    /// kurulur.
+    ///
+    /// Ağ geçidi listesi FOREIGN_TTL'de bir yeniden alınır: artık başka bir
+    /// tünelin ağ geçidi olmayan (ya da kurulu ağların kapsamadığı) adresin
+    /// istisnası bırakılır, yeni kapsananlar eklenir (bkz.
+    /// `reconcile_foreign`). charon'a sorulamadıysa liste küçültülmez.
+    fn check_foreign(&mut self, addrs: &[IfAddr]) {
+        let now = Instant::now();
+        if self
+            .peers_seen
+            .is_none_or(|t| now.saturating_duration_since(t) >= FOREIGN_TTL)
+        {
+            self.peers_seen = Some(now);
+            let (others, complete) = other_peers(&self.id, self.peer);
+            let covered = covered_peers(&self.nets, &others, self.peer);
+            if complete {
+                let u = reconcile_foreign(&self.foreign_peers, &self.foreign_missing, &covered);
+                if u.over != self.foreign_over && !u.over.is_empty() {
+                    say!(
+                        "MULTIGATE-INFO: istisna rotası sınırı ({MAX_FOREIGN}) aşıldı; {} ağ geçidine kurulmadı",
+                        u.over.len()
+                    );
+                }
+                self.foreign_peers = u.peers;
+                self.foreign_over = u.over;
+                self.foreign_missing = u.missing;
+            } else {
+                for g in covered {
+                    self.add_foreign(g);
+                }
+            }
+        }
+        if self.foreign_peers.is_empty() && self.foreign_excl.is_empty() {
+            self.flush_excl(EXCL_LOCK_TURN, false);
             return;
         }
-        if add_excl_via(self.peer, gw) {
-            self.exclude = Some(gw);
-            write_excl(&self.id, self.peer, gw);
+        let local = connected(addrs);
+        let before = self.foreign_excl.len();
+        let mut keep = Vec::new();
+        for (g, w) in std::mem::take(&mut self.foreign_excl) {
+            let wanted = self.foreign_peers.contains(&g);
+            let on_link = local.iter().any(|l| net_overlaps(w, 32, l.0, l.1));
+            if wanted && on_link && route_to(g).iface.as_deref() != Some(self.iface.as_str()) {
+                keep.push((g, w));
+            } else {
+                self.release((g, w));
+            }
         }
+        self.foreign_excl = keep;
+        if self.foreign_excl.len() != before {
+            self.save_excl();
+        }
+        // Eskiler yenileri kurulmadan önce silinir (kilit alınabildiyse).
+        self.flush_excl(EXCL_LOCK_TURN, false);
+        self.place_foreign();
     }
 
     /// Ağ geçidine giden IKE/ESP paketleri tünele girmemeli. Ağ değişince
@@ -1871,16 +2833,13 @@ impl Routes {
     /// yeni varsayılan yönlendirici üzerinden yeniden kurulur.
     fn check_peer(&mut self, addrs: &[IfAddr]) -> R<()> {
         if !self.exclude_needed {
-            if let Some(gw) = self.exclude.take() {
-                drop_excl(&self.id, self.peer, gw);
-            }
+            self.drop_own_excl();
             return Ok(());
         }
         let local = connected(addrs);
         if let Some(gw) = self.exclude {
             if !local.iter().any(|l| net_overlaps(gw, 32, l.0, l.1)) {
-                drop_excl(&self.id, self.peer, gw);
-                self.exclude = None;
+                self.drop_own_excl();
             }
         }
         let (peer, iface) = (self.peer, self.iface.clone());
@@ -1905,12 +2864,60 @@ impl Routes {
 
     /// Ağ geçidinin bildirdiği seçiciler değiştiyse (yeniden anahtarlama)
     /// rota listesini günceller; düşen ağların bizim rotalarını kaldırır.
-    fn refresh(&mut self, ts: &[String], addrs: &[IfAddr]) {
+    /// Başka tünellere karşı denetimler yalnız yeni ağlara uygulanır: bu
+    /// tünelin kurduğu bir ağ, sonradan açılan bir tünelin daha geniş
+    /// rotası ya da ağ geçidi yüzünden silinmez.
+    fn refresh(&mut self, ts: &[String], addrs: &[IfAddr], rows: &[TableRow]) {
         if ts.is_empty() {
             return; // charon'a sorulamadı; eldeki liste kalır
         }
-        let plan = route_plan(ts, self.peer, &connected(addrs));
+        // Öbür tünellere karşı denetimler yalnız ağ çıkarır. Onlarsız plan
+        // yeni bir ağ getirmiyorsa sonuç aynıdır; öbür tüneller sorulmaz
+        // (her turda vici, lsof ve WireGuard soketleri yoklanmasın). Yeni
+        // aday ağlar aynı kaldıkça görüntü FOREIGN_TTL boyunca yeniden
+        // kullanılır: kalıcı atlanan bir seçici her turda sorgu başlatmaz.
+        let local = connected(addrs);
+        let base = route_plan(ts, self.peer, &local, &Foreign::default(), &self.nets);
+        let fresh: Vec<Net> = base
+            .nets
+            .iter()
+            .filter(|n| !self.nets.contains(n))
+            .copied()
+            .collect();
+        let (plan, seen_foreign) = if fresh.is_empty() {
+            self.foreign_cache = None;
+            (base, false)
+        } else {
+            if !cache_valid(self.foreign_cache.as_ref(), &fresh, Instant::now()) {
+                let others = foreign(&self.id, &self.iface, self.peer, rows);
+                self.foreign_cache = Some((fresh, Instant::now(), others));
+            }
+            match &self.foreign_cache {
+                Some((_, _, others)) => {
+                    (route_plan(ts, self.peer, &local, others, &self.nets), true)
+                }
+                None => (base, false),
+            }
+        };
         self.note_skipped(plan.skipped);
+        self.blocked = plan.blocked;
+        self.public = plan.public;
+        if seen_foreign {
+            // Kurulu ağların "geniş rota içinde" notu yeni görüntüde
+            // hesaplanmaz (muaftırlar); eskisi korunur.
+            let mut inside = plan.inside;
+            for (n, t) in &self.inside {
+                if plan.nets.contains(n) && !inside.iter().any(|(m, _)| m == n) {
+                    inside.push((*n, t.clone()));
+                }
+            }
+            self.inside = inside;
+            for g in plan.cover {
+                self.add_foreign(g);
+            }
+        } else {
+            self.inside.retain(|(n, _)| plan.nets.contains(n));
+        }
         if plan.nets.is_empty() || plan.nets == self.nets {
             return;
         }
@@ -1920,7 +2927,7 @@ impl Routes {
             }
         }
         say!(
-            "MULTIGATE-INFO: ağ geçidinin bildirdiği ağlar değişti: {}",
+            "MULTIGATE-INFO: tünele alınan ağlar değişti: {}",
             plan.nets
                 .iter()
                 .map(|n| net_text(*n))
@@ -1929,6 +2936,8 @@ impl Routes {
         );
         self.nets = plan.nets;
         self.exclude_needed = plan.exclude_peer;
+        // Yeni ağlar kurulmadan önce, kapsadıkları başka tünel ağ geçitleri.
+        self.place_foreign();
     }
 
     /// Bekçi turu. Err: rotalar üst üste onarılamadı, tünel indirilmeli.
@@ -1948,16 +2957,12 @@ impl Routes {
             ));
         }
         let ts = remote_ts(&self.id);
-        self.refresh(&ts, &addrs);
-        let mut cmd = Command::new(NETSTAT);
-        let table = crate::clean(&mut cmd)
-            .args(["-rn", "-f", "inet"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let suspects = table_suspects(&parse_netstat(&table), &self.nets, &self.iface);
+        // Tablo yenilemeden önce okunur: yenilemenin sildiği ağlar artık
+        // listede değil, eklediği ağlar tabloda olmadığı için şüpheli sayılıp
+        // aşağıda kurulur.
+        let rows = netstat_rows();
+        self.refresh(&ts, &addrs, &rows);
+        let suspects = table_suspects(&rows, &self.nets, &self.iface);
         let mut conflicts = Vec::new();
         let mut failed = None;
         for n in suspects {
@@ -1983,6 +2988,9 @@ impl Routes {
         if let Err(e) = self.check_peer(&addrs) {
             failed = Some(e);
         }
+        self.check_foreign(&addrs);
+        self.end_turn();
+        self.note_warning();
         match failed {
             Some(e) => self.fail(e),
             None => {
@@ -2005,8 +3013,12 @@ impl Routes {
     /// taşımıyorsa ya da sanal IP başka bir arayüzde de varsa hiçbir ağ
     /// rotası silinmez (tun kapanmışsa çekirdek rotalarını zaten silmiştir,
     /// aynı utun adı artık başka bir tünelin olabilir). Böylece eski
-    /// bağlantının temizliği yeni tünelin rotasını kaldıramaz.
-    fn remove(&self) {
+    /// bağlantının temizliği yeni tünelin rotasını kaldıramaz. İstisna
+    /// rotaları (paylaşılmıyorsa) ve kayıt silinir.
+    ///
+    /// İstisnalar rota kilidi altında silinir; kilit kısa sürede alınamazsa
+    /// (kapanış beklemez) yine de silinir.
+    fn remove(&mut self) {
         let (_, addrs) = ifconfig();
         if holders(&addrs, self.vip) == [self.iface.clone()] {
             for n in &self.nets {
@@ -2015,9 +3027,15 @@ impl Routes {
                 }
             }
         }
-        if let Some(gw) = self.exclude {
-            drop_excl(&self.id, self.peer, gw);
+        if let Some(gw) = self.exclude.take() {
+            self.release((self.peer, gw));
         }
+        for e in std::mem::take(&mut self.foreign_excl) {
+            self.release(e);
+        }
+        self.flush_excl(EXCL_LOCK_CLOSE, true);
+        self.end_turn();
+        let _ = fs::remove_file(excl_path(&self.id));
     }
 }
 
@@ -2046,7 +3064,7 @@ fn child_remote_ts(sa: &Msg) -> Vec<String> {
 }
 
 fn remote_ts(id: &str) -> Vec<String> {
-    let Ok(mut v) = Vici::open() else {
+    let Ok(mut v) = Vici::open_quick() else {
         return Vec::new();
     };
     if v.register("list-sa").is_err() {
@@ -2124,11 +3142,14 @@ pub fn up(args: &[String]) -> R<u8> {
     }
     charon_bin()?;
     make_dir()?;
-    let _lock = lock_id(&id)?;
-    crate::ensure_not_running(&id)?;
+    let _lock = crate::claim_lock(&id)?;
     if sa_state(&id).is_some_and(|(up, _)| up) {
         return Err("bu profil zaten bağlı".into());
     }
+    // Sahiplik kaydı ancak SA denetiminden sonra: bekçisi ölmüş ama SA'sı
+    // ayakta bir tünele ikinci kez bağlanmaya çalışan istek, o tünelin
+    // kaydını silmeden reddedilir. `_owner` kilitten sonra tanımlı, önce düşer.
+    let _owner = crate::mark_owner(&id)?;
     let remote = resolve(&o.server)?;
     if let Some(n) = covers(&o.nets, &remote) {
         return Err(format!(
@@ -2252,7 +3273,13 @@ pub fn up(args: &[String]) -> R<u8> {
     );
 
     // Tünel DNS'i: rotalar kurulduktan sonra, sunucu tünelin ağlarındaysa.
-    for note in crate::dns::install(&id, &o.dns, &remote_ts(&id)) {
+    // Seçicilere değil, kurulan rotalara bakılır: başka bir tünele
+    // bırakılan (atlanan) bir ağdaki sunucu bu tünelden geçmez.
+    let dns_nets: Vec<String> = match &routes {
+        Some(r) => r.nets.iter().map(|n| net_text(*n)).collect(),
+        None => remote_ts(&id),
+    };
+    for note in crate::dns::install(&id, &o.dns, &dns_nets) {
         say!("MULTIGATE-INFO: {note}");
     }
 
@@ -2298,7 +3325,7 @@ pub fn up(args: &[String]) -> R<u8> {
         }
     };
     crate::dns::remove(&id);
-    if let Some(r) = &routes {
+    if let Some(r) = routes.as_mut() {
         r.remove();
     }
     teardown(&id);
@@ -2306,17 +3333,13 @@ pub fn up(args: &[String]) -> R<u8> {
     Ok(code)
 }
 
-/// `status` için: açık IPsec tünelleri.
-pub fn status_lines() -> Vec<String> {
-    if !Path::new(&socket_path()).exists() {
-        return Vec::new();
-    }
-    let Ok(conns) = Vici::open().and_then(|mut v| v.simple("get-conns", Msg::default())) else {
+/// `status` için: açık IPsec tünelleri (`conns`: aynı `status`un görüntüsü).
+pub fn status_lines(conns: &Conns) -> Vec<String> {
+    let ConnsQuery::Conns(conns) = &conns.0 else {
         return Vec::new();
     };
     conns
-        .strs("conns")
-        .into_iter()
+        .iter()
         // Bekçisi olmayan (sahipsiz) bağlantılar açık tünel sayılmaz.
         .filter(|id| crate::valid_id(id) && id_busy(id))
         .filter_map(|id| {
@@ -2324,7 +3347,7 @@ pub fn status_lines() -> Vec<String> {
             // anahtarlama boşluğuna denk gelip açık tüneli kapalı
             // gösterebilir. O kararı bekçi verir (DOWN_CHECKS): tüneli ölü
             // bulursa indirip çıkar, kilit (id_busy) düşer.
-            let (up, vips) = sa_state(&id)?;
+            let (up, vips) = sa_state(id)?;
             up.then(|| {
                 let iface = vips.first().and_then(|ip| iface_for(ip));
                 format!("{id} ipsec {}", iface.as_deref().unwrap_or("-"))
@@ -2802,19 +3825,19 @@ mod tests {
     #[test]
     fn route_plan_splits_full_tunnel_and_spares_the_gateway() {
         let peer = ip("203.0.113.7");
-        let p = route_plan(&s(&["198.51.100.0/24", "198.51.100.0/24"]), peer, &[]);
+        let p = plan(&s(&["198.51.100.0/24", "198.51.100.0/24"]), peer, &[]);
         assert_eq!(p.nets, vec![(ip("198.51.100.0"), 24)]);
         assert!(!p.exclude_peer && p.skipped.is_empty());
 
         // Tam tünel: charon gibi iki /1, ağ geçidine ayrı ana makine rotası.
-        let p = route_plan(&s(&["0.0.0.0/0"]), peer, &[]);
+        let p = plan(&s(&["0.0.0.0/0"]), peer, &[]);
         assert_eq!(p.nets, vec![(0, 1), (0x8000_0000, 1)]);
         assert!(p.exclude_peer);
 
         // Ağ geçidini kapsayan dar bir seçici de ana makine rotası ister.
-        assert!(route_plan(&s(&["203.0.113.0/24"]), peer, &[]).exclude_peer);
+        assert!(plan(&s(&["203.0.113.0/24"]), peer, &[]).exclude_peer);
         // Ağ geçidinin kendisi tünele alınmaz.
-        let p = route_plan(
+        let p = plan(
             &s(&["203.0.113.7/32", "198.51.100.0/24[tcp/80]"]),
             peer,
             &[],
@@ -2823,7 +3846,7 @@ mod tests {
         assert_eq!(p.skipped.len(), 2);
 
         let many: Vec<String> = (0..40).map(|i| format!("10.{i}.0.0/16")).collect();
-        assert_eq!(route_plan(&many, peer, &[]).nets.len(), MAX_TUNNEL_ROUTES);
+        assert_eq!(plan(&many, peer, &[]).nets.len(), MAX_TUNNEL_ROUTES);
         assert_eq!(
             net_args("add", (ip("198.51.100.0"), 24)),
             s(&["-n", "add", "-net", "198.51.100.0/24"])
@@ -2832,6 +3855,461 @@ mod tests {
             net_args("delete", (ip("198.51.100.9"), 32)),
             s(&["-n", "delete", "-host", "198.51.100.9"])
         );
+    }
+
+    /// Başka tünel yokken plan.
+    fn plan(ts: &[String], peer: u32, local: &[Net]) -> Plan {
+        route_plan(ts, peer, local, &Foreign::default(), &[])
+    }
+
+    fn net(s: &str) -> Net {
+        parse_ts(s).unwrap()
+    }
+
+    #[test]
+    fn foreign_routes_come_from_other_tunnel_interfaces() {
+        let table = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.0.2.1          UGScg                 en0
+default            link#40            UCSIg               utun8
+0/1                link#33            UCS                 utun7
+128.0/1            link#33            UCS                 utun7
+10/24              link#34            USc                 utun5
+10.0.0.1           10.0.0.1           UH                  utun5
+10.0.1/24          link#34            UCSI                utun5
+10.0.2.9           link#34            UHWIi               utun5
+10.20/16           link#34            UHW                 utun5
+10.9/16            link#20            UCS                 ppp0
+10.8/16            link#20            UCSR                ppp0
+192.0.2            link#15            UCS                   en0      !
+198.51.100         link#35            USc                 utun4
+";
+        let rows = parse_netstat(table);
+        assert_eq!(
+            foreign_nets(&rows, "utun4"),
+            vec![
+                (net("10.0.0.0/24"), "utun5".to_string()),
+                (net("10.0.0.1/32"), "utun5".to_string()),
+                (net("10.9.0.0/16"), "ppp0".to_string()),
+            ]
+        );
+        // Kendi arayüzünden bakan tünel kendi rotalarını saymaz.
+        assert!(foreign_nets(&rows, "utun5")
+            .iter()
+            .any(|(n, i)| *n == net("198.51.100.0/24") && i == "utun4"));
+        assert!(!foreign_nets(&rows, "utun5")
+            .iter()
+            .any(|(_, i)| i == "utun5"));
+    }
+
+    #[test]
+    fn selectors_inside_another_tunnels_route_are_refused() {
+        let peer = ip("203.0.113.7");
+        let others = Foreign {
+            nets: vec![(net("10.0.0.0/24"), "utun5".into())],
+            peers: Vec::new(),
+        };
+        let p = route_plan(
+            &s(&[
+                "10.0.0.0/24",
+                "10.0.0.128/25",
+                "10.0.0.5/32",
+                "10.0.0.0/16",
+                "10.1.0.0/24",
+            ]),
+            peer,
+            &[],
+            &others,
+            &[],
+        );
+        // Eşit ya da daha dar olanlar atlanır; daha geniş olan kurulur, öbür
+        // tünelin dar rotası yine önce gelir.
+        assert_eq!(p.nets, vec![net("10.0.0.0/16"), net("10.1.0.0/24")]);
+        assert!(p.skipped.is_empty());
+        assert_eq!(
+            p.blocked,
+            s(&[
+                "10.0.0.0/24 (başka bir tünelin 10.0.0.0/24 rotası içinde, utun5)",
+                "10.0.0.128/25 (başka bir tünelin 10.0.0.0/24 rotası içinde, utun5)",
+                "10.0.0.5/32 (başka bir tünelin 10.0.0.0/24 rotası içinde, utun5)",
+            ])
+        );
+
+        // Tam tünelli bir VPN'in /1 rotaları ve 0/2 dörtlüsü sayılmaz
+        // (foreign_nets atar); /8–/15 rotalar yalnız uyarı içindir:
+        // bölünmüş seçiciler açılış sırasından bağımsız kurulur, en uzun
+        // önek kazanır.
+        let wide = parse_netstat(
+            "Destination Gateway Flags Netif\n0/1 link#33 UCS utun7\n128.0/1 link#33 UCS utun7\n\
+             0/2 link#34 UCS utun8\n64/2 link#34 UCS utun8\n128/2 link#34 UCS utun8\n\
+             192/2 link#34 UCS utun8\n10/8 link#20 UCS ppp0\n172.16/12 link#21 UCS ppp1\n\
+             10.5/16 link#22 UCS ppp2\n",
+        );
+        let others = Foreign {
+            nets: foreign_nets(&wide, "utun4"),
+            peers: Vec::new(),
+        };
+        assert_eq!(
+            others.nets,
+            vec![
+                (net("10.0.0.0/8"), "ppp0".to_string()),
+                (net("172.16.0.0/12"), "ppp1".to_string()),
+                (net("10.5.0.0/16"), "ppp2".to_string()),
+            ]
+        );
+        let p = route_plan(
+            &s(&[
+                "10.0.0.0/24",
+                "172.16.5.0/24",
+                "192.0.2.0/24",
+                "10.5.1.0/24",
+            ]),
+            peer,
+            &[],
+            &others,
+            &[],
+        );
+        assert_eq!(
+            p.nets,
+            vec![
+                net("10.0.0.0/24"),
+                net("172.16.5.0/24"),
+                net("192.0.2.0/24")
+            ]
+        );
+        assert_eq!(
+            p.blocked,
+            s(&["10.5.1.0/24 (başka bir tünelin 10.5.0.0/16 rotası içinde, ppp2)"])
+        );
+        // Geniş rotanın içinden alınanlar kurulur ama bildirilir.
+        assert_eq!(
+            p.inside,
+            vec![
+                (
+                    net("10.0.0.0/24"),
+                    "10.0.0.0/24 (başka bir tünelin 10.0.0.0/8 rotasının içinden alındı, ppp0)"
+                        .to_string()
+                ),
+                (
+                    net("172.16.5.0/24"),
+                    "172.16.5.0/24 (başka bir tünelin 172.16.0.0/12 rotasının içinden alındı, ppp1)"
+                        .to_string()
+                ),
+            ]
+        );
+        // Kurulu (keep) ağlar için not düşülmez.
+        let p = route_plan(
+            &s(&["10.0.0.0/24"]),
+            peer,
+            &[],
+            &others,
+            &[net("10.0.0.0/24")],
+        );
+        assert!(p.inside.is_empty());
+    }
+
+    #[test]
+    fn foreign_snapshot_is_reused_for_same_candidates() {
+        let t0 = Instant::now();
+        let fresh = vec![net("10.0.1.0/24")];
+        let cache = (fresh.clone(), t0, Foreign::default());
+        assert!(cache_valid(
+            Some(&cache),
+            &fresh,
+            t0 + Duration::from_secs(59)
+        ));
+        // Süre doldu ya da aday ağlar değişti: yeniden sorulur.
+        assert!(!cache_valid(Some(&cache), &fresh, t0 + FOREIGN_TTL));
+        assert!(!cache_valid(Some(&cache), &[net("10.0.2.0/24")], t0));
+        assert!(!cache_valid(None, &fresh, t0));
+    }
+
+    #[test]
+    fn warnings_make_one_bounded_line() {
+        assert_eq!(warning_text(&[], &[], &[], &[]), None);
+        let one = warning_text(
+            &s(&["10.0.0.0/24 (başka bir tünelin 10.0.0.0/16 rotası içinde, utun5)"]),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            one,
+            "Başka bir tünelle çakıştığı için bu tünele alınmayan ağlar: \
+             10.0.0.0/24 (başka bir tünelin 10.0.0.0/16 rotası içinde, utun5); \
+             bu ağlara giden trafik bu tünelden geçmez."
+        );
+        let all = warning_text(
+            &s(&["198.51.100.50 (başka bir tünelin ağ geçidi)"]),
+            &s(&["10.1.2.0/24 (başka bir tünelin 10.0.0.0/8 rotasının içinden alındı, ppp0)"]),
+            &s(&["192.0.2.0/24"]),
+            &s(&["198.51.100.9"]),
+        )
+        .unwrap();
+        assert_eq!(
+            all,
+            "Başka bir tünelle çakıştığı için bu tünele alınmayan ağlar: \
+             198.51.100.50 (başka bir tünelin ağ geçidi); bu ağlara giden trafik bu \
+             tünelden geçmez. Başka bir tünelin geniş rotasının içinden bu tünele \
+             alınan ağlar: 10.1.2.0/24 (başka bir tünelin 10.0.0.0/8 rotasının \
+             içinden alındı, ppp0). Özel ağ dışında olup bu tünele alınan ağlar: \
+             192.0.2.0/24. Başka tünellerin ağ geçitlerine istisna rotası kurulamadı: \
+             198.51.100.9; o tünellerin trafiği bu tünele girebilir."
+        );
+        // Her liste en çok 6 öğe; kalanı sayıyla.
+        let many: Vec<String> = (0..9).map(|i| format!("10.{i}.0.0/24")).collect();
+        let gws: Vec<String> = (1..=8).map(|i| format!("198.51.100.{i}")).collect();
+        let w = warning_text(&many, &[], &many, &gws).unwrap();
+        assert!(w.contains("10.5.0.0/24 ve 3 ağ daha;"));
+        assert!(w.contains("10.5.0.0/24 ve 3 ağ daha."));
+        assert!(w.contains("198.51.100.6 ve 2 adres daha;"));
+        assert!(!w.contains("10.6.0.0/24"));
+        assert!(!w.contains('\n'));
+        // Uzunluk sınırı ve tek satır (denetim karakterleri boşluk olur).
+        let long: Vec<String> = (0..6)
+            .map(|i| format!("{}\n{i}", "x".repeat(400)))
+            .collect();
+        let w = warning_text(&long, &long, &long, &long).unwrap();
+        assert_eq!(w.chars().count(), WARN_MAX_CHARS);
+        assert!(w.ends_with('…'));
+        assert!(!w.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn warning_lines_only_on_change() {
+        assert_eq!(warning_line(None, None), None);
+        assert_eq!(warning_line(Some("a"), Some("a")), None);
+        assert_eq!(
+            warning_line(None, Some("a")).as_deref(),
+            Some("MULTIGATE-WARN: a")
+        );
+        assert_eq!(
+            warning_line(Some("a"), Some("b")).as_deref(),
+            Some("MULTIGATE-WARN: b")
+        );
+        assert_eq!(
+            warning_line(Some("a"), None).as_deref(),
+            Some("MULTIGATE-WARN-CLEAR")
+        );
+    }
+
+    #[test]
+    fn selectors_covering_another_tunnels_gateway_get_an_exclusion() {
+        let peer = ip("203.0.113.7");
+        let others = Foreign {
+            nets: Vec::new(),
+            // Kendi ağ geçidi listede olsa da yok sayılır.
+            peers: vec![ip("198.51.100.50"), peer, ip("192.0.2.9")],
+        };
+        let p = route_plan(
+            &s(&[
+                "0.0.0.0/0",
+                "198.51.100.0/24",
+                "198.51.100.50/32",
+                "198.51.0.0/16",
+                "203.0.113.0/24",
+                "10.0.0.0/8",
+            ]),
+            peer,
+            &[],
+            &others,
+            &[],
+        );
+        // Yalnız ağ geçidinin kendisi (/32) reddedilir; kapsayan daha geniş
+        // seçiciler kurulur, kapsanan ağ geçitleri istisna için yazılır.
+        assert_eq!(
+            p.nets,
+            vec![
+                (0, 1),
+                (0x8000_0000, 1),
+                net("198.51.100.0/24"),
+                net("198.51.0.0/16"),
+                net("203.0.113.0/24"),
+                net("10.0.0.0/8"),
+            ]
+        );
+        assert_eq!(
+            p.blocked,
+            s(&["198.51.100.50 (başka bir tünelin ağ geçidi)"])
+        );
+        assert_eq!(p.cover, vec![ip("198.51.100.50"), ip("192.0.2.9")]);
+        assert!(p.exclude_peer);
+        assert!(p.skipped.is_empty());
+
+        // Yalnız dar seçiciler: kapsanan ağ geçidi yoksa istisna da yok.
+        let p = route_plan(&s(&["10.0.0.0/8"]), peer, &[], &others, &[]);
+        assert!(p.cover.is_empty());
+        assert!(!p.exclude_peer);
+    }
+
+    #[test]
+    fn exclusion_for_another_tunnels_gateway() {
+        let get = |out: &str| parse_route_get(out);
+        // Varsayılan rota üzerinden: aynı yönlendirici korunur.
+        let via_default = get(
+            "destination: default\n       mask: default\n    gateway: 192.0.2.1\n  \
+             interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n",
+        );
+        assert_eq!(matched_prefix(&via_default), 0);
+        assert_eq!(
+            foreign_excl_via(&via_default, "utun9", 1),
+            Some(Some(ip("192.0.2.1")))
+        );
+        // Zaten bu tünele giriyor (istisna kaybolmuş): varsayılan yönlendirici.
+        let into_us = get(
+            "destination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun9\n      \
+             flags: <UP,DONE,STATIC>\n",
+        );
+        assert_eq!(foreign_excl_via(&into_us, "utun9", 1), Some(None));
+        // Motorun kendi ağ geçidine kurduğu ana makine rotası: dokunulmaz.
+        let host = get(
+            "destination: 198.51.100.50\n    gateway: 192.0.2.1\n  interface: en0\n      \
+             flags: <UP,GATEWAY,HOST,DONE,STATIC>\n",
+        );
+        assert_eq!(matched_prefix(&host), 32);
+        assert_eq!(foreign_excl_via(&host, "utun9", 1), None);
+        // Türetilmiş kayıt üst rotası bilinmediğinden geniş sayılır.
+        let cloned = get(
+            "destination: 198.51.100.50\n    gateway: 192.0.2.1\n  interface: en0\n      \
+             flags: <UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE>\n",
+        );
+        assert_eq!(matched_prefix(&cloned), 0);
+        assert_eq!(
+            foreign_excl_via(&cloned, "utun9", 1),
+            Some(Some(ip("192.0.2.1")))
+        );
+        // Başka bir tünelin bizimkinden dar rotası: gerekmez; geniş rotası:
+        // varsayılan yönlendirici (öbür tünelin yönlendiricisi kullanılmaz).
+        let other = get(
+            "destination: 198.51.100.0\n       mask: 255.255.255.0\n    gateway: 10.9.0.1\n  \
+             interface: ppp0\n      flags: <UP,GATEWAY,DONE,STATIC>\n",
+        );
+        assert_eq!(foreign_excl_via(&other, "utun9", 16), None);
+        assert_eq!(foreign_excl_via(&other, "utun9", 24), Some(None));
+    }
+
+    #[test]
+    fn nets_already_installed_are_kept_on_refresh() {
+        let peer = ip("203.0.113.7");
+        // Bu tünel kurulduktan sonra başka bir tünel daha geniş bir rota ve
+        // seçicinin kapsadığı bir ağ geçidiyle açıldı.
+        let others = Foreign {
+            nets: vec![(net("10.0.0.0/16"), "utun6".into())],
+            peers: vec![ip("198.51.100.50")],
+        };
+        let keep = [
+            net("10.0.0.0/24"),
+            (0, 1),
+            (0x8000_0000, 1),
+            net("198.51.100.0/24"),
+        ];
+        let p = route_plan(
+            &s(&[
+                "10.0.0.0/24",
+                "0.0.0.0/0",
+                "198.51.100.0/24",
+                "10.0.1.0/24",
+                "198.51.100.48/29",
+            ]),
+            peer,
+            &[],
+            &others,
+            &keep,
+        );
+        // Yeni ağlar denetlenir: dar yabancı rotanın içindeki atlanır,
+        // ağ geçidini kapsayan /29 kurulur.
+        let mut want = keep.to_vec();
+        want.push(net("198.51.100.48/29"));
+        assert_eq!(p.nets, want);
+        assert_eq!(p.blocked.len(), 1);
+        assert!(p.blocked[0].starts_with("10.0.1.0/24 (başka bir tünelin 10.0.0.0/16"));
+        // Kurulu ağların kapsadığı ağ geçidi de istisna ister.
+        assert_eq!(p.cover, vec![ip("198.51.100.50")]);
+        // Yalnız bir yarısı kurulu tam tünel yeni sayılır, denetlenir:
+        // başka tünelin ağ geçidini kapsadığı için reddedilmez, istisna ister.
+        let p = route_plan(&s(&["0.0.0.0/0"]), peer, &[], &others, &[(0, 1)]);
+        assert_eq!(p.nets, vec![(0, 1), (0x8000_0000, 1)]);
+        assert_eq!(p.cover, vec![ip("198.51.100.50")]);
+        // Başka tünelin ağ geçidinin kendisi, yeni bir seçiciyse reddedilir.
+        let p = route_plan(&s(&["198.51.100.50/32"]), peer, &[], &others, &[]);
+        assert!(p.nets.is_empty());
+        assert_eq!(p.blocked.len(), 1);
+    }
+
+    #[test]
+    fn public_selectors_are_reported() {
+        let peer = ip("203.0.113.7");
+        let p = plan(
+            &s(&[
+                "198.51.100.0/24",
+                "198.51.100.7/32",
+                "10.1.2.0/24",
+                "10.1.2.3/32",
+                "100.64.1.0/24",
+                "172.16.5.0/24",
+                "172.31.255.0/24",
+                "192.168.50.0/24",
+                "172.32.0.0/24",
+                "0.0.0.0/0",
+                "0.0.0.0/1",
+                "64.0.0.0/2",
+                "100.0.0.0/8",
+                "10.0.0.0/7",
+                "10.0.0.0/8",
+            ]),
+            peer,
+            &[],
+        );
+        // /1 yarıları ve 0/0 tam tünel sayılır, bildirilmez; daha dar her
+        // özel olmayan seçici (özel bloğu aşan 10/7 de) bildirilir.
+        assert_eq!(
+            p.public,
+            s(&[
+                "198.51.100.0/24",
+                "198.51.100.7/32",
+                "172.32.0.0/24",
+                "64.0.0.0/2",
+                "100.0.0.0/8",
+                "10.0.0.0/7",
+            ])
+        );
+        // Raporlananlar yine kurulur.
+        assert!(p.nets.contains(&net("198.51.100.7/32")));
+        assert!(p.skipped.is_empty());
+    }
+
+    #[test]
+    fn other_ipsec_gateways_from_vici() {
+        let sas = Msg::default()
+            .sec(
+                "a",
+                Msg::default()
+                    .kv("state", "ESTABLISHED")
+                    .kv("remote-host", "198.51.100.1"),
+            )
+            .sec("b", Msg::default().kv("remote-host", "203.0.113.9"))
+            .sec("c", Msg::default().kv("remote-host", "2001:db8::1"));
+        let mut out = Vec::new();
+        sa_peers(&sas, "b", &mut out);
+        assert_eq!(out, vec![ip("198.51.100.1")]);
+        let conns = Msg::default()
+            .sec(
+                "d",
+                Msg::default().list("remote_addrs", &s(&["192.0.2.33", "198.51.100.1"])),
+            )
+            .sec(
+                "b",
+                Msg::default().list("remote_addrs", &s(&["203.0.113.9"])),
+            )
+            .sec(
+                "e",
+                Msg::default().list("remote_addrs", &s(&["%any", "127.0.0.1"])),
+            );
+        conn_peers(&conns, "b", &mut out);
+        assert_eq!(out, vec![ip("198.51.100.1"), ip("192.0.2.33")]);
     }
 
     // Canlıda görülen çıktıların biçimi; adresler belge aralıklarına çevrildi.
@@ -3137,7 +4615,7 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400
         let (_, addrs) = parse_ifconfig(IFCONFIG_OUT);
         let local = connected(&addrs);
         let peer = ip("203.0.113.7");
-        let p = route_plan(
+        let p = plan(
             &s(&[
                 "192.0.2.0/24",
                 "192.0.2.128/25",
@@ -3158,7 +4636,7 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400
         assert_eq!(p.nets, vec![(ip("198.51.100.0"), 24)]);
         assert_eq!(p.skipped.len(), 11);
         // Yerel ağdan geniş seçiciler kurulur; yerel ağın dar rotası önce gelir.
-        let p = route_plan(&s(&["0.0.0.0/0", "192.0.0.0/16"]), peer, &local);
+        let p = plan(&s(&["0.0.0.0/0", "192.0.0.0/16"]), peer, &local);
         assert_eq!(
             p.nets,
             vec![(0, 1), (0x8000_0000, 1), (ip("192.0.0.0"), 16)]
@@ -3167,9 +4645,31 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400
 
     #[test]
     fn exclude_route_records() {
+        // 0.8.1 ve öncesinin tek satırlık kaydı aynen okunur.
         assert_eq!(
             parse_excl("203.0.113.7 192.0.2.1\n"),
-            Some((ip("203.0.113.7"), ip("192.0.2.1")))
+            vec![(ip("203.0.113.7"), ip("192.0.2.1"))]
+        );
+        assert_eq!(
+            parse_excl("203.0.113.7 192.0.2.1"),
+            vec![(ip("203.0.113.7"), ip("192.0.2.1"))]
+        );
+        // Yeni biçim: satır başına bir istisna; bozuk ve yinelenen satırlar
+        // atlanır.
+        let list = vec![
+            (ip("203.0.113.7"), ip("192.0.2.1")),
+            (ip("198.51.100.50"), ip("192.0.2.1")),
+            (ip("198.51.100.9"), ip("192.0.2.254")),
+        ];
+        let text = excl_text(&list);
+        assert_eq!(
+            text,
+            "203.0.113.7 192.0.2.1\n198.51.100.50 192.0.2.1\n198.51.100.9 192.0.2.254\n"
+        );
+        assert_eq!(parse_excl(&text), list);
+        assert_eq!(
+            parse_excl(&format!("bozuk\n{text}203.0.113.7 192.0.2.1\n-n 1\n")),
+            list
         );
         for bad in [
             "",
@@ -3178,8 +4678,199 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400
             "203.0.113.7 192.0.2.1 1",
             "-n 1",
         ] {
-            assert_eq!(parse_excl(bad), None, "{bad}");
+            assert!(parse_excl(bad).is_empty(), "{bad}");
         }
+        // Satır sınırı.
+        let many: String = (0..40)
+            .map(|i| format!("198.51.100.{i} 192.0.2.1\n"))
+            .collect();
+        assert_eq!(parse_excl(&many).len(), MAX_EXCL);
+    }
+
+    #[test]
+    fn exclude_records_are_written_within_read_limits() {
+        let many: Vec<ExclRoute> = (0..40u32)
+            .map(|i| (ip("198.51.100.0") + i, ip("192.0.2.1")))
+            .collect();
+        let text = excl_text(&many);
+        assert_eq!(text.lines().count(), MAX_EXCL);
+        assert!(text.len() <= MAX_EXCL_BYTES);
+        // Yazılan her satır geri okunur.
+        assert_eq!(parse_excl(&text), many[..MAX_EXCL].to_vec());
+        // En uzun satırlarla da bayt sınırı aşılmaz.
+        let long: Vec<ExclRoute> = (0..MAX_EXCL as u32)
+            .map(|i| (u32::MAX - i, u32::MAX - 1))
+            .collect();
+        let text = excl_text(&long);
+        assert!(text.len() <= MAX_EXCL_BYTES);
+        assert_eq!(parse_excl(&text).len(), MAX_EXCL);
+        assert_eq!(MAX_FOREIGN, MAX_EXCL - 1);
+    }
+
+    #[test]
+    fn exclusion_is_deleted_with_its_gateway() {
+        assert_eq!(
+            excl_del_args((ip("203.0.113.7"), ip("192.0.2.1"))),
+            s(&["-n", "delete", "-host", "203.0.113.7", "192.0.2.1"])
+        );
+    }
+
+    #[test]
+    fn leftover_record_writes_are_recognised() {
+        assert_eq!(excl_tmp_id("ofis.excl.tmp"), Some("ofis"));
+        assert_eq!(excl_tmp_id("ofis.excl"), None);
+        assert_eq!(excl_tmp_id("charon.pid"), None);
+        assert_eq!(excl_tmp_id("../x.excl.tmp"), None);
+        assert_eq!(excl_tmp_id(".excl.tmp"), None);
+    }
+
+    #[test]
+    fn foreign_gateways_follow_the_snapshot() {
+        let (a, b, c) = (ip("203.0.113.7"), ip("198.51.100.9"), ip("192.0.2.77"));
+        // İlk görüntüde görünmeyen hemen düşmez, işaretlenir.
+        let u = reconcile_foreign(&[a, b], &[], &[a]);
+        assert_eq!(u.peers, vec![a, b]);
+        assert_eq!(u.missing, vec![b]);
+        assert!(u.over.is_empty());
+        // İkinci görüntüde de yoksa düşer; yeni kapsanan eklenir.
+        let u = reconcile_foreign(&u.peers, &u.missing, &[a, c]);
+        assert_eq!(u.peers, vec![a, c]);
+        assert!(u.missing.is_empty());
+        // Geri gelen adresin işareti kalkar.
+        let u = reconcile_foreign(&[a, b], &[b], &[a, b]);
+        assert_eq!(u.peers, vec![a, b]);
+        assert!(u.missing.is_empty());
+        // Sınır: önce eldekiler, fazlası uyarıya.
+        let held: Vec<u32> = (0..MAX_FOREIGN as u32)
+            .map(|i| ip("198.51.100.0") + i)
+            .collect();
+        let mut covered = held.clone();
+        covered.extend([a, c]);
+        let u = reconcile_foreign(&held, &[], &covered);
+        assert_eq!(u.peers, held);
+        assert_eq!(u.over, vec![a, c]);
+
+        // Kapsama: kurulu ağların içindeki ağ geçitleri; bu tünelinki hariç.
+        let nets = [(0, 1), (0x8000_0000, 1)];
+        assert_eq!(covered_peers(&nets, &[a, b, a], b), vec![a]);
+        let nets = [(ip("198.51.100.0"), 24)];
+        assert_eq!(covered_peers(&nets, &[a, b, c], 0), vec![b]);
+        assert!(covered_peers(&[], &[a], 0).is_empty());
+    }
+
+    #[test]
+    fn foreign_gateway_list_is_capped() {
+        let mut r = Routes::blank();
+        for i in 0..(MAX_FOREIGN as u32 + 3) {
+            r.add_foreign(ip("198.51.100.0") + i);
+        }
+        r.add_foreign(ip("198.51.100.0"));
+        assert_eq!(r.foreign_peers.len(), MAX_FOREIGN);
+        assert_eq!(r.foreign_over.len(), 3);
+        // Kurulamayan istisnalar gibi uyarıya girer.
+        let failed: Vec<u32> = r
+            .excl_failed
+            .iter()
+            .chain(&r.foreign_over)
+            .copied()
+            .collect();
+        assert_eq!(failed.len(), 3);
+        // Görünen adresin "eksik" işareti kalkar.
+        r.foreign_missing = vec![ip("203.0.113.7")];
+        r.add_foreign(ip("203.0.113.7"));
+        assert!(r.foreign_missing.is_empty());
+        // Bırakılan istisna bir kez kuyruğa girer.
+        r.release((ip("203.0.113.7"), ip("192.0.2.1")));
+        r.release((ip("203.0.113.7"), ip("192.0.2.1")));
+        assert_eq!(r.pending.len(), 1);
+    }
+
+    #[test]
+    fn exclusions_never_use_a_tunnel_default_route() {
+        let g = parse_route_get(GET_DEFAULT);
+        assert_eq!(default_gw_of(&g, "utun4"), Some(ip("192.0.2.1")));
+        // Varsayılan rota bu tünelde ya da başka bir tünelde: istisna olmaz.
+        let mut t = parse_route_get(GET_DEFAULT);
+        t.iface = Some("utun4".into());
+        assert_eq!(default_gw_of(&t, "utun4"), None);
+        for other in ["utun7", "ppp0", "ipsec0", "tun0", "tap0"] {
+            t.iface = Some(other.into());
+            assert_eq!(default_gw_of(&t, "utun4"), None, "{other}");
+        }
+        // Yönlendiricisiz ya da arayüzsüz.
+        let mut d = parse_route_get(GET_DEFAULT);
+        d.flags.retain(|f| f != "GATEWAY");
+        assert_eq!(default_gw_of(&d, "utun4"), None);
+        assert_eq!(default_gw_of(&RouteGet::default(), "utun4"), None);
+    }
+
+    #[test]
+    fn exclusion_sharing_needs_a_live_other_record() {
+        let records = vec![
+            (
+                "ofis".to_string(),
+                vec![(ip("203.0.113.7"), ip("192.0.2.1"))],
+            ),
+            (
+                "lab".to_string(),
+                vec![
+                    (ip("198.51.100.9"), ip("192.0.2.1")),
+                    (ip("203.0.113.7"), ip("192.0.2.1")),
+                ],
+            ),
+            (
+                "eski".to_string(),
+                vec![(ip("198.51.100.50"), ip("192.0.2.1"))],
+            ),
+        ];
+        let busy = |id: &str| id != "eski";
+        // Başka canlı kayıt (lab, ikinci satırı) aynı adresi tutuyor.
+        assert!(excl_shared(&records, "ofis", ip("203.0.113.7"), busy));
+        assert!(excl_shared(&records, "lab", ip("203.0.113.7"), busy));
+        // Yalnız kendi kaydında ya da yalnız ölü bir kayıtta.
+        assert!(!excl_shared(&records, "lab", ip("198.51.100.9"), busy));
+        assert!(!excl_shared(&records, "ofis", ip("198.51.100.50"), busy));
+        assert!(!excl_shared(&records, "ofis", ip("192.0.2.77"), busy));
+    }
+
+    #[test]
+    fn loaded_is_three_state() {
+        let id = "ofis";
+        assert_eq!(loaded_verdict(&ConnsQuery::NoSocket, id), Loaded::No);
+        // Soket reddediyor: charon yoksa kesin hayır, yaşıyorsa bilinmiyor.
+        assert_eq!(
+            loaded_verdict(&ConnsQuery::Refused { charon: false }, id),
+            Loaded::No
+        );
+        assert_eq!(
+            loaded_verdict(&ConnsQuery::Refused { charon: true }, id),
+            Loaded::Unknown
+        );
+        assert_eq!(loaded_verdict(&ConnsQuery::Failed, id), Loaded::Unknown);
+        assert_eq!(
+            loaded_verdict(&ConnsQuery::Conns(s(&["lab", "ofis"])), id),
+            Loaded::Yes
+        );
+        assert_eq!(
+            loaded_verdict(&ConnsQuery::Conns(s(&["lab"])), id),
+            Loaded::No
+        );
+    }
+
+    #[test]
+    fn one_snapshot_answers_every_owner_record() {
+        let c = Conns(ConnsQuery::Conns(s(&["lab", "ofis"])));
+        assert_eq!(c.loaded("ofis"), Loaded::Yes);
+        assert_eq!(c.loaded("lab"), Loaded::Yes);
+        assert_eq!(c.loaded("ev"), Loaded::No);
+        let c = Conns(ConnsQuery::Failed);
+        for id in ["ofis", "lab"] {
+            assert_eq!(c.loaded(id), Loaded::Unknown);
+        }
+        let c = Conns(ConnsQuery::Refused { charon: true });
+        assert_eq!(c.loaded("ofis"), Loaded::Unknown);
+        // Bağlantı listesi yoksa açık tünel satırı da yok.
+        assert!(status_lines(&Conns(ConnsQuery::NoSocket)).is_empty());
     }
 
     #[test]

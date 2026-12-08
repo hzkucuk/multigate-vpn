@@ -17,7 +17,8 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// 0.7.x'in sudo ile kurulan yardımcısı.
 pub const LEGACY_HELPER: &str = "/usr/local/libexec/multigate-helper";
@@ -72,11 +73,6 @@ impl Proc {
         (stdin, stdout, stderr, move || Self::wait_on(waiter))
     }
 
-    /// Yardımcı bitene kadar bekler; çıkış kodu (bilinmiyorsa None).
-    pub fn wait(self) -> Option<i32> {
-        Self::wait_on(self.waiter)
-    }
-
     fn wait_on(waiter: Waiter) -> Option<i32> {
         match waiter {
             Waiter::Child(mut c) => c.wait().ok().and_then(|s| s.code()),
@@ -102,22 +98,130 @@ pub fn spawn(args: &[String]) -> io::Result<Proc> {
 
 /// Kısa komutlar (status, disconnect, version): stdout ve başarı.
 pub fn output(args: &[String]) -> io::Result<(bool, String)> {
-    let mut p = spawn(args)?;
-    drop(std::mem::replace(&mut p.stdin, File::from(dev_null()?)));
-    let mut out = String::new();
-    let mut err = Vec::new();
-    let mut stderr = p.stderr.try_clone()?;
-    let t = std::thread::spawn(move || {
-        let _ = stderr.read_to_end(&mut err);
-    });
-    p.stdout.read_to_string(&mut out)?;
-    let _ = t.join();
-    let ok = p.wait() == Some(0);
-    Ok((ok, out))
+    run_output(args, None)
 }
 
-fn dev_null() -> io::Result<OwnedFd> {
-    Ok(File::open("/dev/null")?.into())
+/// `output`, en çok `limit` süreyle. Süre dolarsa yardımcı durdurulur
+/// (sudo yolunda sudo'ya SIGTERM, o da yardımcıya iletir; servis yolunda
+/// denetim soketi ve borular kapatılır), `TimedOut` hatası döner.
+pub fn output_within(args: &[String], limit: Duration) -> io::Result<(bool, String)> {
+    run_output(args, Some(limit))
+}
+
+fn run_output(args: &[String], limit: Option<Duration>) -> io::Result<(bool, String)> {
+    collect(spawn(args)?, limit)
+}
+
+/// Çalışan yardımcının stdout'unu ve çıkış kodunu toplar.
+fn collect(p: Proc, limit: Option<Duration>) -> io::Result<(bool, String)> {
+    let deadline = limit.map(|d| Instant::now() + d);
+    let Proc {
+        stdin,
+        mut stdout,
+        mut stderr,
+        waiter,
+    } = p;
+    // stdin hemen kapanır: yardımcı girdi beklemez.
+    drop(stdin);
+    // stderr boşaltılır (boru dolup yardımcı beklemesin); beklenmez, boru
+    // kapanınca iş parçacığı kendiliğinden biter.
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let r = stdout.read_to_string(&mut out).map(|_| out);
+        let _ = tx.send(r);
+    });
+    let got = match deadline {
+        None => rx
+            .recv()
+            .map_err(|_| io::Error::other("yardımcının çıktısı okunamadı")),
+        Some(d) => rx
+            .recv_timeout(d.saturating_duration_since(Instant::now()))
+            .map_err(|_| timed_out()),
+    };
+    let out = match got {
+        Ok(r) => r?,
+        Err(e) => {
+            abort(waiter);
+            return Err(e);
+        }
+    };
+    let code = match deadline {
+        None => Proc::wait_on(waiter),
+        Some(d) => wait_until(waiter, d)?,
+    };
+    Ok((code == Some(0), out))
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "VPN yardımcısı zamanında yanıt vermedi",
+    )
+}
+
+/// Çıkış kodunu `deadline`e kadar bekler; dolarsa yardımcıyı durdurur.
+fn wait_until(waiter: Waiter, deadline: Instant) -> io::Result<Option<i32>> {
+    match waiter {
+        Waiter::Child(mut c) => loop {
+            match c.try_wait()? {
+                Some(s) => return Ok(s.code()),
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                None => {
+                    abort(Waiter::Child(c));
+                    return Err(timed_out());
+                }
+            }
+        },
+        Waiter::Control(mut s) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            s.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            let mut b = [0u8; 1];
+            match s.read(&mut b) {
+                Ok(1) => Ok(Some(b[0] as i32)),
+                Ok(_) => Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    abort(Waiter::Control(s));
+                    Err(timed_out())
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Yanıt vermeyen yardımcıyı bırakır. sudo yolunda önce SIGTERM (sudo onu
+/// root yardımcıya iletir), kısa süre sonra hâlâ yaşıyorsa SIGKILL; süreç
+/// toplanır. Servis yolunda denetim soketi kapatılır; servisin çocuğu
+/// borular kapanınca yazamaz, işi bitince çıkar.
+fn abort(waiter: Waiter) {
+    match waiter {
+        Waiter::Child(mut c) => {
+            if let Ok(pid) = i32::try_from(c.id()) {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        Waiter::Control(s) => {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 fn spawn_sudo(args: &[String]) -> io::Result<Proc> {
@@ -306,6 +410,44 @@ fn spawn_service(args: &[String]) -> io::Result<Proc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local(cmd: &str, args: &[&str]) -> Proc {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Proc {
+            stdin: File::from(OwnedFd::from(child.stdin.take().unwrap())),
+            stdout: File::from(OwnedFd::from(child.stdout.take().unwrap())),
+            stderr: File::from(OwnedFd::from(child.stderr.take().unwrap())),
+            waiter: Waiter::Child(child),
+        }
+    }
+
+    #[test]
+    fn output_within_a_time_limit() {
+        let (ok, out) = collect(
+            local("/bin/echo", &["ofis pid 1"]),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(out, "ofis pid 1\n");
+        let (ok, _) = collect(local("/usr/bin/false", &[]), None).unwrap();
+        assert!(!ok);
+        // Yanıt vermeyen süreç: süre dolunca hata, süreç durdurulur.
+        let start = Instant::now();
+        let e = collect(
+            local("/bin/sleep", &["30"]),
+            Some(Duration::from_millis(200)),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn request_frame() {

@@ -1,6 +1,6 @@
 [package]
 name = "multigate-vpn"
-version = "0.8.1"
+version = "0.8.2"
 description = "Connect to several VPN gateways at once from the menu bar or system tray"
 license = "MIT"
 repository = "https://github.com/hzkucuk/multigate-vpn"
@@ -20,8 +20,11 @@ plist = "1"
 libc = "0.2"
 zeroize = "1"
 sha2 = "0.10"
+semver = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+flate2 = "1"
+tar = "0.4"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }

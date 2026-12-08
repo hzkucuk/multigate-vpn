@@ -561,12 +561,22 @@ fn serve(listen: c_int, conn: c_int) -> ! {
             }
         }
     }
+    // Kapsam soketin karşı tarafından (audit token) gelir; ortamdan değil.
+    crate::set_caller(Some(uid));
     let code = crate::dispatch(&args);
     let _ = std::io::stdout().flush();
     unsafe {
         libc::write(conn, [code].as_ptr().cast(), 1);
         libc::_exit(code as c_int)
     }
+}
+
+/// Dosyanın kimliği: aygıt, düğüm, boyut, değişiklik zamanı. Yerinde
+/// değiştirilse de yenisiyle değiştirilse de farklı çıkar.
+fn file_id(path: &std::path::Path) -> Option<(u64, u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 
 pub fn run() -> crate::R<u8> {
@@ -584,7 +594,18 @@ pub fn run() -> crate::R<u8> {
     crate::dns::reap("");
     let mut children: HashSet<i32> = HashSet::new();
     let mut idle_since = Instant::now();
+    let exe = std::env::current_exe().ok();
+    let born = exe.as_deref().and_then(file_id);
     loop {
+        // Uygulama güncellenince paketteki yardımcı dosyası değişir; çalışan
+        // ana süreç eski koddur ve her çocuğu eski kodla çatallar. Yeni
+        // bağlantı kabul etmeden çıkılır: bekleyen bağlantı soketin
+        // kuyruğunda kalır, launchd onu yeni dosyayla başlattığı sürece
+        // verir. Açık tüneller (çocuklar) etkilenmez (AbandonProcessGroup).
+        if born.is_some() && exe.as_deref().and_then(file_id) != born {
+            log("yardımcı dosyası değişti (güncelleme), çıkılıyor; açık tüneller sürer");
+            return Ok(0);
+        }
         // Biten çocukları topla (çıkış kodunu çocuk kendisi yazar).
         loop {
             let mut st: c_int = 0;
@@ -705,6 +726,25 @@ mod tests {
         // Developer ID Application (ara sertifika ve yaprak işaretleri).
         assert!(REQUIREMENT.contains("certificate 1[field.1.2.840.113635.100.6.2.6]"));
         assert!(REQUIREMENT.contains("certificate leaf[field.1.2.840.113635.100.6.1.13]"));
+    }
+
+    #[test]
+    fn replaced_file_has_a_new_id() {
+        let dir = std::env::temp_dir().join(format!("mg-fileid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("helper");
+        std::fs::write(&f, b"eski").unwrap();
+        let a = file_id(&f);
+        assert!(a.is_some());
+        assert_eq!(file_id(&f), a);
+        // Güncellemedeki gibi: yeni dosya yazılıp eskisinin yerine taşınır.
+        let n = dir.join("helper.new");
+        std::fs::write(&n, b"yeni surum").unwrap();
+        std::fs::rename(&n, &f).unwrap();
+        assert_ne!(file_id(&f), a);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(file_id(&f), None);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

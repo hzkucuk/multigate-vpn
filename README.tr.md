@@ -32,7 +32,8 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **Ağ çakışması uyarısı.** Uygulama yönlendirme tablosunu okur ve şu durumlarda uyarır:
   - iki tünel aynı alt ağa yönlendiriyorsa (örneğin iki müşteri de `192.168.1.0/24` kullanıyorsa),
   - bir tünel yerel ağınızla çakışıyorsa,
-  - bir ağ geçidi bütün trafiği kendi üzerinden geçiriyorsa (full tunnel).
+  - bir ağ geçidi bütün trafiği kendi üzerinden geçiriyorsa (full tunnel),
+  - bir IPsec ağ geçidi başka bir tünelin taşıdığı bir ağı, başka bir tünelin ağ geçidi adresini ya da özel olmayan (genel) bir ağı bildiriyorsa (0.8.2'de yeni, macOS). Duruma göre ağ tünele alınmaz ya da uyarıyla alınır; bkz. [IPsec rota koruması](#ipsec-rota-koruması).
 - **FortiClient'tan profil aktarma.** İlk açılışta mevcut SSL VPN profillerinizi (ad, sunucu, port, kullanıcı) ve ön paylaşımlı anahtar kullanan IPsec profillerinizi (ad, sunucu, kullanıcı, IKE sürümü, DH grubu, PFS, mod, yerel kimlik) içeri alır. FortiClient ön paylaşımlı anahtarı şifreli sakladığı için onu bir kez kendiniz girersiniz.
 - **strongSwan ile Fortinet IPsec.** IKEv1 agresif mod (isteğe bağlı ana mod), ön paylaşımlı anahtar ve XAuth, mode-config ile sanal IP ve ağ geçidinin gönderdiği split-tunnel ağları. Seçenek olarak IKEv2 de var: ön paylaşımlı anahtar ve EAP ile, yalnızca ön paylaşımlı anahtarla (0.3.1) ya da ağ geçidi sertifikası ve EAP ile (0.4.0). Sonuncusunda ağ geçidi kendini alan adına verilmiş bir Let's Encrypt sertifikasıyla kanıtlar, kullanıcı adı ve parolayla girilir, ön paylaşımlı anahtar yoktur. DH grubu (2, 5, 14, 15, 16, 19, 20, 21), PFS, yerel kimlik ve gerekirse tünelden geçecek ağlar ayarlanabilir. 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi.
 - **FortiGate kurulum rehberi.** Profil penceresinin kenar çubuğunda **FortiGate kurulum rehberi**'ne tıklayın. Dört dial-up IPsec şablonundan birini seçin (IKEv2 sertifika + EAP, IKEv2 yalnız PSK, IKEv2 PSK + EAP, IKEv1 PSK + XAuth) ve kendi değerlerinizi girin. Sayfa FortiGate CLI komutlarını ve istemcide seçilecek profil ayarlarını üretir, her şablonun hangi platformlarda denendiğini gösterir. Komutlar yerelde üretilir, hiçbir yere gönderilmez. Bkz. [docs/FORTIGATE.md](docs/FORTIGATE.md) (İngilizce).
@@ -41,11 +42,11 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 - **FortiToken / tek kullanımlık kod desteği** (SSL VPN ve OpenConnect profilleri). Profil başına açılır, bağlanmadan önce kod sorulur. IPsec profillerinde henüz yok.
 - **WireGuard yapılandırmaları güvende.** Yapılandırmayı yapıştırın ya da `.conf` dosyasını açın. Anahtar Zinciri'nde saklanır. Root olarak kabuk komutu çalıştıracak `PreUp`/`PostUp` türü satırlar reddedilir.
 - **OpenVPN profilleri** (macOS'ta 0.6.0'dan beri, Windows'ta 0.7.0'da yeni; henüz üretimdeki bir sunucuda denenmedi). `.ovpn` yapılandırmasını yapıştırın ya da dosyadan açın. Anahtar Zinciri'nde saklanır ve istemci seçeneklerinden oluşan bir izin listesiyle denetlenir: betik çalıştıran, eklenti yükleyen ya da dosya okuyan seçenekler reddedilir, sertifika ve anahtarlar satır içi (`<ca>…</ca>`) olmalıdır. Kullanıcı adı ve parola yalnızca yapılandırmada `auth-user-pass` varsa sorulur. Sunucu sertifikasını OpenVPN, yapılandırmanın kendi `<ca>` bloğuna (ya da `peer-fingerprint` satırına) göre doğrular; ilk kullanımda sertifika onayı burada yoktur. Bkz. aşağıdaki [OpenVPN sınırları](#openvpn-sınırları).
-- **IPsec profillerinde tünel DNS'i (split DNS)** (0.8.0'da yeni, yalnız macOS). Şirketin iç alan adlarını (ör. `corp.example.local`) ve DNS sunucusunu (ör. `10.0.0.10`) profile yazın. Tünel açıkken yalnızca bu alanlarla biten adlar tünelin içinden o sunucuya sorulur; öteki adlar her zamanki gibi çözülür. Bkz. [Tünel DNS'i](#tünel-dnsi).
+- **IPsec profillerinde tünel DNS'i (split DNS)** (macOS'ta 0.8.0'dan beri; Windows'ta 0.8.2'de yeni, henüz gerçek bir tünelde denenmedi). Şirketin iç alan adlarını (ör. `corp.example.local`) ve DNS sunucusunu (ör. `10.0.0.10`) profile yazın. Tünel açıkken yalnızca bu alanlarla biten adlar tünelin içinden o sunucuya sorulur; öteki adlar her zamanki gibi çözülür. Bkz. [Tünel DNS'i](#tünel-dnsi).
 - **Her profil için canlı günlük ve tünel bilgisi:** tünel IP'si, arayüz, süre ve yönlendirilen ağlar. Günlük ayrıca `~/Library/Logs/MultiGate VPN/<profil>.log` dosyasına, rota analizi sonuçları ve uyarılarla birlikte yazılır (yaklaşık 1 MiB, artı bir eski dosya).
 - **Sahipsiz tünel kalmaz.** Uygulama nasıl kapanırsa kapansın (Çık, çökme, zorla çıkma, oturumu kapatma), tünelleri de onunla birlikte iner.
 - **Profil listesinde sağ tık menüsü** (0.8.1'de yeni). Bir profile sağ tıklayın (ya da Shift+F10'a basın): **Bağlan** / **Bağlantıyı kes**, **Düzenle**, **Yeni profil** ve **Profili sil**. Silmek için menü içinde ikinci kez tıklamak gerekir.
-- **GitHub Releases üzerinden otomatik güncelleme** (0.5.1'de yeni). Uygulama açıldıktan 20 saniye sonra, ardından 6 saatte bir yeni sürüm olup olmadığına bakar. Yeni sürüm bulunursa menüde ve pencerede gösterilir; **Yükle ve yeniden başlat**'a tıklamadan hiçbir şey kurulmaz. Kurulum uygulamayı yeniden başlattığı için açık tüneller önce kapatılır. Her güncelleme imzalıdır ve imzası uygulamaya gömülü açık anahtarla eşleşmezse kurulmaz. 0.8.0'dan itibaren menüde **Güncellemeleri denetle** de var; profil penceresinin kenar çubuğunun altında uygulamanın ve çalışan yardımcının sürümü görünür (`Sürüm 0.8.0 · yardımcı 0.8.0`).
+- **GitHub Releases üzerinden otomatik güncelleme** (0.5.1'de yeni). Uygulama açıldıktan 20 saniye sonra, ardından 6 saatte bir yeni sürüm olup olmadığına bakar. Yeni sürüm bulunursa menüde ve pencerede gösterilir; **Yükle ve yeniden başlat**'a tıklamadan hiçbir şey kurulmaz. Kurulum uygulamayı yeniden başlattığı için açık tüneller önce kapatılır. Her güncelleme imzalıdır ve imzası uygulamaya gömülü açık anahtarla eşleşmezse kurulmaz. 0.8.2'den itibaren uygulama sürümü indirilen güncellemenin içinden de okur; duyurulan sürümle aynı değilse ya da kurulu sürümden yeni değilse hiçbir şey kurulmaz, tünelleriniz açık kalır. 0.8.0'dan itibaren menüde **Güncellemeleri denetle** de var; profil penceresinin kenar çubuğunun altında uygulamanın ve çalışan yardımcının sürümü görünür (`Sürüm 0.8.0 · yardımcı 0.8.0`).
 
 ## Nasıl çalışır?
 
@@ -135,13 +136,14 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 - **0.7.x'ten geçiş.** Servis ilk çalıştığında 0.7.x'in `sudoers` kuralını (`/etc/sudoers.d/multigate-vpn`) yalnızca dosya uygulamanın yazdığıyla birebir aynıysa siler, ardından eski yardımcıyı (`/usr/local/libexec/multigate-helper`) siler. Parola gerekmez. 0.1.0'dan kalan dosyalara (`fortimenu`) dokunulmaz.
 - **Güncellemeler.** Yardımcı uygulamanın parçası olduğu için güncelleme ikisini birlikte değiştirir. macOS verdiğiniz izni korur; yardımcı için ayrı bir **Güncelle** adımı ya da parola sorusu yoktur.
 - **Onar.** Servis kayıtlı olduğu hâlde yanıt vermiyorsa, örneğin izin Sistem Ayarları'nda kapatıldıysa ya da uygulamanın içindeki yardımcı değiştirildiyse, pencerede **Onar** görünür. Servisin kaydını silip yeniden kaydeder. macOS izni geri çektiyse önce Sistem Ayarları'nda yeniden izin verin.
-- **Şimdilik Mac başına tek kullanıcı.** Mac'teki her yönetici hesabı servisi kullanabilir ve servis tünelleri henüz kullanıcıya göre ayırmaz: bir yönetici, başka bir yöneticinin tünellerini görebilir ve kapatabilir. MultiGate VPN tek kullanıcılı bir Mac varsayar. Bkz. [SECURITY.md](docs/SECURITY.md) (İngilizce).
+- **Bir Mac'te birden çok kullanıcı** (0.8.2'de yeni). Mac'teki her yönetici hesabı servisi kullanabilir. Yardımcı her tüneli kimin açtığını kaydeder: uygulama yalnız sizin tünellerinizi listeler, başka bir kullanıcının tünelini kapatamaz. Profil adları ise kullanıcıya göre ayrılmaz: başka bir kullanıcının aynı profil kimliğiyle açık tüneli varken sizinki bağlanmaz, pencerede "Bu profil adıyla başka bir kullanıcının tüneli açık" yazar. Bu, yanlışlıkları önler; yöneticiler arasında bir güvenlik sınırı değildir. Eski bir yardımcının açtığı tünellerin sahibi yoktur, herkese görünür. Bkz. [SECURITY.md](docs/SECURITY.md) (İngilizce).
 
 ## Bilinmesi gerekenler
 
 - **Split tunnel isteyin.** İki tünelin aynı anda çalışabilmesi için ağ geçitlerinden hiçbiri varsayılan yolu (default route) dağıtmamalı. MultiGate VPN bu durumda uyarır.
 - **Yeniden bağlanmadan sonra IPsec (0.7.0'da düzeltildi).** Önceki sürümlerde FortiGate bağlantıyı düşürüp uygulama yeniden bağlandığında, IPsec tüneli bağlı görünürken ağına giden yol tünelin dışından gidebiliyordu; tünelin arkasındaki hiçbir yere ulaşılamıyordu. O sürümlerde bütün IPsec profillerini birden kesip yeniden bağlamak sorunu çözer. 0.7.0'dan itibaren bu rotaları yardımcı kendisi kurar, denetler ve tünel açıkken bozulursa onarır.
 - **Çakışan müşteri ağlarına** iki tünelden aynı anda ulaşılamaz. Uygulama hangi alt ağların çakıştığını gösterir; o adreslere giden trafiği tünellerden yalnızca biri taşıyabilir.
+- **0.8.2'ye güncelleme.** 0.8.2 root yardımcısını değiştirir. Yardımcı servisinde yeni yardımcı güncellemeyle birlikte gelir; ama 0.8.0 ya da 0.8.1'in başlattığı servis, tüneller onu meşgul tuttukça eski yardımcıyla çalışmayı sürdürür. **Güncellemeden sonra bir kereliğine bütün tünelleri kesin ve 40 saniye bekleyin**, sonra yeniden bağlanın. 0.8.2'den sonraki güncellemelerde servis yeni yardımcıyla kendiliğinden yeniden başlar. macOS 12'de pencerede **Güncelle** görünür ve parolanız bir kez sorulur.
 - **FortiOS 7.6.3 ve sonrası** SSL VPN tünel modunu bırakıp IPsec'e geçiyor. Bu sürümlerdeki ağ geçitleri için **Fortinet IPsec** profili kullanın. IPsec desteği 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP gerçek FortiGate'lerde denendi; IKEv2 PSK + EAP henüz denenmedi. Neyin çalışıp neyin çalışmadığını bildirirseniz seviniriz.
 - **0.4'te IPsec sınırları:**
   - FortiToken / tek kullanımlık kod henüz yok,
@@ -158,20 +160,41 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 - **Otomatik güncelleme 0.7.0 ile başlıyor.** 0.7.0, güncelleyiciyi içeren ilk yayımlanmış sürüm; ondan önceki sürümler bir kez elle güncellenmeli. Yardımcı servisiyle (macOS 13+, 0.8.0'dan itibaren) güncelleme hiç yönetici parolası istemez. `sudo` yolunda (macOS 12) root yardımcısını değiştiren bir güncellemeden sonra profil penceresinde yeniden **Güncelle** görünür ve parola bir kez sorulur.
 - **Aynı anda tek kopya** (0.7.1'de yeni). Uygulamayı yeniden açmak çalışan kopyanın penceresini öne getirir. Çalışan kopya birkaç saniye içinde yanıt vermezse (takılmışsa) kapatılır, yerine yenisi açılır.
 
+### IPsec rota koruması
+
+0.8.2'de yeni, yalnız macOS. Bir IPsec tünelinin ağlarını ağ geçidi belirler. Yardımcı bu ağları kurmadan önce açık olan diğer tünellerle karşılaştırır:
+
+- **Tünele alınmaz:** başka bir tünelin taşıdığı /16 ya da daha dar bir ağın içinde kalan ağ ve tam olarak başka bir tünelin ağ geçidi adresi olan ağ.
+- **Uyarıyla alınır:** başka bir tünelin daha geniş (/8–/15) ağının içindeki ağ (hangi tünel önce bağlanmış olursa olsun dar rota kazanır) ve özel adres alanı dışındaki genel bir ağ.
+- **Diğer ağ geçitleri korunur:** bu tünelin ağları başka bir tünelin ağ geçidini kapsıyorsa (ör. tam tünel), yardımcı o ağ geçidine yönlendiriciniz üzerinden bir rota ekler; öbür tünel çalışmaya devam eder.
+- **Kurulu ağlar kalır:** sonradan bağlanan bir tünel, açık olan bir tünelin ağlarını elinden alamaz.
+
+Bu durumlar profil penceresinde tek bir uyarı olarak görünür. Yardımcı diğer tünellerin ağ geçitlerini strongSwan'da, kendi başlattığı motorların bağlantılarında, OpenVPN'in günlüğünde ve WireGuard (wireguard-go) arayüzlerinde bulur. Apple'ın NetworkExtension çatısıyla yazılmış VPN uygulamalarının (resmî WireGuard uygulaması, FortiClient) ağ geçitlerini göremez. Bir tünel sonradan açılır ve ağ geçidi bu tünelin zaten kurduğu ağların altında kalırsa o ağ geçidine koruma rotası kurulmaz. Bkz. [SECURITY.md](docs/SECURITY.md#known-trade-offs) (İngilizce).
+
 ### Tünel DNS'i
 
-0.8.0'da yeni. Yalnızca **IPsec** profillerinde ve yalnızca macOS'ta. Windows (NRPT kuralları) ve diğer motorlar [yol haritasında](docs/ROADMAP.md).
+macOS'ta 0.8.0'da, Windows'ta 0.8.2'de yeni (bkz. [Windows'ta tünel DNS'i](#windowsta-tünel-dnsi)). Yalnızca **IPsec** profillerinde; diğer motorlar [yol haritasında](docs/ROADMAP.md).
 
 Uygulama ağ geçidinin gönderdiği DNS sunucularını uygulamaz (FortiGate IKEv2 kurulumları çoğu zaman hiç göndermez). Bu yüzden şirketin alan adı altındaki adlar her zamanki DNS'inizle çözülür; dış adrese çıkabilir ya da hiç çözülmeyebilir. Tünel DNS'i yalnızca bu adları tünelin içinden şirketin DNS sunucusuna sorar.
 
 - **Alanlar.** Profil penceresinde: **Tünel DNS'i: alan adları** (en çok 8 alan, ör. `corp.example.local`) ve **DNS sunucusu** (bir ya da iki IPv4 adresi, ör. `10.0.0.10`). İkisi birlikte gerekir, ya da hiçbiri. Tek etiketli alanlar (`corp`, `lan`) ve ASCII dışı karakter içeren (IDN) alan adları desteklenmiyor.
 - **Nasıl çalışır?** Tünel açılınca yardımcı her alan için `nameserver` satırları içeren bir `/etc/resolver/<alan>` dosyası yazar. macOS o alanla biten adları bu sunucuya sorar; öteki adlar her zamanki gibi çözülür. Tünel kapanınca dosyalar silinir. Çökme ya da elektrik kesintisinden kalan dosyalar yardımcı servisi bir sonraki başladığında ya da bir IPsec tüneli açılırken veya kapanırken silinir.
 - **Ağ geçidinin adı.** Bir alan profilin kendi ağ geçidi adını kapsayamaz: ağ geçidi `vpn.example.com` ise `example.com` eklenemez, çünkü bağlantı düşünce yeniden bağlanmak için ad yalnızca tünelden ulaşılan bir sunucuya sorulurdu. `corp.example.local` olur.
-- **Sunucu tünelin içinde olmalı.** Bir DNS sunucusu tünelin taşıdığı ağların içinde değilse tünel DNS'i kurulmaz, günlükte uyarı görünür. Tünel açık kalır.
+- **Sunucu tünelin içinde olmalı.** Bir DNS sunucusu tünelin taşıdığı ağların içinde değilse tünel DNS'i kurulmaz, günlükte uyarı görünür. Tünel açık kalır. 0.8.2'den itibaren yalnız tünelin gerçekten kurduğu ağlar sayılır, başka bir tünele bırakılan ağlar sayılmaz.
 - **Sunucu denetimi** (0.8.1'de yeni). Tünel açılınca uygulama, listedeki her sunucuya, ona giden yol tünelden geçiyorsa, tek bir DNS sorusu gönderir. Sunucu yanıt vermezse ya da tünelden ulaşılmıyorsa profil penceresinde uyarı görünür (sık rastlanan sebep: DNS sunucusu yerine bir web sunucusunun adresinin yazılması).
 - **Değişiklikler sonraki bağlantıda geçerli olur.** Bağlı bir profili kaydetmek tünelini yeniden kurmaz; bağlantıyı kesip yeniden bağlanın. 0.8.1'den itibaren pencere kaydederken bunu söyler.
 - **Başka dosyalara dokunulmaz.** Her dosya bir işaret satırıyla başlar (`# multigate-vpn <profil>`). `/etc/resolver` içinde bu profilin işaretini taşımayan bir dosya (sizin, başka bir programın ya da başka bir profilin) değiştirilmez; bunun yerine günlükte uyarı görünür.
 - **Denetlemek.** `scutil --dns` etkin çözücüleri listeler. `dig` ve `nslookup` `/etc/resolver`'ı kullanmaz; `dscacheutil -q host -a name <ad>` ya da `ping` ile deneyin.
+
+#### Windows'ta tünel DNS'i
+
+0.8.2'de yeni. **Henüz gerçek bir tünelde denenmedi**: sanal makinede yalnızca Windows'un kuralları geri okuduğu doğrulandı (`Get-VpnConnectionTrigger -ConnectionName MultiGate-<profil kimliği>`).
+
+- **Alanlar** macOS'takiyle aynı, IPsec profillerinde.
+- **Nasıl çalışır?** Uygulama alan adlarını ve sunucuları, kendi telefon defterinizdeki profilin VPN girdisine NRPT kuralları olarak yazar. Windows bunları tünel açıkken uygular, kapanınca kaldırır. Yönetici yetkisi gerekmez.
+- **Aynı alan iki profilde.** Önce bağlanan profil kullanır; diğer profilde uyarı görünür.
+- **Sunucu tünelin içinde olmalı.** Bağlanınca uygulama her DNS sunucusuna giden yolun tünelden geçtiğini denetler. Geçmeyen bir sunucu varsa kuralları siler ve iç adlar tünel dışına sorulmasın diye bağlantıyı bir hatayla **keser**. Sunucuyu düzeltin ya da tünel DNS'i ayarlarını kaldırın. 0.8.1'deki DNS sorusu denemesi yalnız macOS'ta çalışır.
+- **Denetlemek.** Tünel açıkken PowerShell'de `Get-DnsClientNrptPolicy` etkin NRPT kurallarını listeler.
 
 ### OpenVPN sınırları
 
@@ -205,6 +228,7 @@ Windows sürümü bir önizleme. Releases sayfasındaki yükleyiciler kod imzal�
 - **VPN girdileri.** Her profil, kendi telefon defterinizde (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`) `MultiGate-<profil kimliği>` adlı bir girdi alır. Bu girdi Windows'un VPN ayarlarında görünür. Profil uygulamada silinince girdi de silinir.
 - **Parola** Windows Kimlik Bilgisi Yöneticisi'nde saklanır ve tünel sürecine stdin'den verilir, asla argüman olarak verilmez.
 - **Kopmalar** Windows'un RAS kopma bildirimiyle algılanır; yedek olarak durum 3 saniyede bir yoklanır. Yanlış parola (RAS hatası 645) otomatik yeniden denemeyi durdurur.
+- **Tünel DNS'i** (0.8.2'de yeni, henüz gerçek bir tünelde denenmedi) VPN girdisindeki NRPT kurallarıyla; bkz. [Windows'ta tünel DNS'i](#windowsta-tünel-dnsi).
 
 **Denendi:** Windows 11 ARM sanal makinede, iki gerçek FortiGate'e (iki farklı ağ geçidi) aynı anda bağlanıldı. Split rotalar doğruydu, trafik geçti.
 
@@ -227,6 +251,7 @@ Windows sürümü bir önizleme. Releases sayfasındaki yükleyiciler kod imzal�
 - uygulamanın Windows arayüzü yalnızca sanal makinede, uzaktan sürülerek denendi; gerçek bir bilgisayarda elle denenmedi,
 - Windows'ta OpenVPN üretimdeki bir OpenVPN sunucusunda denenmedi,
 - yönetici olmayan bir hesapta bir kerelik grup ekleme denenmedi,
+- tünel DNS'i (NRPT kuralları) gerçek bir tünelde denenmedi ve Windows'ta DNS sorusu denemesi yok (yalnız rota denetimi var),
 - Windows'ta rota çakışma analizi yok, bu yüzden tam tünel ya da çakışma uyarısı da yok,
 - FortiClient'tan profil aktarma yalnızca macOS'ta,
 - yükleyiciler kod imzalı değil, x64 yükleyicisi henüz denenmedi.

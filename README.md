@@ -32,7 +32,8 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **Network conflict detection.** The app reads the routing table and warns you when:
   - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
   - a tunnel overlaps your local LAN,
-  - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic.
+  - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic,
+  - an IPsec gateway announces a network that another tunnel already carries, another tunnel's gateway address, or a public network (new in 0.8.2, macOS). Depending on the case, the network is left out of the tunnel or installed with a warning; see [IPsec route protection](#ipsec-route-protection).
 - **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user) and IPsec profiles that use a pre-shared key (name, gateway, user, IKE version, DH group, PFS, mode, local ID). FortiClient stores the pre-shared key encrypted, so you type it in once yourself.
 - **Fortinet IPsec through strongSwan.** IKEv1 aggressive mode (main mode optional) with a pre-shared key and XAuth, a virtual IP through mode-config, and the split-tunnel networks the gateway sends. IKEv2 is available as an option, with a pre-shared key and EAP, with the pre-shared key alone (0.3.1), or with a gateway certificate and EAP (0.4.0): the gateway proves itself with a Let's Encrypt certificate for its domain name, users sign in with a username and password, and there is no pre-shared key. You can set the DH group (2, 5, 14, 15, 16, 19, 20, 21), PFS, the local ID and, if needed, the networks that go through the tunnel. New in 0.3. IKEv1 with XAuth, IKEv2 with the pre-shared key alone and IKEv2 with certificate + EAP have been tested against real FortiGates; IKEv2 with PSK + EAP has not yet.
 - **FortiGate setup guide.** Click **FortiGate kurulum rehberi** (FortiGate setup guide) in the sidebar of the profile window. Pick one of four dial-up IPsec templates (IKEv2 certificate + EAP, IKEv2 PSK only, IKEv2 PSK + EAP, IKEv1 PSK + XAuth) and enter your values. The page generates the FortiGate CLI commands and the matching client profile settings, and shows which platforms each template has been tested on. The commands are built locally and are not sent anywhere. See [docs/FORTIGATE.md](docs/FORTIGATE.md).
@@ -41,11 +42,11 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **FortiToken / OTP support** for SSL VPN and OpenConnect profiles. Turn it on per profile and the app asks for the code before connecting. IPsec profiles do not support it yet.
 - **WireGuard configs stay safe.** Paste a config or open a `.conf` file. It is stored in the Keychain, and `PreUp`/`PostUp`-style hooks, which would run shell commands as root, are refused.
 - **OpenVPN profiles** (macOS since 0.6.0, Windows new in 0.7.0; not yet tested against a production server). Paste a `.ovpn` config or open the file. It is stored in the Keychain and checked against an allow-list of client options: options that run scripts, load plugins or read files are refused, and certificates and keys must be inline (`<ca>…</ca>`). The app asks for a username and password only if the config contains `auth-user-pass`. The server certificate is checked by OpenVPN against the config's own `<ca>` (or `peer-fingerprint`), not through the trust-on-first-use prompt. See [OpenVPN limits](#openvpn-limits) below.
-- **Tunnel DNS (split DNS) for IPsec profiles** (new in 0.8.0, macOS only). List the company's internal domains (for example `corp.example.local`) and its DNS server (for example `10.0.0.10`) in the profile. While the tunnel is up, only names under those domains are sent to that server through the tunnel; every other name resolves as usual. See [Tunnel DNS](#tunnel-dns).
+- **Tunnel DNS (split DNS) for IPsec profiles** (macOS since 0.8.0; Windows new in 0.8.2, not yet tried through a real tunnel). List the company's internal domains (for example `corp.example.local`) and its DNS server (for example `10.0.0.10`) in the profile. While the tunnel is up, only names under those domains are sent to that server through the tunnel; every other name resolves as usual. See [Tunnel DNS](#tunnel-dns).
 - **Live log and tunnel details** for each profile: tunnel IP, interface, uptime and routed networks. The log is also written to `~/Library/Logs/MultiGate VPN/<profile>.log` (kept to about 1 MiB plus one older file), together with route-analysis results and warnings.
 - **No orphaned tunnels.** However the app ends (Quit, a crash, Force Quit, logging out), its tunnels go down with it.
 - **Right-click menu in the profile list** (new in 0.8.1). Right-click a profile (or press Shift+F10) for **Bağlan** / **Bağlantıyı kes** (Connect / Disconnect), **Düzenle** (Edit), **Yeni profil** (New profile) and **Profili sil** (Delete profile). Deleting asks for a second click inside the menu.
-- **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it. From 0.8.0 the menu also has **Güncellemeleri denetle** (Check for updates), and the bottom of the profile window's sidebar shows the app's version and the running helper's version (`Sürüm 0.8.0 · yardımcı 0.8.0`).
+- **Automatic updates from GitHub Releases** (new in 0.5.1). The app checks for a new version 20 seconds after it starts and every 6 hours after that. When one is found, the menu and the window show it; nothing is installed until you click **Yükle ve yeniden başlat** (Install and restart). Installing restarts the app, so your open tunnels are closed first. Every update is signed, and the app installs it only if the signature matches the public key built into it. From 0.8.2 the app also reads the version from inside the downloaded update and installs it only if it matches the announced version and is newer than the installed one; otherwise nothing is installed and your tunnels stay up. From 0.8.0 the menu also has **Güncellemeleri denetle** (Check for updates), and the bottom of the profile window's sidebar shows the app's version and the running helper's version (`Sürüm 0.8.0 · yardımcı 0.8.0`).
 
 ## How it works
 
@@ -135,13 +136,14 @@ Move the app to `/Applications` if you want to keep it.
 - **Upgrading from 0.7.x.** The first time the service runs, it removes the 0.7.x `sudoers` rule (`/etc/sudoers.d/multigate-vpn`), but only if the file is exactly what the app wrote, and then the old helper (`/usr/local/libexec/multigate-helper`). No password is needed. Files from 0.1.0 (`fortimenu`) are not touched.
 - **Updates.** The helper is part of the app, so an update replaces both. macOS keeps your approval, and there is no separate **Update** step or password prompt for the helper.
 - **Onar (Repair).** If the service is registered but does not answer, for example because the approval was turned off in System Settings or the helper inside the app was modified, the window shows **Onar**. It unregisters and registers the service again. If macOS withdrew the approval, allow it again in System Settings first.
-- **One user per Mac, for now.** Every administrator account on the Mac can use the service, and the service does not yet keep tunnels apart by user: one administrator can see and close another's tunnels. MultiGate VPN assumes a Mac with one user. See [SECURITY.md](docs/SECURITY.md).
+- **Several users on one Mac** (new in 0.8.2). Every administrator account on the Mac can use the service. The helper records who opened each tunnel: the app lists only your own tunnels, and it cannot close another user's tunnel. Profile names are not kept apart per user, though: while another user has a tunnel open under the same profile id, yours does not connect, and the window says "Bu profil adıyla başka bir kullanıcının tüneli açık" (another user's tunnel is open under this profile name). This prevents mistakes; it is not a security boundary between administrators. Tunnels opened by an older helper have no owner and are visible to everyone. See [SECURITY.md](docs/SECURITY.md).
 
 ## Good to know
 
 - **Ask for split tunnelling.** Two tunnels can only coexist if neither gateway pushes a default route. MultiGate VPN warns you when one does.
 - **IPsec after a reconnect (fixed in 0.7.0).** In earlier versions, after a FortiGate dropped and the app reconnected, an IPsec tunnel could show as connected while its network was routed past the tunnel, so nothing behind it was reachable. Disconnecting every IPsec profile at once and connecting again fixes it there. From 0.7.0 the helper installs and checks these routes itself and repairs them while the tunnel is up.
 - **Overlapping customer networks** cannot be reached through two tunnels at once. The app shows which subnets clash, and only one tunnel can carry traffic to them.
+- **Updating to 0.8.2.** 0.8.2 changes the root helper. With the helper service, the update brings the new helper with it, but a service started by 0.8.0 or 0.8.1 keeps running the old helper while tunnels keep it busy. **Once after the update, disconnect every tunnel and wait 40 seconds**, then connect again. From 0.8.2 on, the service restarts with the new helper by itself after an update. On macOS 12 the window shows **Güncelle** (Update) and asks for your password once.
 - **FortiOS 7.6.3 and later** are dropping SSL VPN tunnel mode in favour of IPsec. For gateways on those releases, use a **Fortinet IPsec** profile. IPsec support is new in 0.3. IKEv1 with XAuth, IKEv2 with the pre-shared key alone and IKEv2 with certificate + EAP have been tested against real FortiGates; IKEv2 with PSK + EAP has not yet. Please report what works and what does not.
 - **IPsec limits in 0.4:**
   - no FortiToken / OTP yet,
@@ -158,20 +160,41 @@ Move the app to `/Applications` if you want to keep it.
 - **Automatic updates start with 0.7.0.** 0.7.0 is the first published release with the updater, so versions before it must be updated by hand once. With the helper service (macOS 13+, from 0.8.0) an update never asks for the administrator password. On the `sudo` path (macOS 12), an update that changes the root helper shows **Güncelle** (Update) in the profile window again and asks for the password once.
 - **One copy at a time** (new in 0.7.1). Opening the app again brings the running copy's window to the front. If the running copy does not answer within a few seconds (it is frozen), it is closed and the new one takes its place.
 
+### IPsec route protection
+
+New in 0.8.2, macOS only. The networks of an IPsec tunnel come from the gateway. Before installing them, the helper compares them with the other tunnels that are up:
+
+- **Left out:** a network that lies inside a /16 or narrower network another tunnel already carries, and a network that is exactly another tunnel's gateway address.
+- **Installed, with a warning:** a network inside a wider (/8 to /15) network of another tunnel (the narrower route wins, whichever tunnel connected first), and a public network outside private address space.
+- **Other gateways protected:** when this tunnel's networks cover another tunnel's gateway (for example, a full tunnel), the helper adds a route to that gateway through your router, so the other tunnel keeps working.
+- **Installed networks stay:** a tunnel that connects later cannot take networks away from a tunnel that is already up.
+
+These cases appear together as one warning in the profile window. The helper finds other tunnels' gateways in strongSwan, in the connections of the engines it started, in OpenVPN's log and in WireGuard (wireguard-go) interfaces. It cannot see the gateways of VPN apps built on Apple's NetworkExtension, such as the official WireGuard app or FortiClient. If a tunnel comes up later and its gateway lies under networks this tunnel already installed, that gateway gets no protection route. See [SECURITY.md](docs/SECURITY.md#known-trade-offs).
+
 ### Tunnel DNS
 
-New in 0.8.0. Only for **IPsec** profiles, and only on macOS. Windows (NRPT rules) and the other engines are on the [roadmap](docs/ROADMAP.md).
+New in 0.8.0 on macOS, and in 0.8.2 on Windows (see [Tunnel DNS on Windows](#tunnel-dns-on-windows)). Only for **IPsec** profiles; the other engines are on the [roadmap](docs/ROADMAP.md).
 
 The app does not apply DNS servers that a gateway sends (and FortiGate IKEv2 setups often send none), so names under the company's domain are resolved by your normal DNS. They may resolve to a public address or not at all. Tunnel DNS sends just those names to the company's DNS server, through the tunnel.
 
 - **Fields.** In the profile window: **Tünel DNS'i: alan adları** (up to 8 domains, for example `corp.example.local`) and **DNS sunucusu** (one or two IPv4 addresses, for example `10.0.0.10`). Both are needed, or neither. Single-label domains (`corp`, `lan`) and internationalized (non-ASCII) domain names are not supported.
 - **How it works.** When the tunnel is up, the helper writes one `/etc/resolver/<domain>` file per domain, with `nameserver` lines. macOS then asks that server for names ending in that domain; every other name is resolved as usual. When the tunnel goes down, the files are removed. Files left behind by a crash or a power cut are removed when the helper service next starts, or when an IPsec tunnel starts or stops.
 - **Gateway name.** A domain may not cover the profile's own gateway name: with the gateway `vpn.example.com` you cannot add `example.com`, because reconnecting after a drop would ask a DNS server that is only reachable through the tunnel. `corp.example.local` is fine.
-- **Server inside the tunnel.** If a DNS server is not inside the networks the tunnel carries, tunnel DNS is not set up and the log shows a warning. The tunnel itself stays up.
+- **Server inside the tunnel.** If a DNS server is not inside the networks the tunnel carries, tunnel DNS is not set up and the log shows a warning. The tunnel itself stays up. From 0.8.2 this counts only networks the tunnel actually installed, not networks left to another tunnel.
 - **Server check** (new in 0.8.1). Once the tunnel is up, the app sends one DNS query to each listed server, only if the route to it goes through the tunnel. If a server does not answer, or is not reached through the tunnel, the profile window shows a warning (a common cause: the address of a web server was entered instead of the DNS server).
 - **Changes apply on the next connect.** Saving a connected profile does not rebuild its tunnel; disconnect and connect again. From 0.8.1 the window says so when you save.
 - **Other files are left alone.** Each file starts with a marker line (`# multigate-vpn <profile>`). A file in `/etc/resolver` without this profile's marker, written by you, another program or another profile, is not changed; the log shows a warning instead.
 - **Checking.** `scutil --dns` lists the active resolvers. `dig` and `nslookup` do not use `/etc/resolver`, so test with `dscacheutil -q host -a name <name>` or `ping`.
+
+#### Tunnel DNS on Windows
+
+New in 0.8.2. **Not yet tried through a real tunnel**: in a virtual machine it was only checked that Windows reads the rules back (`Get-VpnConnectionTrigger -ConnectionName MultiGate-<profile id>`).
+
+- **Same fields** as on macOS, for IPsec profiles.
+- **How it works.** The app writes the domains and servers into the profile's VPN entry in your own phone book, as NRPT rules. Windows applies them while the tunnel is up and removes them when it goes down. No administrator rights are needed.
+- **Same domain in two profiles.** The profile that connects first uses it; the other profile shows a warning.
+- **Server inside the tunnel.** Once connected, the app checks that the route to every DNS server goes through the tunnel. If one does not, it clears the rules and **disconnects** with an error, so that internal names are never sent outside the tunnel. Correct the server, or remove the tunnel DNS settings. The DNS query probe from 0.8.1 runs only on macOS.
+- **Checking.** `Get-DnsClientNrptPolicy` in PowerShell lists the active NRPT rules while the tunnel is up.
 
 ### OpenVPN limits
 
@@ -205,6 +228,7 @@ The Windows version is a preview. The installers on the Releases page are not co
 - **VPN entries.** Each profile gets an entry named `MultiGate-<profile id>` in your own phone book (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`). It shows up in Windows' VPN settings. Deleting the profile in the app deletes the entry.
 - **Password** is kept in Windows Credential Manager and handed to the tunnel process on stdin, never as an argument.
 - **Disconnects** are detected through Windows' RAS disconnect notification, with a status check every 3 seconds as a fallback. A wrong password (RAS error 645) stops the automatic retries.
+- **Tunnel DNS** (new in 0.8.2, not yet tried through a real tunnel) through NRPT rules in the VPN entry; see [Tunnel DNS on Windows](#tunnel-dns-on-windows).
 
 **Tested:** in a Windows 11 ARM virtual machine, connected to two real FortiGates (two different gateways) at the same time. The split routes were correct and traffic passed.
 
@@ -227,6 +251,7 @@ New in 0.7.0. The same config rules apply as on macOS (see [OpenVPN limits](#ope
 - the app's Windows interface has been tried only in a virtual machine, driven remotely, not by hand on a real PC,
 - OpenVPN on Windows has not been tried against a production OpenVPN server,
 - the one-time group setup for an account that is not an administrator has not been tried,
+- tunnel DNS (NRPT rules) has not been tried through a real tunnel, and Windows has no DNS query probe (only the route check),
 - there is no route-conflict analysis on Windows, so there is no full-tunnel or overlap warning,
 - FortiClient profile import is macOS-only,
 - the installers are not code-signed, and the x64 installer has not been tried yet.

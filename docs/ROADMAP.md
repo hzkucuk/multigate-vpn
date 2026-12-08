@@ -5,20 +5,23 @@
 - [x] Signed and notarized `.dmg` release (0.7.0)
 - [ ] Homebrew cask
 - [x] Privileged helper through `SMAppService` instead of a sudoers rule (0.8.0, macOS 13+; see the [design note](design/0.8.0-privileged-daemon.md))
-- [ ] Helper service: per-user scoping. Today every administrator account can use the service, and `status` and `disconnect` see every user's tunnels. Record the caller's uid with each tunnel and limit both commands to it.
+- [x] Helper: per-user scoping (0.8.2). Each tunnel records the uid of the user who opened it; `status` shows only the caller's tunnels, and another user's tunnel cannot be opened or closed under the same profile id. This is scoping, not a security boundary.
+- [ ] Helper: per-user profile id namespaces, so two users can use the same profile id at the same time
 - [ ] Helper service: field test on macOS 13 and 14 and on an Intel Mac (the tests so far ran on macOS 27.2, Apple Silicon), and an update from 0.8.0 to a later version through the updater
-- [ ] IPsec routes: refuse gateway selectors that fall inside another tunnel's routes or cover another tunnel's gateway (see SECURITY.md, "Routes announced by an IPsec gateway")
-- [ ] Updater: check the installed bundle's version against `latest.json`, so an older signed release cannot be installed as a newer one
-- [ ] 0.9.0: drop the `sudo` path and require macOS 13. First check that the updater does not offer 0.9.0 to macOS 12.
+- [x] IPsec routes: refuse gateway selectors that fall inside another tunnel's narrow routes or equal another tunnel's gateway, and add exception routes for other tunnels' gateways under wider selectors (0.8.2; see SECURITY.md, "Routes announced by an IPsec gateway")
+- [ ] IPsec routes: exception routes for gateways of tunnels that come up later under a wide selector already installed, and gateways of NetworkExtension VPNs (official WireGuard app, FortiClient)
+- [x] Updater: read the version from inside the signed download and refuse anything that does not match `latest.json` or is not newer than the installed version (0.8.2; protects updates made by 0.8.2 and later)
+- [ ] 0.9.0: drop the `sudo` path and require macOS 13. Kept in 0.8.2, because the updater cannot yet hold 0.9.0 back from Macs on macOS 12.
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
-- [ ] Per-profile options: extra routes, a custom `pppd` interface name (DNS servers and domains: done for IPsec on macOS in 0.8.0, see below)
+- [ ] Per-profile options: extra routes, a custom `pppd` interface name (DNS servers and domains: done for IPsec on macOS in 0.8.0 and on Windows in 0.8.2, see below)
 - [ ] Launch at login, and auto-reconnect
 - [ ] OpenConnect: multi-step logins and SAML (`--external-browser`)
 - [ ] WireGuard: show the latest handshake, and import QR codes
 - [ ] Fortinet IPsec: FortiToken / OTP, client certificates, and gateways that identify themselves with a domain name (FortiGate `localid` set) in certificate + EAP mode
 - [x] Tunnel DNS (split DNS through `/etc/resolver`) for IPsec profiles on macOS (0.8.0)
 - [ ] Tunnel DNS for OpenVPN, WireGuard (instead of `wg-quick`'s global DNS) and OpenConnect on macOS
-- [ ] Tunnel DNS on Windows, through NRPT rules
+- [x] Tunnel DNS on Windows for IPsec profiles, through NRPT rules in the VPN entry (0.8.2, not yet tried through a real tunnel)
+- [ ] Tunnel DNS on Windows: try it through a real tunnel (the route check that the server is inside the tunnel is done in 0.8.2; the DNS query probe that macOS has is not)
 - [ ] Apply the DNS servers and domains that gateways send, through the same mechanism
 
 ## More VPN protocols
@@ -42,6 +45,7 @@ macOS is available today. The other platforms come in this order, and all of the
    - **OpenVPN** (new in 0.7.0), through the Interactive Service of the official OpenVPN Community client (2.7 or later), which the user installs. Tested in a Windows 11 ARM virtual machine against a test server: connect, disconnect, wrong password, two tunnels at once.
 
    - [x] OpenVPN on Windows (0.7.0, limited testing so far)
+   - [x] Tunnel DNS for IPsec profiles through NRPT rules (0.8.2, not yet tried through a real tunnel)
    - [ ] Try the Windows interface (window, notification area icon) by hand, including OpenVPN profiles
    - [ ] OpenVPN on Windows against a production server, and the one-time group setup on an account that is not an administrator
    - [ ] Route-conflict analysis on Windows

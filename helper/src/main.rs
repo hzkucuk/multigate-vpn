@@ -59,6 +59,7 @@ mod daemon;
 mod dns;
 mod ipsec;
 mod ovpn;
+mod peers;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN_DIR: &str = "/var/run/multigate-vpn";
@@ -83,6 +84,12 @@ fn main() -> ExitCode {
             Err(_) => ExitCode::from(2),
         };
     }
+    let (euid, uid) = unsafe { (libc::geteuid(), libc::getuid()) };
+    set_caller(sudo_caller(
+        euid,
+        uid,
+        std::env::var("SUDO_UID").ok().as_deref(),
+    ));
     ExitCode::from(dispatch(&args))
 }
 
@@ -345,10 +352,16 @@ pub fn wg_value_ok(key: &str, v: &str) -> bool {
     }
 }
 
+/// `lock_id` kilidi hemen alamazsa bu kadar kez, aralarında bu kadar
+/// bekleyerek yeniden dener (toplam ≈200 ms). `id_busy` yoklaması
+/// (`status`, öbür yardımcıların sahiplik denetimleri) kilidi bir anlığına
+/// tutar; ona denk gelen bir bağlantı "işlem sürüyor" diye reddedilmesin.
+const LOCK_TRIES: u32 = 5;
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
 /// Aynı profil için aynı anda iki işlem yürümesin. Dönen dosya açık
 /// kaldıkça kilit tutulur.
 fn lock_id(id: &str) -> R<fs::File> {
-    use std::os::fd::AsRawFd;
     let f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -356,10 +369,25 @@ fn lock_id(id: &str) -> R<fs::File> {
         .mode(0o600)
         .open(Path::new(RUN_DIR).join(format!("{id}.lock")))
         .map_err(|e| format!("kilit dosyası açılamadı: {e}"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("bu profil için başka bir bağlantı işlemi sürüyor".into());
+    if flock_retry(&f, LOCK_TRIES, LOCK_RETRY) {
+        Ok(f)
+    } else {
+        Err("bu profil için başka bir bağlantı işlemi sürüyor".into())
     }
-    Ok(f)
+}
+
+/// Özel kilidi `tries` kez, aralarında `wait` bekleyerek dener.
+fn flock_retry(f: &fs::File, tries: u32, wait: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    for i in 0..tries {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return true;
+        }
+        if i + 1 < tries {
+            thread::sleep(wait);
+        }
+    }
+    false
 }
 
 /// Profilin kilidini şu an başka bir yardımcı tutuyor mu?
@@ -499,19 +527,214 @@ fn read_pid(id: &str) -> Option<i32> {
     fs::read_to_string(pid_file(id)).ok()?.trim().parse().ok()
 }
 
-/// WireGuard tüneli açıksa gerçek arayüz adını (utunN) döner.
-fn wg_iface(id: &str) -> Option<String> {
+/// Etiketin (`wg_name`) WireGuard arayüzü açıksa gerçek adı (utunN);
+/// hangi profilin açtığına bakmaz (bkz. `wg_iface`).
+fn wg_label_iface(id: &str) -> Option<String> {
     let name = fs::read_to_string(format!("/var/run/wireguard/{}.name", wg_name(id))).ok()?;
     let iface = name.trim().to_string();
     let sock = format!("/var/run/wireguard/{iface}.sock");
     (iface.starts_with("utun") && Path::new(&sock).exists()).then_some(iface)
 }
 
+/// Bu profilin WireGuard tüneli açıksa arayüzü (utunN). Etiket bir
+/// özetten türediği için başka bir profille çakışabilir: işaret (`.wgid`)
+/// bu kimliği taşımıyorsa arayüz ve yapılandırma bu profilin sayılmaz.
+fn wg_iface(id: &str) -> Option<String> {
+    if !wg_owned(id) {
+        return None;
+    }
+    wg_label_iface(id)
+}
+
+fn wg_marker_path(id: &str) -> PathBuf {
+    Path::new(RUN_DIR).join(wg_marker_name(id))
+}
+
+/// İşaretteki kimlik (en çok 256 bayt okunur).
+fn read_wg_marker(id: &str) -> Option<String> {
+    let mut text = String::new();
+    fs::File::open(wg_marker_path(id))
+        .and_then(|f| f.take(256).read_to_string(&mut text))
+        .ok()?;
+    Some(text)
+}
+
+/// Etiketin işareti bu profili mi gösteriyor?
+fn wg_owned(id: &str) -> bool {
+    wg_marker_matches(read_wg_marker(id).as_deref(), id)
+}
+
+/// Etiket başka bir profilde mi? Etiketin arayüzü ya da yapılandırması
+/// duruyor ve işaret bu kimliği taşımıyor (başka kimlik ya da işaret yok).
+/// Arayüzü ve yapılandırması kalmamış eski bir işaret etiketi tutmaz.
+fn wg_label_taken(marker: Option<&str>, id: &str, iface_or_conf: bool) -> bool {
+    iface_or_conf && !wg_marker_matches(marker, id)
+}
+
 fn ensure_not_running(id: &str) -> R<()> {
     if read_pid(id).is_some_and(is_tunnel) || wg_iface(id).is_some() {
+        if foreign(caller(), read_owner(id)) {
+            return Err(FOREIGN.into());
+        }
         return Err("bu profil zaten bağlı".into());
     }
     Ok(())
+}
+
+// ---------- kullanıcı kapsamı ----------
+//
+// Her tünelin yanında, onu açan kullanıcının uid'si `<id>.owner` dosyasında
+// durur (root'a ait 0700 dizinde, 0600). `status` yalnız çağıranın
+// tünellerini gösterir; başka bir kullanıcının tüneli aynı profil kimliğiyle
+// açılamaz ve kesilemez. Kapsam bir güvenlik sınırı değildir (çağıranlar
+// zaten yöneticidir); bir kullanıcının, diğerinin tünelini yanlışlıkla
+// görmesini ya da kesmesini önler.
+
+const FOREIGN: &str = "Bu profil adıyla başka bir kullanıcının tüneli açık";
+
+/// Çağıranın uid'si; süreç başında bir kez ayarlanır. `None`: kapsam yok
+/// (root doğrudan çalıştırdı), her şey görünür.
+static CALLER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
+/// Yalnız `main` (sudo yolu) ya da servisin çocuğu (`daemon::serve`)
+/// çağırır; ikinci çağrı yok sayılır, değer sonradan değiştirilemez.
+fn set_caller(uid: Option<u32>) {
+    let _ = CALLER.set(scope(uid));
+}
+
+/// root (uid 0) kapsamsızdır: her tüneli görür.
+fn scope(uid: Option<u32>) -> Option<u32> {
+    uid.filter(|&u| u != 0)
+}
+
+fn caller() -> Option<u32> {
+    CALLER.get().copied().flatten()
+}
+
+/// sudo yolunda çağıran: `SUDO_UID`'yi sudo kendisi koyar (kullanıcının
+/// verdiği değerin üzerine yazar); onu değiştirebilen biri zaten root'tur.
+/// Süreç root değilse gerçek uid kullanılır.
+fn sudo_caller(euid: u32, uid: u32, sudo_uid: Option<&str>) -> Option<u32> {
+    if euid != 0 {
+        return Some(uid);
+    }
+    sudo_uid.and_then(parse_uid)
+}
+
+fn parse_uid(s: &str) -> Option<u32> {
+    let s = s.trim();
+    (!s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn owner_file(id: &str) -> PathBuf {
+    Path::new(RUN_DIR).join(format!("{id}.owner"))
+}
+
+/// Tünelin kayıtlı sahibi. Kayıt yoksa ya da bozuksa `None` (sahipsiz:
+/// kapsamdan önce açılmış ya da root'un açtığı tünel, herkese görünür).
+fn read_owner(id: &str) -> Option<u32> {
+    let mut s = String::new();
+    fs::File::open(owner_file(id))
+        .ok()?
+        .take(16)
+        .read_to_string(&mut s)
+        .ok()?;
+    parse_uid(&s)
+}
+
+/// Kayıtlı sahip, çağırandan başka bir kullanıcı mı? Kapsamsız çağıran
+/// (root) ya da sahipsiz tünel için hayır.
+fn foreign(caller: Option<u32>, owner: Option<u32>) -> bool {
+    matches!((caller, owner), (Some(c), Some(o)) if c != o)
+}
+
+/// `status` satırının ilk sözcüğü profil kimliğidir ("<id> pid N",
+/// "<id> wg utunN", "<id> ipsec utunN|-").
+fn line_visible(line: &str, caller: Option<u32>, owner: impl Fn(&str) -> Option<u32>) -> bool {
+    match line.split_whitespace().next() {
+        Some(id) => !foreign(caller, owner(id)),
+        None => true,
+    }
+}
+
+/// Profilin tüneli açık ya da açılmakta mı? (Kilidi bir bekçi tutuyor,
+/// motor süreci yaşıyor, WireGuard arayüzü duruyor ya da charon'da bu
+/// kimlikle yüklü bir IPsec bağlantısı var; bekçisi ölmüş, sahipsiz kalan
+/// bağlantı da sayılır.) `claim`, `disconnect` ve `status`taki sahiplik
+/// temizliği aynı tanımı kullanır. charon'a yalnız vici soketi varsa
+/// sorulur (bkz. `ipsec::loaded`); charon başlatılmaz. charon yanıt
+/// vermezse sonuç "bilinmiyor"dur.
+fn tunnel_state(id: &str) -> ipsec::Loaded {
+    tunnel_state_with(id, || ipsec::loaded(id))
+}
+
+/// `tunnel_state`, charon'un cevabı verilen işlevden (`status`, tek bir
+/// `ipsec::Conns` görüntüsünü bütün kayıtlara uygular).
+fn tunnel_state_with(id: &str, ipsec: impl FnOnce() -> ipsec::Loaded) -> ipsec::Loaded {
+    live_verdict(
+        id_busy(id) || read_pid(id).is_some_and(is_tunnel) || wg_iface(id).is_some(),
+        ipsec,
+    )
+}
+
+/// Yerel kanıt (kilit, süreç, arayüz) yeterlidir; yoksa charon'a sorulur.
+fn live_verdict(local: bool, ipsec: impl FnOnce() -> ipsec::Loaded) -> ipsec::Loaded {
+    if local {
+        ipsec::Loaded::Yes
+    } else {
+        ipsec()
+    }
+}
+
+/// Sahiplik kararlarında güvenli taraf: durumu bilinmeyen tünel açık
+/// sayılır. Başka kullanıcının kaydı varken charon yanıt vermiyorsa o
+/// profil adıyla bağlanılmaz ve kesilmez; `status` kaydı silmez (yalnız
+/// kesin "yok"ta silinir).
+fn maybe_live(s: ipsec::Loaded) -> bool {
+    s != ipsec::Loaded::No
+}
+
+/// Tünel boyunca sahiplik kaydı; düşünce (tünel bitince) silinir.
+struct OwnerMark(PathBuf);
+impl Drop for OwnerMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Bağlanmadan önce: başka kullanıcının açık tüneline dokunma, kilidi al,
+/// profilin açık olmadığını doğrula, sahipliği kaydet. Dönen değerler tünel
+/// boyunca tutulur (OwnerMark kilitten önce düşer).
+fn claim(id: &str) -> R<(fs::File, OwnerMark)> {
+    let lock = claim_lock(id)?;
+    Ok((lock, mark_owner(id)?))
+}
+
+/// `claim`ın ilk yarısı: sahiplik denetimi, kilit ve "zaten açık mı"
+/// denetimi. Kayıt yazılmaz; IPsec, motor denetimlerinden (SA zaten ayakta
+/// mı) sonra `mark_owner` çağırır: başarısız ikinci bir bağlantı canlı
+/// tünelin kaydını silmesin.
+fn claim_lock(id: &str) -> R<fs::File> {
+    if foreign(caller(), read_owner(id)) && maybe_live(tunnel_state(id)) {
+        return Err(FOREIGN.into());
+    }
+    let lock = lock_id(id)?;
+    ensure_not_running(id)?;
+    Ok(lock)
+}
+
+/// Sahiplik kaydını yazar. Önceki (bitmiş) tünelden kalan kayıt yerine
+/// yenisi; kapsamsız çağıranda kayıt yazılmaz, tünel sahipsiz olur.
+/// Dönen değer, kilitten sonra tanımlanmalı (önce düşsün).
+fn mark_owner(id: &str) -> R<OwnerMark> {
+    let path = owner_file(id);
+    let _ = fs::remove_file(&path);
+    if let Some(uid) = caller() {
+        write_private(&path, &format!("{uid}\n"))?;
+    }
+    Ok(OwnerMark(path))
 }
 
 /// Tek satır okur; en fazla 1 KiB (satır sonu gelmeyen dev girdiyle root
@@ -953,16 +1176,22 @@ fn pin_routes(routes: &[PppRoute], iface: &str, ifaddr: u32) -> usize {
 /// başlamasından tünelin açılmasına ya da motorun bitmesine kadar tutulur.
 /// Başka bir bağlantı en çok 30 sn bekler, alamazsa rotalarını sabitlemeden açılır.
 fn routes_lock() -> Option<fs::File> {
-    use std::os::fd::AsRawFd;
     // "_" profil kimliklerinde geçemez, dolayısıyla hiçbir profilin kilidiyle çakışmaz.
+    flock_named("_routes.lock", Duration::from_secs(30))
+}
+
+/// RUN_DIR altındaki adlandırılmış bir kilidi en çok `wait` boyunca bekler.
+/// Dosya kapanınca (dönen değer düşünce) kilit bırakılır.
+pub(crate) fn flock_named(name: &str, wait: Duration) -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
     let f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(Path::new(RUN_DIR).join("_routes.lock"))
+        .open(Path::new(RUN_DIR).join(name))
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + wait;
     loop {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Some(f);
@@ -1098,9 +1327,20 @@ fn route_pinner() -> LineHook {
 // ---------- komutlar ----------
 
 fn status() -> R<u8> {
-    for line in ipsec::status_lines() {
-        say!("{line}");
+    // Yalnız çağıranın (ve sahipsiz) tünelleri; temizlik herkesinkinde.
+    let me = caller();
+    let show = |line: String| {
+        if line_visible(&line, me, read_owner) {
+            say!("{line}");
+        }
+    };
+    // charon'a bir kez sorulur; açık tüneller ve sahiplik temizliği aynı
+    // görüntüyü kullanır.
+    let conns = ipsec::Conns::query();
+    for line in ipsec::status_lines(&conns) {
+        show(line);
     }
+    ipsec::reap_excl_tmp();
     let Ok(entries) = fs::read_dir(RUN_DIR) else {
         return Ok(0);
     };
@@ -1108,7 +1348,7 @@ fn status() -> R<u8> {
         let name = e.file_name().to_string_lossy().to_string();
         if let Some(id) = name.strip_suffix(".pid").filter(|id| valid_id(id)) {
             match read_pid(id) {
-                Some(pid) if is_tunnel(pid) => say!("{id} pid {pid}"),
+                Some(pid) if is_tunnel(pid) => show(format!("{id} pid {pid}")),
                 _ => {
                     let _ = fs::remove_file(e.path());
                 }
@@ -1117,10 +1357,20 @@ fn status() -> R<u8> {
             .strip_suffix(".ofv")
             .or_else(|| name.strip_suffix(".ovpn"))
             .or_else(|| name.strip_suffix(".ovpa"))
+            .or_else(|| name.strip_suffix(".peer"))
+            .or_else(|| name.strip_suffix(".peer.tmp"))
         {
-            // Yarıda kalmış bir bağlantıdan arta kalan parola dosyası.
+            // Yarıda kalmış bir bağlantıdan arta kalan parola dosyası (ya da
+            // ağ geçidi kaydı, yarıda kalmış yazımı).
             // Kilidi tutulan (bağlanmakta olan) profilinkine dokunma.
             if valid_id(id) && !id_busy(id) && !read_pid(id).is_some_and(is_tunnel) {
+                let _ = fs::remove_file(e.path());
+            }
+        } else if let Some(id) = name.strip_suffix(".owner") {
+            // Bekçisi sinyalle ölmüş bir bağlantının sahiplik kaydı. Motoru
+            // hâlâ yaşıyorsa kayıt kalır (sahibi kesebilsin, başkası değil).
+            // charon yanıt vermezse (bilinmiyor) kayıt kalır.
+            if valid_id(id) && tunnel_state_with(id, || conns.loaded(id)) == ipsec::Loaded::No {
                 let _ = fs::remove_file(e.path());
             }
         } else if name.ends_with(".wgid") {
@@ -1128,11 +1378,12 @@ fn status() -> R<u8> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            if !valid_id(&id) {
+            // İşaretin adı içindeki kimlikten türemiyorsa bu kayıt değil.
+            if !valid_id(&id) || name != wg_marker_name(&id) {
                 continue;
             }
             match wg_iface(&id) {
-                Some(iface) => say!("{id} wg {iface}"),
+                Some(iface) => show(format!("{id} wg {iface}")),
                 None => {
                     let _ = fs::remove_file(e.path());
                     let _ = fs::remove_file(wg_conf(&id));
@@ -1189,8 +1440,7 @@ fn connect_fortinet(args: &[String]) -> R<u8> {
 
     let ofv = find_bin("openfortivpn")?;
     run_dir()?;
-    let _lock = lock_id(&id)?;
-    ensure_not_running(&id)?;
+    let (_lock, _owner) = claim(&id)?;
 
     // Rotaları doğru pppN'e sabitleyecek kanca. Anlık görüntü motor
     // başlamadan alınır; kilit, aynı anda açılan iki Fortinet tünelinin
@@ -1279,8 +1529,7 @@ fn connect_openconnect(args: &[String]) -> R<u8> {
 
     let oc = find_bin("openconnect")?;
     run_dir()?;
-    let _lock = lock_id(&id)?;
-    ensure_not_running(&id)?;
+    let (_lock, _owner) = claim(&id)?;
 
     let mut cmd = Command::new(oc);
     clean(&mut cmd)
@@ -1443,8 +1692,7 @@ fn ovpn_up(args: &[String]) -> R<u8> {
     let bin = find_in(&OVPN_DIRS, "openvpn")?;
     check_ovpn_version(&bin)?;
     run_dir()?;
-    let _lock = lock_id(&id)?;
-    ensure_not_running(&id)?;
+    let (_lock, _owner) = claim(&id)?;
 
     // Yapılandırma (özel anahtar içerir) ve parola, root'a ait 0600 dosyalarda
     // durur; openvpn başlangıçta okuyup belleğine alır, bekçi 3 sn sonra siler.
@@ -1478,11 +1726,19 @@ fn ovpn_up(args: &[String]) -> R<u8> {
     // Sinyal, süreç başlatılıp bekçi kurulana kadar gelse de bayrak kalır;
     // bekçi onu görüp motoru indirir (yoksa motor pid dosyasız yetim kalırdı).
     catch_signals();
+    // UDP soketini connect() etmediği için ağ geçidi adresi `lsof`ta
+    // görünmez; "link remote" satırından kaydedilir (bkz. `peers`).
+    let hook = peers::link_remote_hook(&id);
     match cmd.spawn() {
-        Ok(child) => supervise(&id, child, vec![conf_path, auth_path], None),
+        Ok(child) => {
+            let r = supervise(&id, child, vec![conf_path, auth_path], Some(hook));
+            peers::forget(&id);
+            r
+        }
         Err(e) => {
             let _ = fs::remove_file(&conf_path);
             let _ = fs::remove_file(&auth_path);
+            peers::forget(&id);
             Err(format!("openvpn başlatılamadı: {e}"))
         }
     }
@@ -1515,8 +1771,29 @@ fn wg_up(args: &[String]) -> R<u8> {
     let wgq = find_bin("wg-quick")?;
     find_bin("wireguard-go")?;
     run_dir()?;
-    let _lock = lock_id(&id)?;
-    ensure_not_running(&id)?;
+    let (_lock, _owner) = claim(&id)?;
+
+    // Etiket (arayüz adı ve yapılandırma dosyası) bir özetten türer; başka
+    // bir profil aynı etikete düşmüş ve tüneli açıksa onun dosyalarına
+    // dokunulmaz. Profil kilidi etiketi korumaz (kimlikler farklı): denetim
+    // ve yazım, etiketin kendi kilidi altında yapılır ("_" profil
+    // kimliklerinde geçmez).
+    let label_lock = flock_named(
+        &format!("_wg_{}.lock", wg_name(&id)),
+        Duration::from_secs(5),
+    )
+    .ok_or("WireGuard etiket kilidi alınamadı")?;
+    if wg_label_taken(
+        read_wg_marker(&id).as_deref(),
+        &id,
+        wg_label_iface(&id).is_some() || wg_conf(&id).exists(),
+    ) {
+        return Err(format!(
+            "WireGuard arayüz etiketi ({}) başka bir profilin açık tüneliyle çakışıyor; \
+             profili yeniden adlandır ya da öbür tüneli kapat",
+            wg_name(&id)
+        ));
+    }
 
     // wg-quick kapatırken de bu dosyaya ihtiyaç duyar; root'a ait 0700
     // dizinde, 0600 olarak tünel açık kaldıkça durur.
@@ -1529,8 +1806,16 @@ fn wg_up(args: &[String]) -> R<u8> {
         .open(&conf)
         .and_then(|mut f| f.write_all(conf_text.as_bytes()))
         .map_err(|e| format!("yapılandırma yazılamadı: {e}"))?;
-    let marker = Path::new(RUN_DIR).join(format!("{}.wgid", wg_name(&id)));
-    let _ = fs::write(&marker, &id);
+    // İşaret kapatmada da gerekir (`wg_down` kimliği ondan doğrular);
+    // yazılamazsa tünel açılmaz.
+    let marker = wg_marker_path(&id);
+    let _ = fs::remove_file(&marker);
+    if let Err(e) = write_private(&marker, &id) {
+        let _ = fs::remove_file(&conf);
+        return Err(e);
+    }
+    // Yapılandırma ve işaret yerinde: etiket artık bu profilde görünür.
+    drop(label_lock);
 
     // wg-quick çalışırken gelen bir sinyal de yardımcıyı öldürmesin; tünel
     // kurulduysa aşağıdaki bekçi onu indirir.
@@ -1550,7 +1835,8 @@ fn wg_up(args: &[String]) -> R<u8> {
         .lines()
         .chain(String::from_utf8_lossy(&out.stderr).lines())
     {
-        say!("{line}");
+        // Motor çıktısı: yardımcının işaretlerini taklit edemesin.
+        say!("{}", engine_line(line));
     }
     if out.status.success() {
         if let Some(iface) = wg_iface(&id) {
@@ -1581,7 +1867,26 @@ fn wg_up(args: &[String]) -> R<u8> {
     }
 }
 
+/// `<wg_name>.wgid`: arayüz etiketini açan profilin kimliği.
+fn wg_marker_name(id: &str) -> String {
+    format!("{}.wgid", wg_name(id))
+}
+
+/// Etiket 32 bitlik bir özetten türer; iki profil aynı etikete düşebilir.
+/// İşaretteki kimlik istenene eşit değilse arayüz (ve yapılandırma) başka
+/// bir profilindir.
+fn wg_marker_matches(marker: Option<&str>, id: &str) -> bool {
+    marker.is_some_and(|m| m.trim() == id)
+}
+
 fn wg_down(id: &str) -> R<u8> {
+    let marker = wg_marker_path(id);
+    if !wg_owned(id) {
+        return Err(
+            "WireGuard arayüz etiketi başka bir profilin tüneline ait (ya da kaydı yok); tünele dokunulmadı"
+                .into(),
+        );
+    }
     let conf = wg_conf(id);
     if conf.exists() {
         let bash = find_bin("bash")?;
@@ -1599,38 +1904,50 @@ fn wg_down(id: &str) -> R<u8> {
             .output();
     }
     let _ = fs::remove_file(&conf);
-    let _ = fs::remove_file(Path::new(RUN_DIR).join(format!("{}.wgid", wg_name(id))));
+    let _ = fs::remove_file(&marker);
     Ok(0)
 }
 
 fn disconnect(args: &[String]) -> R<u8> {
     let id = take_id(args)?;
-    if wg_iface(&id).is_some() || wg_conf(&id).exists() {
+    if foreign(caller(), read_owner(&id)) && maybe_live(tunnel_state(&id)) {
+        return Err(FOREIGN.into());
+    }
+    // Etiketin işareti bu kimliği taşımıyorsa WireGuard tüneli bu profilin
+    // değildir (etiket çakışması); süreç ve IPsec yoluna bakılır.
+    if wg_owned(&id) && (wg_label_iface(&id).is_some() || wg_conf(&id).exists()) {
         return wg_down(&id);
     }
-    if ipsec::loaded(&id) {
-        // Bağlantıyı izleyen yardımcı SA'nın düştüğünü görüp kendisi çıkar.
-        ipsec::teardown(&id);
-        return Ok(0);
-    }
-    let Some(pid) = read_pid(&id) else {
-        return Ok(0);
-    };
-    if !is_tunnel(pid) {
+    let pid = read_pid(&id);
+    if let Some(pid) = pid.filter(|p| is_tunnel(*p)) {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        // Motor kapanırken yolları ve arayüzü temizler; ona süre tanı.
+        let start = Instant::now();
+        while alive(pid) && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(200));
+        }
+        if is_tunnel(pid) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_file(pid_file(&id));
         return Ok(0);
     }
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    // Motor kapanırken yolları ve arayüzü temizler; ona süre tanı.
-    let start = Instant::now();
-    while alive(pid) && start.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(200));
+    if pid.is_some() {
+        let _ = fs::remove_file(pid_file(&id));
     }
-    if is_tunnel(pid) {
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+    match ipsec::loaded(&id) {
+        // Bağlantıyı izleyen yardımcı SA'nın düştüğünü görüp kendisi çıkar.
+        ipsec::Loaded::Yes => {
+            ipsec::teardown(&id);
+            Ok(0)
+        }
+        ipsec::Loaded::No => Ok(0),
+        // charon yanıt vermiyor: bağlantının durumu bilinmeden "kesildi"
+        // denmez.
+        ipsec::Loaded::Unknown => {
+            Err("charon yanıt vermiyor; IPsec bağlantısının durumu bilinmiyor".into())
+        }
     }
-    let _ = fs::remove_file(pid_file(&id));
-    Ok(0)
 }
 
 #[cfg(test)]
@@ -1638,6 +1955,131 @@ mod tests {
     use super::*;
 
     const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.0.2.1          UGScg                 en0\ndefault            link#32            UCSIg                ppp0\n10.0.0.2/32        link#32            USc                  ppp0\n10.20/16           link#33            USc                  ppp1\n0/1                169.254.2.1        UGSc                 ppp1\n192.168.50         link#32            USc                  ppp0\n169.254.2.1        10.212.134.200     UH                   ppp0\n172.16.0/24        link#40            UCS                  utun4\n";
+
+    #[test]
+    fn caller_comes_from_sudo_only_when_root() {
+        assert_eq!(sudo_caller(0, 0, Some("501")), Some(501));
+        assert_eq!(sudo_caller(0, 0, Some(" 502\n")), Some(502));
+        // Root doğrudan çalıştırdı: kapsam yok.
+        assert_eq!(sudo_caller(0, 0, None), None);
+        assert_eq!(sudo_caller(0, 0, Some("")), None);
+        assert_eq!(sudo_caller(0, 0, Some("-1")), None);
+        assert_eq!(sudo_caller(0, 0, Some("501x")), None);
+        assert_eq!(sudo_caller(0, 0, Some("99999999999")), None);
+        // Root değilse ortamdaki değere bakılmaz.
+        assert_eq!(sudo_caller(501, 501, Some("502")), Some(501));
+    }
+
+    #[test]
+    fn owner_records_parse() {
+        assert_eq!(parse_uid("501\n"), Some(501));
+        assert_eq!(parse_uid("0"), Some(0));
+        assert_eq!(parse_uid(""), None);
+        assert_eq!(parse_uid("+501"), None);
+        assert_eq!(parse_uid("5 01"), None);
+        assert_eq!(parse_uid("4294967296"), None);
+    }
+
+    #[test]
+    fn only_another_users_tunnel_is_foreign() {
+        assert!(foreign(Some(501), Some(502)));
+        assert!(!foreign(Some(501), Some(501)));
+        // Sahipsiz tünel ve kapsamsız (root) çağıran: herkese açık.
+        assert!(!foreign(Some(501), None));
+        assert!(!foreign(None, Some(502)));
+        assert!(!foreign(None, None));
+    }
+
+    #[test]
+    fn status_lines_are_filtered_by_owner() {
+        let owner = |id: &str| match id {
+            "office" => Some(501),
+            "lab" => Some(502),
+            _ => None,
+        };
+        assert!(line_visible("office pid 4242", Some(501), owner));
+        assert!(!line_visible("lab wg utun7", Some(501), owner));
+        assert!(!line_visible("lab ipsec -", Some(501), owner));
+        assert!(line_visible("home ipsec utun5", Some(501), owner));
+        assert!(line_visible("lab pid 99", None, owner));
+        assert!(line_visible("", Some(501), owner));
+    }
+
+    #[test]
+    fn wg_teardown_needs_matching_marker() {
+        assert!(wg_marker_matches(Some("ofis\n"), "ofis"));
+        assert!(!wg_marker_matches(Some("lab"), "ofis"));
+        assert!(!wg_marker_matches(Some(""), "ofis"));
+        assert!(!wg_marker_matches(None, "ofis"));
+        assert_eq!(wg_marker_name("ofis"), format!("{}.wgid", wg_name("ofis")));
+    }
+
+    #[test]
+    fn wg_label_belongs_to_the_marker_id() {
+        // Etiketin arayüzü/yapılandırması duruyor, işaret başka profili
+        // gösteriyor ya da yok: etiket dolu, bu profil oraya yazamaz.
+        assert!(wg_label_taken(Some("lab"), "ofis", true));
+        assert!(wg_label_taken(None, "ofis", true));
+        // Kendi işareti ya da arayüzsüz eski işaret: serbest.
+        assert!(!wg_label_taken(Some("ofis\n"), "ofis", true));
+        assert!(!wg_label_taken(Some("lab"), "ofis", false));
+        assert!(!wg_label_taken(None, "ofis", false));
+    }
+
+    #[test]
+    fn unknown_ipsec_state_is_treated_as_live() {
+        use ipsec::Loaded;
+        // Yerel kanıt varsa charon'a sorulmaz.
+        assert_eq!(
+            live_verdict(true, || panic!("charon'a sorulmamalı")),
+            Loaded::Yes
+        );
+        for l in [Loaded::Yes, Loaded::No, Loaded::Unknown] {
+            assert_eq!(live_verdict(false, || l), l);
+        }
+        // Sahiplik kararları: yalnız kesin "yok" serbest bırakır (status
+        // kaydı yalnız bunda siler, claim/disconnect başka kullanıcının
+        // kaydı varken yalnız bunda ilerler).
+        assert!(maybe_live(Loaded::Yes));
+        assert!(maybe_live(Loaded::Unknown));
+        assert!(!maybe_live(Loaded::No));
+    }
+
+    #[test]
+    fn profile_lock_is_retried_briefly() {
+        let dir = std::env::temp_dir().join(format!("mg-lock-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ofis.lock");
+        let open = || {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let held = open();
+        assert!(flock_retry(&held, 1, Duration::ZERO));
+        // Tutulan kilit (ayrı açılış): denemeler biter, alınamaz.
+        let other = open();
+        assert!(!flock_retry(&other, 3, Duration::from_millis(5)));
+        // Kısa süre sonra bırakılan kilit yeniden denemede alınır.
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        assert!(flock_retry(&other, LOCK_TRIES, LOCK_RETRY));
+        t.join().unwrap();
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_caller_is_unscoped() {
+        assert_eq!(scope(Some(0)), None);
+        assert_eq!(scope(None), None);
+        assert_eq!(scope(Some(501)), Some(501));
+    }
 
     #[test]
     fn only_our_sudoers_rule_is_removed() {
