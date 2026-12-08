@@ -76,9 +76,13 @@ helper_sum=$(/sbin/sha256 -q target/release/multigate-helper)
 codesign --verify --deep --strict "$app"
 # The root service accepts only a hardened, undebuggable app: check that the
 # release is one, and that no local test build of the helper slipped in.
-codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' \
+# (Output is captured first: with pipefail, grep -q closing the pipe early
+# would make codesign fail with SIGPIPE.)
+sig=$(codesign -dv "$app" 2>&1)
+[[ "$sig" == *"flags="*"(runtime)"* ]] \
   || { echo "app is not signed with the hardened runtime" >&2; exit 1; }
-[ -z "$(codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -o '<key>[^<]*</key>')" ] \
+ents=$(codesign -d --entitlements - --xml "$app" 2>/dev/null || true)
+[[ "$ents" != *"<key>"* ]] \
   || { echo "app has entitlements; the helper service would refuse it" >&2; exit 1; }
 ! grep -q mgdevtest "$app/Contents/MacOS/multigate-helper" \
   || { echo "bundled helper is a devtest build" >&2; exit 1; }
