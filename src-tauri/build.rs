@@ -13,12 +13,29 @@ fn main() {
     if os == "windows" && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     }
+    // Kurulu yardımcı, uygulamanın değil yardımcının kendi sürümüyle
+    // karşılaştırılır: yalnız uygulama değişen bir sürümde yardımcı (ve
+    // yönetici parolası) gerekmez.
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let manifest = format!("{dir}/../helper/Cargo.toml");
+    println!("cargo:rerun-if-changed={manifest}");
+    let version = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("version = \"")?
+                    .strip_suffix('"')
+                    .map(String::from)
+            })
+        })
+        .expect("helper/Cargo.toml içinde version yok");
+    println!("cargo:rustc-env=HELPER_VERSION={version}");
     if os != "macos" {
         println!("cargo:rustc-env=HELPER_SHA256=");
         tauri_build::build();
         return;
     }
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let helper = format!("{dir}/../target/release/multigate-helper");
     println!("cargo:rerun-if-changed={helper}");
     let hash = match std::fs::read(&helper) {

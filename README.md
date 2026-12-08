@@ -77,7 +77,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Available |
 | Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard already run there, so most of the work is packaging. |
-| Windows | 🛠 In development, first release coming soon. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Not released yet: no installer, unsigned. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
+| Windows | 🧪 Preview since 0.7.0. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Preview installers (x64 and ARM64) are on the Releases page; they are not code-signed, so SmartScreen warns. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
 
 All platforms will share one version number.
@@ -88,7 +88,7 @@ All platforms will share one version number.
 | Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 certificate + EAP, IKEv2 PSK only) | ✅ via strongSwan, new in 0.3. IKEv1 XAuth, IKEv2 PSK only and IKEv2 certificate + EAP (new in 0.4) tested against real FortiGates; 🧪 IKEv2 PSK + EAP not yet tested, field reports welcome. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 via OpenConnect. New in 0.2, not yet tested against real servers; field reports welcome. |
 | WireGuard | 🧪 via wg-quick. New in 0.2, not yet tested against real servers; field reports welcome. |
-| OpenVPN | 🧪 via OpenVPN 2.7. macOS (Homebrew) new in 0.6.0, not yet tested against real servers. Windows (OpenVPN Community 2.7+) new in 0.7.0, tested only against a test server in a virtual machine, not yet through the app's window or against a production server. Field reports welcome. Linux: 🛠 planned. |
+| OpenVPN | 🧪 via OpenVPN 2.7. macOS (Homebrew) new in 0.6.0, not yet tested against real servers. Windows (OpenVPN Community 2.7+) new in 0.7.0, tested only against a test server in a virtual machine (also through the app's window, driven remotely), not yet against a production server. Field reports welcome. Linux: 🛠 planned. |
 
 ✅ tested against real gateways · 🧪 implemented, not yet tested against real gateways · 🛠 planned
 
@@ -137,7 +137,8 @@ Move the app to `/Applications` if you want to keep it.
   - with IKEv2, FortiGate sends its split-tunnel networks in a way strongSwan does not read, so the tunnel becomes a full tunnel unless either the gateway's phase 2 local selector is set to those networks (`set src-subnet …` in `phase2-interface`) or you list them in the profile under **Networks through the tunnel** (with IKEv1 only one network can be listed there).
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
-- **Automatic updates have not been tried end to end yet.** No release with the updater has been published yet, so the first real update will be the one after the first such release. Until then, if the update banner does not work, download the new version from the Releases page.
+- **Automatic updates start with 0.7.0.** 0.7.0 is the first published release with the updater, so versions before it must be updated by hand once. An update that does not change the root helper (such as 0.7.1) does not ask for the administrator password; one that changes it shows **Update** in the profile window again.
+- **One copy at a time** (new in 0.7.1). Opening the app again brings the running copy's window to the front. If the running copy does not answer within a few seconds (it is frozen), it is closed and the new one takes its place.
 
 ### OpenVPN limits
 
@@ -158,7 +159,7 @@ The rules below apply on both platforms unless a bullet says otherwise.
 
 ## Windows (in development)
 
-The Windows version is not released yet. There is no published installer, and builds are not signed. This is what the code does today:
+The Windows version is a preview. The installers on the Releases page are not code-signed, so SmartScreen warns before installing. This is what it does today:
 
 - **Two profile types.** Fortinet IPsec profiles with **IKEv2 certificate + EAP** (EAP-MSCHAPv2), the first template in the [FortiGate setup guide](docs/FORTIGATE.md), and **OpenVPN** profiles (new in 0.7.0, see [below](#openvpn-on-windows)). The profile window lists only these types on Windows. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 "PSK only" are not available on Windows yet; they may come later.
 
@@ -190,12 +191,12 @@ New in 0.7.0. The same config rules apply as on macOS (see [OpenVPN limits](#ope
 
 ### Not done or not tested yet on Windows
 
-- the app's Windows interface (window and notification area icon) has not been tried by hand, and OpenVPN on Windows has not been tried through it,
+- the app's Windows interface has been tried only in a virtual machine, driven remotely, not by hand on a real PC,
 - OpenVPN on Windows has not been tried against a production OpenVPN server,
 - the one-time group setup for an account that is not an administrator has not been tried,
 - there is no route-conflict analysis on Windows, so there is no full-tunnel or overlap warning,
 - FortiClient profile import is macOS-only,
-- no installer (NSIS) has been published, and builds are unsigned.
+- the installers are not code-signed, and the x64 installer has not been tried yet.
 
 ## Contributing
 

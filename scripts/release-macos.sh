@@ -23,10 +23,8 @@ if [ -n "${NOTARIZE_ENV:-}" ]; then
   # shellcheck disable=SC1090
   . "$NOTARIZE_ENV"
   set +a
-  bundles=app,dmg
 else
   unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
-  bundles=app
 fi
 
 UPDATER_KEY=${UPDATER_KEY:-$HOME/.tauri/multigate-updater.key}
@@ -42,17 +40,33 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
 # Notarization requires every executable to have the hardened runtime and a
 # secure timestamp, so build it universal and sign it first. build.rs embeds
 # the SHA-256 of this signed file into the app.
-for t in aarch64-apple-darwin x86_64-apple-darwin; do
-  cargo build --release -p multigate-helper --target "$t"
-done
-lipo -create -output target/release/multigate-helper \
-  target/aarch64-apple-darwin/release/multigate-helper \
-  target/x86_64-apple-darwin/release/multigate-helper
-codesign --force --options runtime --timestamp \
-  --identifier com.hzkucuk.multigatevpn.helper \
-  -s "$APPLE_SIGNING_IDENTITY" target/release/multigate-helper
+#
+# REUSE_HELPER=<path> bundles an already signed helper instead (the one from
+# the previous release's app). Use it when helper/ has not changed since
+# that release: a re-signed helper has different bytes, and every user
+# would be asked for an administrator password to "update" it.
+if [ -n "${REUSE_HELPER:-}" ]; then
+  [ "$(lipo -archs "$REUSE_HELPER")" = "x86_64 arm64" ] \
+    || { echo "REUSE_HELPER is not a universal binary" >&2; exit 1; }
+  codesign --verify --strict "$REUSE_HELPER"
+  want=$(sed -n 's/^version = "\(.*\)"$/\1/p' helper/Cargo.toml | head -1)
+  [ "$("$REUSE_HELPER" version)" = "$want" ] \
+    || { echo "REUSE_HELPER is not helper $want" >&2; exit 1; }
+  mkdir -p target/release
+  cp "$REUSE_HELPER" target/release/multigate-helper
+else
+  for t in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build --release -p multigate-helper --target "$t"
+  done
+  lipo -create -output target/release/multigate-helper \
+    target/aarch64-apple-darwin/release/multigate-helper \
+    target/x86_64-apple-darwin/release/multigate-helper
+  codesign --force --options runtime --timestamp \
+    --identifier com.hzkucuk.multigatevpn.helper \
+    -s "$APPLE_SIGNING_IDENTITY" target/release/multigate-helper
+fi
 
-(cd src-tauri && cargo tauri build --target universal-apple-darwin --bundles "$bundles")
+(cd src-tauri && cargo tauri build --target universal-apple-darwin --bundles app)
 
 out=target/universal-apple-darwin/release/bundle
 app="$out/macos/MultiGate VPN.app"
@@ -61,8 +75,20 @@ helper_sum=$(/sbin/sha256 -q target/release/multigate-helper)
   || { echo "bundled helper differs from the signed one" >&2; exit 1; }
 codesign --verify --deep --strict "$app"
 
+# The DMG is made here with hdiutil, not by the bundler: its Finder script
+# can hang and leave a half-built image mounted, from which the app could be
+# started by mistake.
 if [ -n "${NOTARIZE_ENV:-}" ]; then
-  dmg=$(ls "$out"/dmg/*.dmg)
+  version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
+  dmg="$out/dmg/MultiGate-VPN_${version}_macOS_universal.dmg"
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  ditto "$app" "$stage/MultiGate VPN.app"
+  ln -s /Applications "$stage/Applications"
+  mkdir -p "$out/dmg"
+  rm -f "$dmg"
+  hdiutil create -volname "MultiGate VPN" -srcfolder "$stage" -format UDZO "$dmg" >/dev/null
+  codesign --force --timestamp -s "$APPLE_SIGNING_IDENTITY" "$dmg"
   xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" \
     --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
   xcrun stapler staple "$dmg"

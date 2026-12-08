@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod badge;
+mod instance;
 /// OpenVPN yapılandırma süzgeci: root yardımcısıyla aynı dosya, kaydederken
 /// kullanıcıya aynı hatayı erken göstermek için.
 #[path = "../../helper/src/ovpn.rs"]
@@ -324,7 +325,7 @@ fn helper_state() -> &'static str {
                     .args(["-q", vpn::HELPER])
                     .output()
                     .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).trim() == sha);
-            if String::from_utf8_lossy(&o.stdout).trim() == env!("CARGO_PKG_VERSION") && same_bits {
+            if String::from_utf8_lossy(&o.stdout).trim() == env!("HELPER_VERSION") && same_bits {
                 "ok"
             } else {
                 "outdated"
@@ -885,15 +886,17 @@ fn main() {
         if args.first().map(String::as_str) == Some("--ovpn-tunnel") {
             std::process::exit(ovpn_win::tunnel_main(&args[1..]));
         }
-        // İkinci örnek açılmaz: birincinin tünellerini kendi açılışında
-        // "önceki oturumdan" sayıp çıkışta keserdi.
-        if !ras::single_instance() {
-            return;
-        }
+    }
+    // İkinci örnek açılmaz: birincinin tünellerini kendi açılışında
+    // "önceki oturumdan" sayıp çıkışta keserdi; macOS'ta menü çubuğunda
+    // iki simge olurdu (ör. biri DMG'den, biri Programlar'dan açılınca).
+    if !instance::first_instance() {
+        return;
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            instance::serve(app.handle().clone());
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 

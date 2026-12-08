@@ -77,7 +77,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Var |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect, OpenVPN ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
-| Windows | 🛠 Geliştiriliyor, ilk sürüm yakında. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Henüz yayımlanmadı: yükleyici yok, imzasız. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
+| Windows | 🧪 0.7.0'dan beri önizleme. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Önizleme yükleyicileri (x64 ve ARM64) Releases sayfasında; kod imzalı değiller, SmartScreen uyarır. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
 
 Bütün platformlar tek bir sürüm numarasını paylaşacak.
@@ -88,7 +88,7 @@ Bütün platformlar tek bir sürüm numarasını paylaşacak.
 | Fortinet FortiGate **IPsec** (IKEv1 XAuth, IKEv2 PSK + EAP, IKEv2 sertifika + EAP, IKEv2 yalnız PSK) | ✅ strongSwan ile, 0.3'te yeni. IKEv1 XAuth, IKEv2 yalnız PSK ve IKEv2 sertifika + EAP (0.4'te yeni) gerçek FortiGate'lerde denendi; 🧪 IKEv2 PSK + EAP henüz denenmedi, deneyimlerinizi bekliyoruz. |
 | Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti (Pulse), Juniper, F5, Array | 🧪 OpenConnect ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
 | WireGuard | 🧪 wg-quick ile. 0.2'de yeni, henüz gerçek sunucularda denenmedi; deneyimlerinizi bekliyoruz. |
-| OpenVPN | 🧪 OpenVPN 2.7 ile. macOS (Homebrew) 0.6.0'da yeni, henüz gerçek sunucularda denenmedi. Windows (OpenVPN Community 2.7+) 0.7.0'da yeni, yalnızca sanal makinede bir test sunucusuyla denendi; uygulama penceresi üzerinden ve üretimdeki bir sunucuda henüz denenmedi. Deneyimlerinizi bekliyoruz. Linux: 🛠 planlandı. |
+| OpenVPN | 🧪 OpenVPN 2.7 ile. macOS (Homebrew) 0.6.0'da yeni, henüz gerçek sunucularda denenmedi. Windows (OpenVPN Community 2.7+) 0.7.0'da yeni, yalnızca sanal makinede bir test sunucusuyla denendi (uygulama penceresi üzerinden de, uzaktan sürülerek); üretimdeki bir sunucuda henüz denenmedi. Deneyimlerinizi bekliyoruz. Linux: 🛠 planlandı. |
 
 ✅ gerçek ağ geçitlerinde denendi · 🧪 kodlandı, henüz gerçek ağ geçitlerinde denenmedi · 🛠 planlandı
 
@@ -137,7 +137,8 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
   - IKEv2'de FortiGate split ağlarını strongSwan'ın okumadığı bir biçimde gönderir. Ağ geçidinde phase 2'nin yerel seçicisi bu ağlara ayarlanmazsa (`phase2-interface` içinde `set src-subnet …`) ya da ağlar profilde **Tünelden geçecek ağlar** alanına yazılmazsa tünel tam tünel olur (IKEv1'de bu alana yalnızca bir ağ yazılabilir).
 - SAML / SSO ile giriş henüz desteklenmiyor. Parola ve tek bir koddan fazlasını isteyen OpenConnect girişleri de desteklenmiyor.
 - `wg-quick`, WireGuard yapılandırmasındaki `DNS =` satırını bütün ağ servislerine uygular. Başka tüneller de açık olacaksa bu satırı kaldırın.
-- **Otomatik güncelleme henüz baştan sona denenmedi.** Güncelleyiciyi içeren bir sürüm henüz yayımlanmadı; ilk gerçek güncelleme, böyle ilk sürümden sonraki sürüme geçişte olacak. O zamana kadar güncelleme bildirimi çalışmazsa yeni sürümü Releases sayfasından indirin.
+- **Otomatik güncelleme 0.7.0 ile başlıyor.** 0.7.0, güncelleyiciyi içeren ilk yayımlanmış sürüm; ondan önceki sürümler bir kez elle güncellenmeli. Root yardımcısını değiştirmeyen bir güncelleme (ör. 0.7.1) yönetici parolası istemez; değiştiren bir güncellemeden sonra profil penceresinde yeniden **Güncelle** görünür.
+- **Aynı anda tek kopya** (0.7.1'de yeni). Uygulamayı yeniden açmak çalışan kopyanın penceresini öne getirir. Çalışan kopya birkaç saniye içinde yanıt vermezse (takılmışsa) kapatılır, yerine yenisi açılır.
 
 ### OpenVPN sınırları
 
@@ -158,7 +159,7 @@ Aksi yazılmadıkça aşağıdaki kurallar iki platformda da geçerlidir.
 
 ## Windows (geliştiriliyor)
 
-Windows sürümü henüz yayımlanmadı. Yayımlanmış bir yükleyici yok, derlemeler imzasız. Kod bugün şunları yapıyor:
+Windows sürümü bir önizleme. Releases sayfasındaki yükleyiciler kod imzalı değil; SmartScreen kurmadan önce uyarır. Bugün şunları yapıyor:
 
 - **İki profil türü.** [FortiGate kurulum rehberi](docs/FORTIGATE.md)'ndeki ilk şablon olan **IKEv2 sertifika + EAP** (EAP-MSCHAPv2) kullanan Fortinet IPsec profilleri ve **OpenVPN** profilleri (0.7.0'da yeni, bkz. [aşağıda](#windowsta-openvpn)). Profil penceresi Windows'ta yalnızca bu türleri listeler. Windows'ta Fortinet SSL VPN planlanmıyor. OpenConnect, WireGuard, IKEv1 ve IKEv2 "yalnız PSK" Windows'ta henüz yok; ileride gelebilir.
 
@@ -190,12 +191,12 @@ Windows sürümü henüz yayımlanmadı. Yayımlanmış bir yükleyici yok, derl
 
 ### Windows'ta henüz yapılmayan ya da denenmeyenler
 
-- uygulamanın Windows arayüzü (pencere ve bildirim alanı simgesi) elle denenmedi; Windows'ta OpenVPN de bu arayüz üzerinden denenmedi,
+- uygulamanın Windows arayüzü yalnızca sanal makinede, uzaktan sürülerek denendi; gerçek bir bilgisayarda elle denenmedi,
 - Windows'ta OpenVPN üretimdeki bir OpenVPN sunucusunda denenmedi,
 - yönetici olmayan bir hesapta bir kerelik grup ekleme denenmedi,
 - Windows'ta rota çakışma analizi yok, bu yüzden tam tünel ya da çakışma uyarısı da yok,
 - FortiClient'tan profil aktarma yalnızca macOS'ta,
-- yükleyici (NSIS) yayımlanmadı, derlemeler imzasız.
+- yükleyiciler kod imzalı değil, x64 yükleyicisi henüz denenmedi.
 
 ## Katkı
 
