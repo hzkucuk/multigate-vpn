@@ -1017,6 +1017,16 @@ fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &st
     Ok(())
 }
 
+/// Kurulumdan sonra SA durumunun okunması için en uzun bekleme.
+const SA_READ_WAIT: Duration = Duration::from_secs(15);
+
+/// Kurulumdan sonra okunan SA kullanılabilir mi: charon yanıt verdi, SA
+/// ayakta ve en az bir trafik seçicisi var. Sorgu başarısızsa (None) ya da
+/// seçici boşsa rota kurulamaz; tekrar sorulur.
+fn sa_ready(state: Option<&(bool, Vec<String>)>, ts: &[String]) -> bool {
+    matches!(state, Some((true, _))) && !ts.is_empty()
+}
+
 /// Profilin IKE SA'sı: (ayakta mı, sanal IP'ler). Yeniden anahtarlanan SA
 /// da ayakta sayılır (bkz. `ike_alive`).
 fn sa_state(id: &str) -> Option<(bool, Vec<String>)> {
@@ -3220,7 +3230,37 @@ pub fn up(args: &[String]) -> R<u8> {
         return Ok(0);
     }
 
-    let vips = sa_state(&id).map(|(_, v)| v).unwrap_or_default();
+    // SA'nın durumu ve seçicileri kurulumdan hemen sonra okunur. Yeni
+    // başlamış charon kısa zaman aşımlı sorguya yanıt vermeyebilir; boş
+    // yanıt "sanal IP yok" sayılırsa tünel rotasız "Bağlı" görünür. Bu
+    // yüzden okunana dek denenir, okunamazsa tünel indirilir.
+    let mut sa = None;
+    let mut went_down = false;
+    let start = Instant::now();
+    while start.elapsed() < SA_READ_WAIT && !stop() {
+        let state = sa_state(&id);
+        let ts = remote_ts(&id);
+        if sa_ready(state.as_ref(), &ts) {
+            sa = state.map(|(_, v)| (v, ts));
+            break;
+        }
+        // charon yanıt verdi ve SA ayakta değil: okunamamak değil, düşme.
+        went_down = matches!(state, Some((false, _)));
+        thread::sleep(Duration::from_millis(250));
+    }
+    if stop() {
+        teardown(&id);
+        say!("MULTIGATE-EXIT: 0");
+        return Ok(0);
+    }
+    let Some((vips, ts)) = sa else {
+        teardown(&id);
+        return Err(if went_down {
+            "IPsec tüneli kurulduktan hemen sonra kapandı".into()
+        } else {
+            "IPsec tüneli kuruldu ama durumu charon'dan okunamadı; rotasız tünel bırakılmadı".into()
+        });
+    };
     let vip = vips.iter().find_map(|a| a.parse::<Ipv4Addr>().ok());
     if vip.is_none() && !vips.is_empty() {
         teardown(&id);
@@ -3244,7 +3284,7 @@ pub fn up(args: &[String]) -> R<u8> {
     // taşımayan bir tünel "Bağlı" görünmesin.
     let mut routes = match (vip, &iface) {
         (Some(ip), Some(ifc)) => {
-            match Routes::install(&id, u32::from(ip), ifc, &remote, &remote_ts(&id), &stop) {
+            match Routes::install(&id, u32::from(ip), ifc, &remote, &ts, &stop) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     teardown(&id);
@@ -3277,7 +3317,7 @@ pub fn up(args: &[String]) -> R<u8> {
     // bırakılan (atlanan) bir ağdaki sunucu bu tünelden geçmez.
     let dns_nets: Vec<String> = match &routes {
         Some(r) => r.nets.iter().map(|n| net_text(*n)).collect(),
-        None => remote_ts(&id),
+        None => ts.clone(),
     };
     for note in crate::dns::install(&id, &o.dns, &dns_nets) {
         say!("MULTIGATE-INFO: {note}");
@@ -4889,6 +4929,22 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400
         );
         assert_eq!(child_remote_ts(&sa), vec!["198.51.100.0/24", "10.0.0.0/24"]);
         assert!(child_remote_ts(&Msg::default()).is_empty());
+    }
+
+    #[test]
+    fn sa_ready_needs_answer_up_and_selectors() {
+        let ts = vec!["198.51.100.0/24".to_string()];
+        let up = (true, vec!["192.0.2.10".to_string()]);
+        assert!(sa_ready(Some(&up), &ts));
+        // Sanal IP istemeyen ağ geçidi: VIP boş ama SA ayakta, seçici var.
+        assert!(sa_ready(Some(&(true, Vec::new())), &ts));
+        // charon yanıt vermedi: boş sonuç "sanal IP yok" sayılmaz.
+        assert!(!sa_ready(None, &ts));
+        assert!(!sa_ready(None, &[]));
+        // Seçici okunamadı: rota kurulamaz.
+        assert!(!sa_ready(Some(&up), &[]));
+        // SA ayakta değil.
+        assert!(!sa_ready(Some(&(false, Vec::new())), &ts));
     }
 
     #[test]
