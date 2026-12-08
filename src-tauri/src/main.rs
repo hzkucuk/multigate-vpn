@@ -1,13 +1,15 @@
-// MultiGate VPN: birden çok FortiGate SSL VPN'ine aynı anda bağlanan menü çubuğu uygulaması.
+// MultiGate VPN: birden çok VPN'e aynı anda bağlanan menü çubuğu (Windows'ta bildirim alanı) uygulaması.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod badge;
 mod profiles;
+mod ras;
 mod routes;
 mod vpn;
 
 use profiles::{Profile, Store};
 use serde::Serialize;
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
@@ -17,8 +19,16 @@ use tauri::{AppHandle, Emitter, Manager as _, State as TState, WindowEvent};
 use vpn::{ConnInfo, Manager, State};
 
 const TRAY_ID: &str = "multigate-vpn";
+// macOS: tek renkli şablon (menü çubuğu rengini sistem verir).
+#[cfg(not(windows))]
 const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray.png");
+#[cfg(not(windows))]
 const TRAY_ON: &[u8] = include_bytes!("../icons/tray-on.png");
+// Windows: renkli simge; gri = bağlantı yok, mavi = bağlı (tools/icons-win.swift).
+#[cfg(windows)]
+const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-win.png");
+#[cfg(windows)]
+const TRAY_ON: &[u8] = include_bytes!("../icons/tray-win-on.png");
 
 struct App {
     store: Mutex<Store>,
@@ -39,6 +49,8 @@ struct SetupStatus {
     wireguard: bool,
     strongswan: bool,
     helper: &'static str, // "ok" | "missing" | "outdated"
+    /// "macos" | "windows": arayüz desteklenen türleri buna göre gösterir.
+    platform: &'static str,
 }
 
 fn refresh_names(app: &App) {
@@ -139,6 +151,12 @@ async fn delete_profile(app: TState<'_, App>, handle: AppHandle, id: String) -> 
     app.mgr.disconnect(&id);
     app.mgr.forget(&id);
     app.store.lock().unwrap().remove(&id)?;
+    // Windows'taki VPN girdisi de silinir (bağlantı kesildikten sonra).
+    #[cfg(windows)]
+    {
+        let id = id.clone();
+        std::thread::spawn(move || ras::delete_entry(&id));
+    }
     refresh_names(&app);
     rebuild_tray(&handle);
     Ok(())
@@ -212,7 +230,14 @@ async fn connect(
         .connect(&prof, &secret, otp.as_deref(), session, false)
 }
 
+/// Windows'ta root yardımcısı yok: tüneli Windows'un IKEv2 istemcisi kurar.
+#[cfg(windows)]
+fn helper_state() -> &'static str {
+    "ok"
+}
+
 /// Kurulu yardımcının durumu: "ok" | "missing" | "outdated".
+#[cfg(not(windows))]
 fn helper_state() -> &'static str {
     match Command::new("/usr/bin/sudo")
         .args(["-n", vpn::HELPER, "version"])
@@ -359,6 +384,21 @@ async fn import_forticlient(app: TState<'_, App>, handle: AppHandle) -> Result<u
     Ok(n)
 }
 
+#[cfg(windows)]
+#[tauri::command]
+async fn setup_status() -> Result<SetupStatus, String> {
+    // Yalnız IPsec IKEv2, Windows'un yerleşik istemcisiyle.
+    Ok(SetupStatus {
+        openfortivpn: false,
+        openconnect: false,
+        wireguard: false,
+        strongswan: true,
+        helper: helper_state(),
+        platform: "windows",
+    })
+}
+
+#[cfg(not(windows))]
 #[tauri::command]
 async fn setup_status() -> Result<SetupStatus, String> {
     let has = |name: &str| {
@@ -382,11 +422,20 @@ async fn setup_status() -> Result<SetupStatus, String> {
         wireguard,
         strongswan,
         helper,
+        platform: "macos",
     })
+}
+
+/// Windows'ta kurulacak yardımcı yok.
+#[cfg(windows)]
+#[tauri::command]
+async fn install_helper(_handle: AppHandle) -> Result<(), String> {
+    Err("Windows'ta yardımcı gerekmez".into())
 }
 
 /// Yardımcıyı /usr/local/libexec'e kopyalar ve tek bir sudoers kuralı ekler.
 /// macOS yönetici parolasını bir kez sorar.
+#[cfg(not(windows))]
 #[tauri::command]
 async fn install_helper(handle: AppHandle) -> Result<(), String> {
     let mut src = handle
@@ -572,13 +621,17 @@ fn rebuild_tray(handle: &AppHandle) {
         .collect();
     let connected = up.len();
     let warn = up.iter().any(|i| !i.warnings.is_empty());
+    #[cfg(not(windows))]
     let colored = (connected > 0).then(|| badge::render(TRAY_ON, connected, warn));
+    #[cfg(windows)]
+    let colored = (connected > 0).then(|| badge::render_over(TRAY_ON, connected, warn));
     match colored.flatten() {
         Some(img) => {
             let _ = tray.set_icon(Some(img));
         }
         None => {
             if let Ok(img) = Image::from_bytes(TRAY_IDLE) {
+                // Windows'ta şablon yok: renkli simge olduğu gibi kullanılır.
                 let _ = tray.set_icon_templated(Some(img));
             }
         }
@@ -646,6 +699,19 @@ fn on_menu(handle: &AppHandle, id: &str) {
 }
 
 fn main() {
+    // Windows: tünel alt süreci (bkz. ras.rs). Arayüz hiç açılmaz.
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("--ras-tunnel") {
+            std::process::exit(ras::tunnel_main(&args[1..]));
+        }
+        // İkinci örnek açılmaz: birincinin tünellerini kendi açılışında
+        // "önceki oturumdan" sayıp çıkışta keserdi.
+        if !ras::single_instance() {
+            return;
+        }
+    }
     tauri::Builder::default()
         .setup(|app| {
             #[cfg(target_os = "macos")]

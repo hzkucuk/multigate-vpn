@@ -3,6 +3,13 @@ use sha2::{Digest, Sha256};
 fn main() {
     // Pakete giren root yardımcısının özeti uygulamaya gömülür; kurulumda
     // root'a ait kopya bununla doğrulanır.
+    // Windows'ta root yardımcısı yok: tüneli Windows'un kendi IKEv2 istemcisi
+    // (RAS) kurar, uygulama kullanıcı yetkisiyle çalışır.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        println!("cargo:rustc-env=HELPER_SHA256=");
+        tauri_build::build();
+        return;
+    }
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let helper = format!("{dir}/../target/release/multigate-helper");
     println!("cargo:rerun-if-changed={helper}");

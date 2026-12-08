@@ -37,7 +37,7 @@ These are the values the guide shows for each template.
 - **under consideration**: no work has started; see the [roadmap](ROADMAP.md).
 - **not supported by the platform's client**: the VPN client built into that operating system cannot do it.
 
-About Windows: "tested" means the FortiGate side of the certificate + EAP template has been tested with **Windows' own IKEv2 client**. There is no Windows version of MultiGate VPN yet; it is in development. See the [roadmap](ROADMAP.md).
+About Windows: "tested" means the FortiGate side of the certificate + EAP template has been tested with **Windows' own IKEv2 client**. The Windows version of MultiGate VPN is in development and not released yet. It drives that same built-in client and supports only this template. In a Windows 11 ARM virtual machine it has been connected to two FortiGates at the same time, with split tunnelling. It uses fixed proposals (AES-GCM 128, SHA-256, DH group 14, PFS group 14), which the commands below accept, and takes the split networks from the phase 2 `src-subnet`; the profile's network list is not used there. See [ARCHITECTURE.md](ARCHITECTURE.md#windows-in-development) and the [roadmap](ROADMAP.md).
 
 About macOS: MultiGate VPN 0.4 supports the certificate + EAP template, so the same FortiGate tunnel can serve both Windows and macOS. It has been tested with two FortiGates on FortiOS 7.4 (Let's Encrypt certificates, EAP-MSCHAPv2, local users) connected at the same time, with split tunnelling. The gateway's certificate must be a Let's Encrypt certificate whose subject is exactly `CN=<the domain name you connect to>`, and the FortiGate's phase 1 `localid` must be left empty (see [Let's Encrypt certificate](#lets-encrypt-certificate)).
 
@@ -181,7 +181,7 @@ diagnose sys acme status-full vpn.example.com
 
 **Client settings**
 
-- **Windows** (Windows' own VPN settings): server `vpn.example.com`, not the IP address; it must match the name in the certificate. Type IKEv2, authentication EAP (MSCHAPv2). Split tunnelling on. The Windows version of MultiGate VPN will set this up itself (in development); until then, connect with Windows' own VPN settings.
+- **Windows** (Windows' own VPN settings): server `vpn.example.com`, not the IP address; it must match the name in the certificate. Type IKEv2, authentication EAP (MSCHAPv2). Split tunnelling on. The Windows version of MultiGate VPN will set this up itself (in development, not released yet); until then, connect with Windows' own VPN settings. In the Windows version, create an IPsec profile with IKE version **IKEv2 (sertifika + EAP)**, server `vpn.example.com`, username and password; the DH group, PFS and networks fields are not used on Windows.
 - **macOS** (MultiGate VPN 0.4 or later, new profile): type IPsec, IKE version **IKEv2 (sertifika + EAP)** (IKEv2, certificate + EAP), server `vpn.example.com`, not the IP address; it must match the certificate's subject (`CN=vpn.example.com`) exactly. Username and password; there is no pre-shared key field. DH group 14, PFS on, networks through the tunnel (**Tünelden geçecek ağlar**): `10.10.0.0/24`. The username and the local ID may not be the same as the server name. On the FortiGate, leave `localid` unset in this phase 1 (the commands above do not set it); if the gateway sends a domain name as its identity, the connection fails.
 
 ### IKEv2 · PSK only

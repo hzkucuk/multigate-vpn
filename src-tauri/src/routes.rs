@@ -1,6 +1,7 @@
 //! Yönlendirme tablosunu okur ve tüneller arası ağ çakışmalarını bulur.
 
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,7 @@ impl std::fmt::Display for Net {
 }
 
 /// BSD netstat biçimi: "default", "10.1/16", "192.168.1" (=/24), "10.0.0.1" (=/32).
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_dest(s: &str) -> Option<Net> {
     if s == "default" {
         return Some(Net { addr: 0, prefix: 0 });
@@ -72,6 +74,7 @@ fn parse_dest(s: &str) -> Option<Net> {
     (prefix <= 32).then_some(Net { addr, prefix })
 }
 
+#[derive(Default)]
 pub struct Table {
     /// arayüz -> o arayüzden giden ağlar (ağ geçidinin kendi yolu hariç)
     pub by_iface: HashMap<String, Vec<Net>>,
@@ -79,6 +82,15 @@ pub struct Table {
     pub local: Vec<(String, Net)>,
 }
 
+/// Windows: rota tablosu henüz okunmuyor (ileride GetIpForwardTable2).
+/// Unix yolları Windows'ta `C:\usr\sbin\…` gibi, herhangi bir kullanıcının
+/// dosya bırakabileceği yerlere çözülür: asla çalıştırılmaz.
+#[cfg(windows)]
+pub fn read_table() -> Table {
+    Table::default()
+}
+
+#[cfg(not(windows))]
 pub fn read_table() -> Table {
     let out = Command::new("/usr/sbin/netstat")
         .args(["-rn", "-f", "inet"])
@@ -89,6 +101,7 @@ pub fn read_table() -> Table {
 }
 
 /// `netstat -rn -f inet` çıktısını ayrıştırır.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn parse_table(out: &str) -> Table {
     let mut by_iface: HashMap<String, Vec<Net>> = HashMap::new();
     let mut local = Vec::new();

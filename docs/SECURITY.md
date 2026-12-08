@@ -104,6 +104,24 @@ DH group 2 (`modp1024`) is offered only because some older gateways still requir
 
 A future signed build will replace the sudoers rule with a privileged helper registered through `SMAppService`, which pins the binary it runs by its code signature.
 
+## Windows (in development)
+
+Everything above is about macOS. The Windows version is not released yet: no installer has been published and builds are unsigned. Its security model is simpler, because nothing runs with raised privileges.
+
+- **No administrator rights.** The app and its tunnel processes run as your user. There is no helper, no sudoers rule and no service. The tunnel is set up by Windows' built-in IKEv2 client through the RAS API.
+- **Tunnel process input.** The app starts its own executable as `--ras-tunnel <id> --server <host> --user <user>` and checks the values again there: the profile id is `[a-z0-9-]{1,48}`; the server is a host name or IPv4 address made of letters, digits, `.` and `-`, at most 253 characters, not starting with `-` or `.`; the username and password are shorter than 256 characters and contain no control characters. Only IKEv2 certificate + EAP profiles are accepted. The values go into RAS API structures, not onto another program's command line, so they cannot be read as options.
+- **Password.** Stored in Windows Credential Manager (service `MultiGate VPN`). The app passes it to the tunnel process on stdin, never as an argument, so it does not appear in the process list. The tunnel process copies it into the dial parameters for `RasDialW` and overwrites its own copies after the call. This is best effort: the standard library's stdin buffer and the app's copy are not cleared. The app does not ask Windows to save the password with the VPN entry; whether Windows itself caches EAP credentials after a dial has not been checked yet.
+- **Phone book.** VPN entries are written to your own phone book (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`), not to the one shared by all users. Entries are named `MultiGate-<profile id>`, and the app edits only those sections. The file is replaced through a new temporary file with an unpredictable name, and the change is abandoned if another program changed the phone book in the meantime. Deleting a profile deletes its entry. The app only touches connections dialed from your own phone book, so another user's `MultiGate-` tunnel on the same computer is left alone.
+- **Gateway certificate.** Windows checks the gateway's certificate itself: it must come from a CA that Windows trusts and match the server name. The Let's Encrypt-only rule of the macOS helper does not apply on Windows.
+- **Encryption** is fixed: AES-GCM 128, SHA-256, DH group 14, PFS group 14.
+- **Output.** Text from Windows (RAS error messages) is reduced to one line and prefixed if it starts with `MULTIGATE-`, so it cannot be mistaken for the tunnel process's own status lines.
+- **Ownership.** Each tunnel process holds a named mutex for its profile. A `MultiGate-` connection without that mutex has no owner and is hung up when the app starts or when its tunnel process ends. A second tunnel process for the same profile is refused, and only one copy of the app runs at a time. Windows' own automatic redial is turned off for these entries, so a dropped tunnel is re-established only by the app.
+- **Mutex names** live in the session's `Local\` namespace (`MultiGateVPN-tunnel-<id>`, `MultiGateVPN-pbk`, `MultiGateVPN-app`). A program in the same session can create these names first and so stop a profile from connecting or keep an ownerless connection from being hung up. This is a denial of service, not a way to read or change a tunnel.
+- **No Unix commands.** The route and interface analysis that runs `netstat` and `ifconfig` on macOS is switched off on Windows, so the app never runs a path like `C:\usr\sbin\netstat.exe` that any user could create.
+- **Logs** are written to `%LOCALAPPDATA%\MultiGate VPN\Logs\`. They contain gateway addresses, tunnel IPs and log lines, not passwords.
+
+Other programs running as your user can read and change your phone book and your Credential Manager entries, as with any per-user data. That is the same exposure as Windows' own VPN settings.
+
 ## Reporting a vulnerability
 
 Please open a GitHub security advisory ("Report a vulnerability" on the Security tab) rather than a public issue.

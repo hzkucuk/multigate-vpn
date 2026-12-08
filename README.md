@@ -64,6 +64,8 @@ MultiGate VPN is written in **Rust** on top of **[Tauri 2](https://tauri.app)**.
 
 All IPsec profiles share one `charon` process, because only one process can listen on UDP 500 and 4500. The helper starts it for the first IPsec connection and stops it when the last one closes.
 
+This is the macOS design. The Windows version, still in development, uses Windows' built-in IKEv2 client instead and needs no root helper (see [below](#windows-in-development)).
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 
 ## Platform support
@@ -72,7 +74,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Available |
 | Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect and WireGuard already run there, so most of the work is packaging. |
-| Windows | 🛠 In development (prototype), with Fortinet **IPsec** as the focus. Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
+| Windows | 🛠 In development, first release coming soon. Fortinet **IPsec** IKEv2 (certificate + EAP) only, through Windows' built-in IKEv2 client. Not released yet: no installer, unsigned. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
 
 All platforms will share one version number.
@@ -130,6 +132,28 @@ Move the app to `/Applications` if you want to keep it.
   - with IKEv2, FortiGate sends its split-tunnel networks in a way strongSwan does not read, so the tunnel becomes a full tunnel unless either the gateway's phase 2 local selector is set to those networks (`set src-subnet …` in `phase2-interface`) or you list them in the profile under **Networks through the tunnel** (with IKEv1 only one network can be listed there).
 - SAML / SSO login is not supported yet, and neither are OpenConnect logins that need more than a password and one code.
 - `wg-quick` applies a WireGuard config's `DNS =` line to every network service. Leave it out if you run other tunnels at the same time.
+
+## Windows (in development)
+
+The Windows version is not released yet. There is no published installer, and builds are not signed. This is what the code does today:
+
+- **One profile type.** Only Fortinet IPsec profiles with **IKEv2 certificate + EAP** (EAP-MSCHAPv2) connect. This is the first template in the [FortiGate setup guide](docs/FORTIGATE.md). Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 "PSK only" are not available on Windows yet; they may come later.
+- **Windows' own IKEv2 client.** The tunnel is set up by the IKEv2 client built into Windows (the RAS API), not by strongSwan. No administrator rights, no root helper and no sudoers rule are involved.
+- **One process per tunnel.** The app starts its own `.exe` once per tunnel, in a `--ras-tunnel` mode. That process hangs up the connection when its stdin closes, so tunnels do not outlive the app, the same as on macOS. The same profile cannot be connected twice.
+- **Fixed encryption:** AES-GCM 128, SHA-256, DH group 14, PFS group 14. The profile's DH group and PFS settings are not used. The FortiGate template accepts these values.
+- **Split tunnel from the gateway.** The traffic selectors the gateway sends become routes. The profile's **Networks through the tunnel** list is not used on Windows, so the gateway's phase 2 `src-subnet` must be set (the template does this).
+- **VPN entries.** Each profile gets an entry named `MultiGate-<profile id>` in your own phone book (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`). It shows up in Windows' VPN settings. Deleting the profile in the app deletes the entry.
+- **Password** is kept in Windows Credential Manager and handed to the tunnel process on stdin, never as an argument.
+- **Disconnects** are detected through Windows' RAS disconnect notification, with a status check every 3 seconds as a fallback. A wrong password (RAS error 645) stops the automatic retries.
+
+**Tested:** in a Windows 11 ARM virtual machine, connected to two real FortiGates (two different gateways) at the same time. The split routes were correct and traffic passed.
+
+**Not done or not tested yet:**
+
+- the app's Windows interface (window and notification area icon) has not been tried by hand,
+- there is no route-conflict analysis on Windows,
+- FortiClient profile import is macOS-only,
+- no installer (NSIS) has been published, and builds are unsigned.
 
 ## Contributing
 

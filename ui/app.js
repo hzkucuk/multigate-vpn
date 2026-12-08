@@ -24,6 +24,19 @@ const ENGINE = {
 
 let profiles = [];
 let setup = null;
+
+// Windows'ta tüneli Windows'un kendi IKEv2 istemcisi kurar; şimdilik yalnız
+// Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır.
+const onWindows = () => !!setup && setup.platform === "windows";
+const windowsSupported = (p) => p.kind === "ipsec" && p.ike_version === 2 && !!p.gw_cert && !p.psk_only;
+
+function applyPlatform() {
+  const win = onWindows();
+  const f = $("form");
+  for (const o of f.kind.options) o.disabled = win && o.value !== "ipsec";
+  for (const o of f.ike_version.options) o.disabled = win && o.value !== "2cert";
+  $("btn-import").hidden = win; // FortiClient aktarımı macOS'a özgü
+}
 let selected = null; // profil kimliği, ya da "__new__"
 let formFor = undefined; // formun en son hangi profil için doldurulduğu
 
@@ -177,6 +190,10 @@ function fillForm(v) {
   f.psk.value = "";
   f.psk.placeholder = v && v.has_password ? "Anahtar Zinciri'nde kayıtlı (değiştirmek için yaz)" : "FortiGate'teki ön paylaşımlı anahtar";
   f.ike_version.value = p.ike_version === 2 && p.psk_only ? "2psk" : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
+  if (!v && onWindows()) {
+    f.kind.value = "ipsec";
+    f.ike_version.value = "2cert";
+  }
   f.dh_group.value = String(p.dh_group || 5);
   f.pfs.checked = p.pfs !== false;
   f.aggressive.checked = p.aggressive !== false;
@@ -238,8 +255,11 @@ function renderDetail() {
 
   const eng = ENGINE[p.kind] || ENGINE.fortinet;
   const engineMissing = setup && setup[eng[0]] === false;
-  $("d-engine").hidden = !engineMissing;
-  $("d-engine").textContent = engineMissing ? `Bu tür için gereken motor kurulu değil. Terminalde: ${eng[1]}` : "";
+  const winUnsupported = onWindows() && !windowsSupported(p);
+  $("d-engine").hidden = !engineMissing && !winUnsupported;
+  $("d-engine").textContent = winUnsupported
+    ? "Bu profil türü Windows'ta henüz desteklenmiyor. Windows'ta yalnızca Fortinet IPsec IKEv2 (sertifika + EAP) profilleri bağlanır."
+    : engineMissing ? `Bu tür için gereken motor kurulu değil. Terminalde: ${eng[1]}` : "";
 
   const pill = $("d-pill");
   pill.hidden = false;
@@ -465,6 +485,7 @@ async function checkSetup() {
   const s = await invoke("setup_status");
   const changed = JSON.stringify(s) !== JSON.stringify(setup);
   setup = s;
+  applyPlatform();
   if (changed) renderDetail();
   const b = $("setup");
   b.replaceChildren();

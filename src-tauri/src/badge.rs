@@ -1,5 +1,7 @@
 //! Menü çubuğu simgesi: bağlıyken mavi kalkan ve sağ alt köşede bağlantı
 //! sayısını gösteren renkli bir rozet. Rozet çalışma anında çizilir.
+//! Windows'ta simge zaten renkli (mavi zemin, beyaz kalkan); rozet boyamadan
+//! üstüne çizilir.
 
 use tauri::image::Image;
 
@@ -24,15 +26,30 @@ const GLYPHS: [[u8; 7]; 11] = [
 
 /// `shield_png`'deki şekli maviye boyar ve üstüne `count` rozetini çizer.
 /// `warn` doğruysa rozet turuncu olur.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn render(shield_png: &[u8], count: usize, warn: bool) -> Option<Image<'static>> {
-    let base = Image::from_bytes(shield_png).ok()?;
+    draw(shield_png, count, warn, true)
+}
+
+/// Renkli simgenin üstüne rozeti çizer; simgenin renklerine dokunmaz.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn render_over(icon_png: &[u8], count: usize, warn: bool) -> Option<Image<'static>> {
+    draw(icon_png, count, warn, false)
+}
+
+fn draw(png: &[u8], count: usize, warn: bool, recolor: bool) -> Option<Image<'static>> {
+    let base = Image::from_bytes(png).ok()?;
     let (w, h) = (base.width() as usize, base.height() as usize);
     let mut px = base.rgba().to_vec();
-    for p in px.as_chunks_mut::<4>().0 {
-        p[..3].copy_from_slice(&SHIELD);
+    if recolor {
+        for p in px.as_chunks_mut::<4>().0 {
+            p[..3].copy_from_slice(&SHIELD);
+        }
     }
 
-    let r = w as f32 * 0.25;
+    // Windows simgeyi 16 piksele küçültür: rozet ve rakam orada da okunsun
+    // diye renkli (Windows) simgede daha büyük çizilir.
+    let r = w as f32 * if recolor { 0.25 } else { 0.33 };
     let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
     let color = if warn { ORANGE } else { GREEN };
     for y in 0..h {
@@ -51,7 +68,11 @@ pub fn render(shield_png: &[u8], count: usize, warn: bool) -> Option<Image<'stat
     }
 
     let glyph = &GLYPHS[count.min(10)];
-    let scale = (w / 22).max(1);
+    let scale = if recolor {
+        (w / 22).max(1)
+    } else {
+        (w / 16).max(1)
+    };
     let (gw, gh) = (5 * scale, 7 * scale);
     let ox = (cx - gw as f32 / 2.0).round() as usize;
     let oy = (cy - gh as f32 / 2.0).round() as usize;
@@ -94,6 +115,19 @@ mod tests {
         let (x, y) = (w - w / 4 - 1, h - w / 2 + 2);
         assert_eq!(pixel(&ok, x, y), [GREEN[0], GREEN[1], GREEN[2], 255]);
         assert_eq!(pixel(&warn, x, y), [ORANGE[0], ORANGE[1], ORANGE[2], 255]);
+    }
+
+    #[test]
+    fn windows_icon_keeps_its_colors() {
+        const WIN_PNG: &[u8] = include_bytes!("../icons/tray-win-on.png");
+        let base = Image::from_bytes(WIN_PNG).unwrap();
+        let img = render_over(WIN_PNG, 1, false).unwrap();
+        // Sol üst köşe rozetten uzak: zemin rengi korunur.
+        let (x, y) = (base.width() / 3, base.height() / 3);
+        assert_eq!(pixel(&img, x, y), pixel(&base, x, y));
+        let (w, h) = (img.width(), img.height());
+        let (bx, by) = (w - w / 4 - 1, h - w / 2 + 2);
+        assert_eq!(pixel(&img, bx, by), [GREEN[0], GREEN[1], GREEN[2], 255]);
     }
 
     #[test]

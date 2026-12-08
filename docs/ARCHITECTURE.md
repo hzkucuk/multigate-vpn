@@ -9,7 +9,8 @@ multigate-vpn/
 │       ├── main.rs       tray menu, window, Tauri commands, helper installer
 │       ├── vpn.rs        one supervised tunnel process per profile, log parsing, state
 │       ├── routes.rs     reads the routing table, finds overlapping networks
-│       └── profiles.rs   profile store (JSON), Keychain, FortiClient import
+│       ├── profiles.rs   profile store (JSON), Keychain, FortiClient import
+│       └── ras.rs        Windows only (in development): tunnels through Windows' IKEv2 client
 ├── helper/               multigate-helper: the only code that runs as root
 │   └── src/
 │       ├── main.rs       subcommands, input validation, openfortivpn/openconnect/wg-quick
@@ -70,6 +71,46 @@ Each profile has a `kind`. The connection manager builds the helper call and par
 In every case the helper process lives exactly as long as the tunnel does, so the app simply waits for it to exit. Only tunnels left over from an earlier session are polled, through `multigate-helper status` every 15 seconds.
 
 Secrets per kind: Fortinet and OpenConnect keep a password in the Keychain. WireGuard keeps the whole config, private key included. IPsec keeps the pre-shared key and the password together in one Keychain item, so macOS asks for access only once (in "certificate + EAP" profiles the item holds only the password).
+
+## Windows (in development)
+
+The Windows version is not released yet. Everything above describes macOS. On Windows the same app (`src-tauri`) runs as a notification area app, but there is no root helper, no sudoers rule and no third-party engine. The tunnel is set up by Windows' built-in IKEv2 client through the RAS API (`src-tauri/src/ras.rs`).
+
+Status: two tunnels to two different real FortiGates were up at the same time in a Windows 11 ARM virtual machine, with correct split routes and traffic passing. The app's Windows interface (window and notification area icon) has not been tried by hand yet, and no installer has been published.
+
+**Supported profiles.** Only Fortinet IPsec with IKEv2, gateway certificate and EAP-MSCHAPv2 (the "certificate + EAP" template in [FORTIGATE.md](FORTIGATE.md)). Any other profile is refused before a process is started. Fortinet SSL VPN is not planned for Windows. OpenConnect, WireGuard, IKEv1 and IKEv2 PSK only may follow later.
+
+**One tunnel process per profile.** For each connection the app starts its own executable, without a console window:
+
+```
+multigate-vpn.exe --ras-tunnel <id> --server <host> --user <user>
+```
+
+The password arrives on the first line of stdin. The tunnel process:
+
+1. Takes a named mutex for the profile (`Local\MultiGateVPN-tunnel-<id>`). If the mutex already exists, the profile is already connected and the process stops. The same profile cannot be opened twice.
+2. Hangs up a RAS connection named `MultiGate-<id>` if one is still up. Since this process now holds the mutex, such a connection has no owner.
+3. Writes the VPN entry `MultiGate-<id>` into the user's own phone book, `%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`, with `RasSetEntryPropertiesW`: IKEv2 only, EAP-MSCHAPv2, no default route through the tunnel. It then sets the keys the RAS API does not expose, inside that entry's section only: `PlumbIKEv2TSAsRoutes=1` (the gateway's traffic selectors become routes), `DisableClassBasedDefaultRoute=1`, and one custom IPsec policy: AES-GCM 128, SHA-256, DH group 14, PFS group 14. The file is written to a temporary file and renamed, and a second mutex (`Local\MultiGateVPN-pbk`) keeps two tunnels that start together from overwriting each other's changes.
+4. Dials with `RasDialW`, with Windows' connect and reconnect dialogs turned off.
+5. Prints the same `MULTIGATE-` lines as the macOS helper, so the connection manager (`vpn.rs`) parses both the same way: `MULTIGATE-IPSEC-UP: <virtual IP> MultiGate-<id>` when the tunnel is up, `MULTIGATE-AUTH-FAILED` for a rejected username or password, and `MULTIGATE-ERROR: …` / `MULTIGATE-INFO: …`. Text from Windows (RAS error messages) is reduced to one line and cannot start with `MULTIGATE-`.
+6. Waits. Windows' RAS disconnect notification (`RasConnectionNotificationW`) ends the wait, and the connection status is also checked every 3 seconds in case the notification is missed.
+
+Exit codes: 0 when the user disconnected, 1 when the connection dropped, 2 when it could not connect.
+
+**Tunnels never outlive the app.** As on macOS, the app keeps the tunnel process's stdin open. When it closes (Disconnect, Quit, a crash, the process killed), the tunnel process hangs up the connection and exits. If both processes die at once, the connection is left without an owner: at startup the app hangs up every `MultiGate-` connection whose mutex no longer exists. Connections whose owner is still alive are shown as connected.
+
+**Errors.** Some RAS error codes get a plain explanation: 645 and 691 (username or password rejected; 645 was seen against a FortiGate with a wrong EAP password), 868 (server name not resolved), 809 (no answer, wrong address or UDP 500/4500 blocked), 13801 (gateway certificate not accepted) and 13868 (no matching proposals). A rejected password stops the automatic reconnect.
+
+**Split tunnel.** The routes come from the traffic selectors the gateway sends, so the FortiGate's phase 2 `src-subnet` must be set to the split networks. The profile's network list (`--net` on macOS) is not used on Windows; the app writes a note to the log when a profile has one.
+
+**Other differences from macOS:**
+
+- Secrets are kept in Windows Credential Manager (service `MultiGate VPN`) instead of the Keychain.
+- Profiles are kept in the app's configuration directory (`%APPDATA%\com.hzkucuk.multigatevpn\profiles.json`).
+- Logs are written to `%LOCALAPPDATA%\MultiGate VPN\Logs\<profile>.log`.
+- Route-conflict analysis (`routes.rs`) parses macOS `netstat` output and does not run on Windows.
+- FortiClient import reads FortiClient's macOS settings file and has no Windows counterpart.
+- Deleting a profile also deletes its phone-book entry.
 
 ## Adding another engine
 

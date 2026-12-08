@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg_attr(windows, allow(dead_code))]
 pub const HELPER: &str = "/usr/local/libexec/multigate-helper";
+#[cfg_attr(windows, allow(dead_code))]
 const SUDO: &str = "/usr/bin/sudo";
 const LOG_LINES: usize = 600;
 
@@ -130,6 +132,10 @@ fn retry_decision(i: &RetryInput) -> RetryDecision {
 /// kendi iletileri: openfortivpn 1.24, openconnect 9.21 (`strings` ile
 /// doğrulandı), strongSwan için `ipsec_error` ile aynı kalıplar.
 fn auth_failure(kind: Kind, line: &str) -> bool {
+    // Windows tünel süreci (RAS) kimlik doğrulama hatasını açıkça bildirir.
+    if helper_mark(line, "MULTIGATE-AUTH-FAILED").is_some() {
+        return true;
+    }
     let l = line.to_ascii_lowercase();
     match kind {
         Kind::Fortinet => {
@@ -650,100 +656,132 @@ impl Manager {
         }
         self.changed();
 
-        let otp = otp.filter(|o| !o.is_empty());
-        let mut args: Vec<String> = vec!["-n".into(), HELPER.into()];
-        let stdin_text = match p.kind {
-            Kind::Fortinet => {
-                args.extend(["connect".into(), p.id.clone()]);
-                args.extend([
-                    "--host".into(),
-                    p.host.clone(),
-                    "--port".into(),
-                    p.port.to_string(),
-                ]);
-                args.extend(["--user".into(), p.username.clone()]);
-                for c in &p.trusted_certs {
-                    args.extend(["--cert".into(), c.clone()]);
-                }
-                if !p.realm.is_empty() {
-                    args.extend(["--realm".into(), p.realm.clone()]);
-                }
-                if let Some(o) = otp {
-                    args.extend(["--otp".into(), o.to_string()]);
-                }
-                format!("{secret}\n")
-            }
-            Kind::Openconnect => {
-                args.extend(["oc-connect".into(), p.id.clone()]);
-                args.extend([
-                    "--server".into(),
-                    p.host.clone(),
-                    "--protocol".into(),
-                    p.oc_protocol.clone(),
-                ]);
-                args.extend(["--user".into(), p.username.clone()]);
-                for c in &p.trusted_certs {
-                    args.extend(["--pin".into(), c.clone()]);
-                }
-                if !p.authgroup.is_empty() {
-                    args.extend(["--authgroup".into(), p.authgroup.clone()]);
-                }
-                // Her zaman iki satır: parola ve (boş olabilen) doğrulama kodu.
-                format!("{secret}\n{}\n", otp.unwrap_or(""))
-            }
-            Kind::Ipsec => {
-                let psk_only = p.psk_only && p.ike_version == 2;
-                let gw_cert = p.gw_cert && p.ike_version == 2;
-                let Some((psk, password)) =
-                    crate::profiles::split_ipsec(secret).filter(|(psk, pw)| {
-                        (psk_only || !pw.is_empty()) && (gw_cert || !psk.is_empty())
-                    })
-                else {
-                    let msg = "Kayıtlı IPsec bilgisi eksik; PSK ve parolayı yeniden kaydet";
-                    self.fail(&p.id, msg.into());
-                    return Err(msg.into());
-                };
-                let password = if psk_only { "" } else { password };
-                args.extend(["ipsec-up".into(), p.id.clone()]);
-                args.extend(["--server".into(), p.host.clone()]);
-                if psk_only {
-                    args.extend(["--auth".into(), "psk".into()]);
-                } else {
-                    if gw_cert {
-                        args.extend(["--auth".into(), "cert".into()]);
+        // Windows: uygulamanın kendi .exe'si `--ras-tunnel` kipinde, tüneli
+        // Windows'un IKEv2 istemcisiyle kurar (bkz. ras.rs).
+        #[cfg(windows)]
+        let (program, args, stdin_text) = {
+            let _ = otp;
+            match crate::ras::tunnel_command(p, secret) {
+                Ok((exe, args, stdin_text)) => {
+                    if !p.split_nets.is_empty() {
+                        self.push_log(
+                            &p.id,
+                            "[windows] Tünelden geçen ağlar ağ geçidinden alınır; profildeki ağ listesi kullanılmaz.",
+                        );
                     }
-                    args.extend(["--user".into(), p.username.clone()]);
+                    (exe.into_os_string(), args, stdin_text)
                 }
-                // Sertifika kipinde yardımcı PSK satırını boş bekler.
-                let psk = if gw_cert { "" } else { psk };
-                args.extend(["--ike".into(), p.ike_version.to_string()]);
-                args.extend(["--dh".into(), p.dh_group.to_string()]);
-                args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
-                args.extend([
-                    "--mode".into(),
-                    if p.aggressive { "aggressive" } else { "main" }.into(),
-                ]);
-                if !p.local_id.is_empty() {
-                    args.extend(["--localid".into(), p.local_id.clone()]);
+                Err(msg) => {
+                    self.fail(&p.id, msg.clone());
+                    return Err(msg);
                 }
-                for n in &p.split_nets {
-                    args.extend(["--net".into(), n.clone()]);
-                }
-                format!("{password}\n{psk}\n")
-            }
-            Kind::Wireguard => {
-                args.extend(["wg-up".into(), p.id.clone()]);
-                // Uzunluk ön ekli: stdin açık kalacağı için EOF'a güvenemeyiz.
-                format!("{}\n{secret}", secret.len())
             }
         };
+        #[cfg(not(windows))]
+        let (program, args, stdin_text) = {
+            let otp = otp.filter(|o| !o.is_empty());
+            let mut args: Vec<String> = vec!["-n".into(), HELPER.into()];
+            let stdin_text = match p.kind {
+                Kind::Fortinet => {
+                    args.extend(["connect".into(), p.id.clone()]);
+                    args.extend([
+                        "--host".into(),
+                        p.host.clone(),
+                        "--port".into(),
+                        p.port.to_string(),
+                    ]);
+                    args.extend(["--user".into(), p.username.clone()]);
+                    for c in &p.trusted_certs {
+                        args.extend(["--cert".into(), c.clone()]);
+                    }
+                    if !p.realm.is_empty() {
+                        args.extend(["--realm".into(), p.realm.clone()]);
+                    }
+                    if let Some(o) = otp {
+                        args.extend(["--otp".into(), o.to_string()]);
+                    }
+                    format!("{secret}\n")
+                }
+                Kind::Openconnect => {
+                    args.extend(["oc-connect".into(), p.id.clone()]);
+                    args.extend([
+                        "--server".into(),
+                        p.host.clone(),
+                        "--protocol".into(),
+                        p.oc_protocol.clone(),
+                    ]);
+                    args.extend(["--user".into(), p.username.clone()]);
+                    for c in &p.trusted_certs {
+                        args.extend(["--pin".into(), c.clone()]);
+                    }
+                    if !p.authgroup.is_empty() {
+                        args.extend(["--authgroup".into(), p.authgroup.clone()]);
+                    }
+                    // Her zaman iki satır: parola ve (boş olabilen) doğrulama kodu.
+                    format!("{secret}\n{}\n", otp.unwrap_or(""))
+                }
+                Kind::Ipsec => {
+                    let psk_only = p.psk_only && p.ike_version == 2;
+                    let gw_cert = p.gw_cert && p.ike_version == 2;
+                    let Some((psk, password)) =
+                        crate::profiles::split_ipsec(secret).filter(|(psk, pw)| {
+                            (psk_only || !pw.is_empty()) && (gw_cert || !psk.is_empty())
+                        })
+                    else {
+                        let msg = "Kayıtlı IPsec bilgisi eksik; PSK ve parolayı yeniden kaydet";
+                        self.fail(&p.id, msg.into());
+                        return Err(msg.into());
+                    };
+                    let password = if psk_only { "" } else { password };
+                    args.extend(["ipsec-up".into(), p.id.clone()]);
+                    args.extend(["--server".into(), p.host.clone()]);
+                    if psk_only {
+                        args.extend(["--auth".into(), "psk".into()]);
+                    } else {
+                        if gw_cert {
+                            args.extend(["--auth".into(), "cert".into()]);
+                        }
+                        args.extend(["--user".into(), p.username.clone()]);
+                    }
+                    // Sertifika kipinde yardımcı PSK satırını boş bekler.
+                    let psk = if gw_cert { "" } else { psk };
+                    args.extend(["--ike".into(), p.ike_version.to_string()]);
+                    args.extend(["--dh".into(), p.dh_group.to_string()]);
+                    args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
+                    args.extend([
+                        "--mode".into(),
+                        if p.aggressive { "aggressive" } else { "main" }.into(),
+                    ]);
+                    if !p.local_id.is_empty() {
+                        args.extend(["--localid".into(), p.local_id.clone()]);
+                    }
+                    for n in &p.split_nets {
+                        args.extend(["--net".into(), n.clone()]);
+                    }
+                    format!("{password}\n{psk}\n")
+                }
+                Kind::Wireguard => {
+                    args.extend(["wg-up".into(), p.id.clone()]);
+                    // Uzunluk ön ekli: stdin açık kalacağı için EOF'a güvenemeyiz.
+                    format!("{}\n{secret}", secret.len())
+                }
+            };
 
-        let spawned = Command::new(SUDO)
-            .args(&args)
+            (std::ffi::OsString::from(SUDO), args, stdin_text)
+        };
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            // Alt süreç için konsol penceresi açılmasın (CREATE_NO_WINDOW).
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let spawned = cmd.spawn();
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -791,6 +829,10 @@ impl Manager {
     /// Süreç tabanlı bir tünel bittiğinde durumu toparlar. Tünel kullanıcı
     /// istemeden düştüyse ve profil izin veriyorsa yeniden bağlanmayı kurar.
     fn finish(self: &Arc<Self>, id: &str) {
+        // Windows: RAS bağlantısının sahibi Windows'tur; tünel süreci
+        // öldürüldüyse bağlantı açık kalabilir. Sahipsizse kapatılır.
+        #[cfg(windows)]
+        crate::ras::hangup_if_unowned(id);
         let mut retry = None;
         let mut stopped = None;
         {
@@ -914,9 +956,7 @@ impl Manager {
         }
         let (me, id) = (self.clone(), id.to_string());
         thread::spawn(move || {
-            let _ = Command::new(SUDO)
-                .args(["-n", HELPER, "disconnect", &id])
-                .output();
+            stop_tunnel(&id);
             if let Some(c) = me.conns.lock().unwrap().get_mut(&id) {
                 c.info = ConnInfo::default();
             }
@@ -940,20 +980,26 @@ impl Manager {
         let handles: Vec<_> = self
             .active_ids()
             .into_iter()
-            .map(|id| {
-                thread::spawn(move || {
-                    let _ = Command::new(SUDO)
-                        .args(["-n", HELPER, "disconnect", &id])
-                        .output();
-                })
-            })
+            .map(|id| thread::spawn(move || stop_tunnel(&id)))
             .collect();
         for h in handles {
             let _ = h.join();
         }
     }
 
+    /// Windows: sahibi yaşayan RAS bağlantıları: kimlik -> girdi adı.
+    #[cfg(windows)]
+    fn helper_status() -> Option<HashMap<String, Option<String>>> {
+        Some(
+            crate::ras::status()
+                .into_iter()
+                .map(|(id, entry)| (id, Some(entry)))
+                .collect(),
+        )
+    }
+
     /// Yardımcıya göre şu an açık olan tüneller: kimlik -> (wg ise arayüz).
+    #[cfg(not(windows))]
     fn helper_status() -> Option<HashMap<String, Option<String>>> {
         let out = Command::new(SUDO)
             .args(["-n", HELPER, "status"])
@@ -977,6 +1023,10 @@ impl Manager {
 
     /// Uygulama açılırken, önceki oturumdan açık kalan tünelleri bul.
     pub fn reconcile(self: &Arc<Self>, known: &[(String, Kind)]) {
+        // Windows: sahibi (tünel süreci) ölmüş bağlantılar açık kalmasın.
+        // macOS'ta yardımcı bunu kendisi yapar.
+        #[cfg(windows)]
+        crate::ras::reap_orphans();
         let Some(running) = Self::helper_status() else {
             return;
         };
@@ -1060,6 +1110,10 @@ impl Manager {
         let mut conns = self.conns.lock().unwrap();
 
         // Arayüzü günlükte yakalayamadıysak IP'den bul.
+        // Windows'ta Unix yolu çalıştırılmaz (bkz. routes::read_table).
+        #[cfg(windows)]
+        let ifcfg = String::new();
+        #[cfg(not(windows))]
         let ifcfg = Command::new("/sbin/ifconfig")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -1170,13 +1224,48 @@ impl Manager {
     }
 }
 
-/// Günlük dosyalarının klasörü: `~/Library/Logs/MultiGate VPN/`.
+/// Bu oturumun başlatmadığı (önceki oturumdan kalan) ya da çıkışta
+/// kapatılan tüneli indirir.
+fn stop_tunnel(id: &str) {
+    #[cfg(windows)]
+    let _ = crate::ras::hangup(id);
+    #[cfg(not(windows))]
+    let _ = Command::new(SUDO)
+        .args(["-n", HELPER, "disconnect", id])
+        .output();
+}
+
+/// Günlük dosyalarının klasörü: macOS'ta `~/Library/Logs/MultiGate VPN/`,
+/// Windows'ta `%LOCALAPPDATA%\MultiGate VPN\Logs\`.
 pub fn log_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join("Library/Logs/MultiGate VPN"))
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            std::path::Path::new(&base)
+                .join("MultiGate VPN")
+                .join("Logs"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(std::path::Path::new(&home).join("Library/Logs/MultiGate VPN"))
+    }
 }
 
 /// Yerel saat, `2026-12-06 11:39:13` biçiminde.
+#[cfg(windows)]
+fn local_stamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+/// Yerel saat, `2026-12-06 11:39:13` biçiminde.
+#[cfg(not(windows))]
 fn local_stamp() -> String {
     let t = now() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -1197,6 +1286,7 @@ fn local_stamp() -> String {
 /// Bir profilin satırını `<id>.log` dosyasına ekler. Dosya 1 MiB'ı geçince
 /// `<id>.log.1` olarak saklanır ve yenisi açılır. Yazılamazsa sessizce geçer.
 fn log_to_file(id: &str, line: &str) {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = log_dir() else { return };
     if std::fs::create_dir_all(&dir).is_err() {
@@ -1206,12 +1296,12 @@ fn log_to_file(id: &str, line: &str) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
         let _ = std::fs::rename(&path, dir.join(format!("{id}.log.1")));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-    {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    // Windows'ta %LOCALAPPDATA% zaten yalnız kullanıcıya açık.
+    #[cfg(unix)]
+    opts.mode(0o600);
+    if let Ok(mut f) = opts.open(&path) {
         let _ = writeln!(f, "{} {line}", local_stamp());
     }
 }
@@ -1348,6 +1438,9 @@ mod tests {
 
     #[test]
     fn auth_failures_stop_reconnect() {
+        // Windows tünel süreci (RAS 645/691); yalnız satır başında.
+        assert!(auth_failure(Kind::Ipsec, "MULTIGATE-AUTH-FAILED"));
+        assert!(!auth_failure(Kind::Ipsec, "motor: MULTIGATE-AUTH-FAILED"));
         // openfortivpn 1.24
         assert!(auth_failure(
             Kind::Fortinet,

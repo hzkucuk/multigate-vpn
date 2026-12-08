@@ -64,6 +64,8 @@ MultiGate VPN **Rust** ile, **[Tauri 2](https://tauri.app)** üzerinde yazıldı
 
 Bütün IPsec profilleri tek bir `charon` sürecini paylaşır, çünkü UDP 500 ve 4500'ü yalnızca bir süreç dinleyebilir. Yardımcı onu ilk IPsec bağlantısında başlatır, son bağlantı kapanınca durdurur.
 
+Bu, macOS'taki yapı. Hâlâ geliştirilen Windows sürümü bunun yerine Windows'un yerleşik IKEv2 istemcisini kullanır ve root yardımcısına ihtiyaç duymaz ([aşağıda](#windows-geliştiriliyor)).
+
 Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 
 ## Platform ve protokol desteği
@@ -72,7 +74,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Var |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
-| Windows | 🛠 Geliştiriliyor (prototip); öncelik Fortinet **IPsec**. Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
+| Windows | 🛠 Geliştiriliyor, ilk sürüm yakında. Yalnızca Fortinet **IPsec** IKEv2 (sertifika + EAP), Windows'un yerleşik IKEv2 istemcisiyle. Henüz yayımlanmadı: yükleyici yok, imzasız. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
 
 Bütün platformlar tek bir sürüm numarasını paylaşacak.
@@ -130,6 +132,28 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
   - IKEv2'de FortiGate split ağlarını strongSwan'ın okumadığı bir biçimde gönderir. Ağ geçidinde phase 2'nin yerel seçicisi bu ağlara ayarlanmazsa (`phase2-interface` içinde `set src-subnet …`) ya da ağlar profilde **Tünelden geçecek ağlar** alanına yazılmazsa tünel tam tünel olur (IKEv1'de bu alana yalnızca bir ağ yazılabilir).
 - SAML / SSO ile giriş henüz desteklenmiyor. Parola ve tek bir koddan fazlasını isteyen OpenConnect girişleri de desteklenmiyor.
 - `wg-quick`, WireGuard yapılandırmasındaki `DNS =` satırını bütün ağ servislerine uygular. Başka tüneller de açık olacaksa bu satırı kaldırın.
+
+## Windows (geliştiriliyor)
+
+Windows sürümü henüz yayımlanmadı. Yayımlanmış bir yükleyici yok, derlemeler imzasız. Kod bugün şunları yapıyor:
+
+- **Tek profil türü.** Yalnızca **IKEv2 sertifika + EAP** (EAP-MSCHAPv2) kullanan Fortinet IPsec profilleri bağlanır. Bu, [FortiGate kurulum rehberi](docs/FORTIGATE.md)'ndeki ilk şablondur. Windows'ta Fortinet SSL VPN planlanmıyor. OpenConnect, WireGuard, IKEv1 ve IKEv2 "yalnız PSK" Windows'ta henüz yok; ileride gelebilir.
+- **Windows'un kendi IKEv2 istemcisi.** Tüneli strongSwan değil, Windows'a yerleşik IKEv2 istemcisi (RAS API) kurar. Yönetici yetkisi, root yardımcısı ya da sudoers kuralı yoktur.
+- **Her tünel için bir süreç.** Uygulama her tünel için kendi `.exe`'sini `--ras-tunnel` kipinde başlatır. Bu süreç stdin'i kapanınca bağlantıyı keser; macOS'taki gibi tüneller uygulamadan uzun yaşamaz. Aynı profil iki kez bağlanamaz.
+- **Sabit şifreleme:** AES-GCM 128, SHA-256, DH grubu 14, PFS grubu 14. Profildeki DH grubu ve PFS ayarları kullanılmaz. FortiGate şablonu bu değerleri kabul eder.
+- **Split tünel ağ geçidinden gelir.** Ağ geçidinin gönderdiği traffic selector'lar rota olur. Profildeki **Tünelden geçecek ağlar** listesi Windows'ta kullanılmaz; bu yüzden ağ geçidinde phase 2 `src-subnet` ayarlı olmalı (şablon bunu yapar).
+- **VPN girdileri.** Her profil, kendi telefon defterinizde (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`) `MultiGate-<profil kimliği>` adlı bir girdi alır. Bu girdi Windows'un VPN ayarlarında görünür. Profil uygulamada silinince girdi de silinir.
+- **Parola** Windows Kimlik Bilgisi Yöneticisi'nde saklanır ve tünel sürecine stdin'den verilir, asla argüman olarak verilmez.
+- **Kopmalar** Windows'un RAS kopma bildirimiyle algılanır; yedek olarak durum 3 saniyede bir yoklanır. Yanlış parola (RAS hatası 645) otomatik yeniden denemeyi durdurur.
+
+**Denendi:** Windows 11 ARM sanal makinede, iki gerçek FortiGate'e (iki farklı ağ geçidi) aynı anda bağlanıldı. Split rotalar doğruydu, trafik geçti.
+
+**Henüz yapılmadı ya da denenmedi:**
+
+- uygulamanın Windows arayüzü (pencere ve bildirim alanı simgesi) elle denenmedi,
+- Windows'ta rota çakışma analizi yok,
+- FortiClient'tan profil aktarma yalnızca macOS'ta,
+- yükleyici (NSIS) yayımlanmadı, derlemeler imzasız.
 
 ## Katkı
 

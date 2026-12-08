@@ -28,8 +28,14 @@ Every backend gets what the app already does for Fortinet SSL VPN: several simul
 ## Platforms
 macOS is available today. The other platforms come in this order, and all of them will share one version number.
 
-1. **Windows** (in development, prototype stage), **IPsec first**. The Tauri UI and the Rust core port as they are. Fortinet is retiring SSL VPN tunnel mode (FortiOS 7.6.3 and later), and openfortivpn does not run on Windows, so Fortinet SSL VPN is **not planned** for Windows; FortiGate connections there will use IPsec. The FortiGate side is the IKEv2 certificate + EAP template from the [FortiGate setup guide](FORTIGATE.md), which has been tested with Windows' built-in IKEv2 client against a real FortiGate. The Windows version of MultiGate VPN, which will set up those client settings itself, is in development. WireGuard and OpenConnect already have Windows builds and can be supervised the same way as on macOS.
+1. **Windows** (in development, first release coming soon), **IPsec first**. The Tauri UI and the Rust core run on Windows. The tunnel is set up by Windows' built-in IKEv2 client (RAS API), one tunnel process per profile, with no administrator rights (see [ARCHITECTURE.md](ARCHITECTURE.md#windows-in-development)). Today only Fortinet IPsec **IKEv2 certificate + EAP** profiles connect, the template from the [FortiGate setup guide](FORTIGATE.md). Two tunnels to two different real FortiGates have been up at the same time in a Windows 11 ARM virtual machine, with correct split routes.
+   - [ ] Try the Windows interface (window, notification area icon) by hand
+   - [ ] Route-conflict analysis on Windows
+   - [ ] Signed NSIS installer and the first release
+   - [ ] Later: IKEv2 PSK only and IKEv1, OpenConnect and WireGuard (both have Windows builds)
+
+   Fortinet is retiring SSL VPN tunnel mode (FortiOS 7.6.3 and later), and openfortivpn does not run on Windows, so Fortinet SSL VPN is **not planned** for Windows; FortiGate connections there use IPsec.
 2. **Android and iPhone** (under consideration). No work has started. Both systems allow only one active VPN at a time, so the main feature, several tunnels at once, cannot work there; a mobile version would be a companion app that manages the same IPsec profiles and connects one at a time.
 3. **Linux** (planned, last). openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard all run there natively. The work is replacing `netstat`/`ifconfig` parsing with netlink, storing secrets in the Secret Service API, and handling privilege with polkit.
 
-- **Mac App Store.** App Store rules require the sandbox and the Network Extension framework for VPN apps. That would mean a Rust packet-tunnel provider. It shares the protocol work with the Windows port.
+- **Mac App Store.** App Store rules require the sandbox and the Network Extension framework for VPN apps. That would mean a Rust packet-tunnel provider.
