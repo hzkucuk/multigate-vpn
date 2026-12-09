@@ -40,8 +40,10 @@ pub fn render_over(icon_png: &[u8], count: usize, warn: bool) -> Option<Image<'s
 /// "Bağlanıyor" animasyonunun kare sayısı (bir tam tur).
 pub const SPIN_FRAMES: usize = 12;
 
-/// Bağlanırken: rozet yerinde dönen bir yay (kuyruğu solan). `frame` arttıkça
-/// yay saat yönünde döner; `recolor` macOS'taki tek renkli simge içindir.
+/// Bağlanırken: rozet yerinde mavi bir daire ve içinde dönen, kuyruğu solan
+/// beyaz bir yay (sayı rozetiyle aynı yapı: açık ve koyu zeminde görünür).
+/// `frame` arttıkça yay saat yönünde döner; `recolor` macOS'taki tek renkli
+/// simge içindir.
 pub fn spinner(png: &[u8], frame: usize, recolor: bool) -> Option<Image<'static>> {
     let base = Image::from_bytes(png).ok()?;
     let (w, h) = (base.width() as usize, base.height() as usize);
@@ -53,7 +55,8 @@ pub fn spinner(png: &[u8], frame: usize, recolor: bool) -> Option<Image<'static>
     }
     let r = w as f32 * if recolor { 0.25 } else { 0.33 };
     let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
-    let thick = (r * 0.4).max(1.5);
+    let outer = r * 0.78;
+    let thick = (r * 0.32).max(1.5);
     let tau = std::f32::consts::TAU;
     let head = (frame % SPIN_FRAMES) as f32 * tau / SPIN_FRAMES as f32;
     let span = tau * 0.75;
@@ -62,20 +65,26 @@ pub fn spinner(png: &[u8], frame: usize, recolor: bool) -> Option<Image<'static>
             let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
             let d = (dx * dx + dy * dy).sqrt();
             let i = (y * w + x) * 4;
+            // Dairenin çevresinde ince bir boşluk: simgeden ayrılsın.
             let gap = (r + 2.5 - d).clamp(0.0, 1.0);
             px[i + 3] = (px[i + 3] as f32 * (1.0 - gap)) as u8;
-            // Halkanın içi ve dışı kenarlarda yumuşak.
-            let ring = (r + 0.5 - d).clamp(0.0, 1.0) * (d - (r - thick) + 0.5).clamp(0.0, 1.0);
-            if ring <= 0.0 {
+            let cover = (r + 0.5 - d).clamp(0.0, 1.0);
+            if cover <= 0.0 {
                 continue;
             }
+            let mut c = [SHIELD[0] as f32, SHIELD[1] as f32, SHIELD[2] as f32];
+            // Halka, kenarları yumuşak; kuyruk başa göre solar.
+            let ring =
+                (outer + 0.5 - d).clamp(0.0, 1.0) * (d - (outer - thick) + 0.5).clamp(0.0, 1.0);
             let behind = (head - dy.atan2(dx)).rem_euclid(tau);
-            if behind > span {
-                continue;
+            if ring > 0.0 && behind <= span {
+                let a = ring * (1.0 - behind / span).max(0.2);
+                for v in &mut c {
+                    *v += (255.0 - *v) * a;
+                }
             }
-            let a = ring * (1.0 - behind / span).max(0.15);
-            px[i..i + 3].copy_from_slice(&SHIELD);
-            px[i + 3] = px[i + 3].max((a * 255.0) as u8);
+            px[i..i + 3].copy_from_slice(&c.map(|v| v as u8));
+            px[i + 3] = px[i + 3].max((cover * 255.0) as u8);
         }
     }
     Some(Image::new_owned(px, w as u32, h as u32))

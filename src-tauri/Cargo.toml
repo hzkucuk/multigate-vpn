@@ -1,6 +1,6 @@
 [package]
 name = "multigate-vpn"
-version = "0.8.4"
+version = "0.8.5"
 description = "Connect to several VPN gateways at once from the menu bar or system tray"
 license = "MIT"
 repository = "https://github.com/hzkucuk/multigate-vpn"
