@@ -13,7 +13,7 @@ multigate-vpn/
 │       ├── service.rs    SMAppService registration, status and repair (macOS 13+)
 │       ├── vpn.rs        one supervised tunnel process per profile, log parsing, state
 │       ├── routes.rs     reads the routing table, finds overlapping networks
-│       ├── dnsprobe.rs   macOS: one DNS query to each tunnel DNS server (0.8.1)
+│       ├── dnsprobe.rs   macOS: DNS queries to each tunnel DNS server (0.8.1; retries and recheck since 0.8.8)
 │       ├── update.rs     updater: signature, then the version inside the download (0.8.2)
 │       ├── profiles.rs   profile store (JSON), Keychain, FortiClient import
 │       ├── ras.rs        Windows only (in development): tunnels through Windows' IKEv2 client

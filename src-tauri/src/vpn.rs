@@ -210,6 +210,9 @@ struct Conn {
     /// IPsec tünel DNS'i: tünel kurulunca yanıt verdiği denenecek
     /// sunucular ve soru için ilk alan.
     dns_probe: Option<(Vec<String>, String)>,
+    /// DNS denetimi kuşağı: yeniden bağlanınca eski denetim kendini bırakır.
+    #[cfg(not(windows))]
+    dns_gen: u64,
     /// Deneme sonucu uyarı (analiz her seferinde uyarılara ekler).
     dns_warning: Option<String>,
     /// Yardımcının bildirdiği uyarı (`MULTIGATE-WARN:`; ör. başka bir tünel
@@ -219,6 +222,54 @@ struct Conn {
     /// Aynı alan ikinci bir tünelde kurulmaz.
     #[cfg(windows)]
     dns_domains: Vec<String>,
+}
+
+/// Tünel DNS denetimi: uyarı konmadan önceki deneme sayısı ve aralığı.
+#[cfg(not(windows))]
+const DNS_PROBE_TRIES: u32 = 3;
+#[cfg(not(windows))]
+const DNS_PROBE_GAP: Duration = Duration::from_secs(3);
+/// Uyarı varken denetimin yinelenme aralığı.
+#[cfg(not(windows))]
+const DNS_RECHECK: Duration = Duration::from_secs(30);
+
+/// Tünel DNS sunucularını bir kez dener; sorun varsa uyarı metni.
+#[cfg(not(windows))]
+fn dns_check(servers: &[String], domain: &str, iface: Option<&str>) -> Option<String> {
+    // Sunucuya giden yol tünelden geçmiyorsa soru gönderilmez: iç alan adı
+    // tünel dışına açık metin gitmesin.
+    let mut outside = Vec::new();
+    let mut silent = Vec::new();
+    for s in servers {
+        let Ok(ip) = s.parse() else {
+            silent.push(s.clone());
+            continue;
+        };
+        if !iface.is_some_and(|i| crate::dnsprobe::via(ip, i)) {
+            outside.push(s.clone());
+        } else if !crate::dnsprobe::answers(ip, domain, Duration::from_secs(2)) {
+            silent.push(s.clone());
+        }
+    }
+    let mut parts = Vec::new();
+    if !outside.is_empty() {
+        parts.push(format!(
+            "Tünel DNS sunucusu tünelin ağlarında değil: {}.",
+            outside.join(", ")
+        ));
+    }
+    if !silent.is_empty() {
+        parts.push(format!(
+            "Tünel DNS sunucusu yanıt vermiyor: {}.",
+            silent.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "{} {domain} altındaki adlar çözülemez; profilde DNS sunucusunun adresini denetle.",
+            parts.join(" ")
+        )
+    })
 }
 
 /// Yardımcının uyarı satırı: `Some(Some(metin))` uyarıyı koyar ya da
@@ -792,72 +843,88 @@ impl Manager {
     }
 
     /// Tünel DNS sunucuları yanıt veriyor mu? Vermeyen varsa uyarı.
+    ///
+    /// Tünel yeni kurulduğunda ilk sorular kaybolabilir; uyarı yalnız birkaç
+    /// deneme üst üste olumsuzsa konur. Uyarı varken denetim arada bir
+    /// yinelenir: sunucu yanıt vermeye başlayınca uyarı kendiliğinden kalkar.
     #[cfg(not(windows))]
     fn probe_dns(self: &Arc<Self>, id: &str) {
-        let Some((servers, domain, iface)) = self.conns.lock().unwrap().get(id).and_then(|c| {
-            c.dns_probe
-                .clone()
-                .map(|(s, d)| (s, d, c.info.iface.clone()))
-        }) else {
-            return;
+        let generation = {
+            let mut conns = self.conns.lock().unwrap();
+            let Some(c) = conns.get_mut(id) else {
+                return;
+            };
+            if c.dns_probe.is_none() {
+                return;
+            }
+            c.dns_gen = c.dns_gen.wrapping_add(1);
+            c.dns_gen
         };
         let me = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
             // Rotalar tünelden biraz sonra yerleşir.
             thread::sleep(Duration::from_secs(2));
-            // Sunucuya giden yol tünelden geçmiyorsa soru gönderilmez: iç
-            // alan adı tünel dışına açık metin gitmesin.
-            let mut outside = Vec::new();
-            let mut silent = Vec::new();
-            for s in &servers {
-                let Ok(ip) = s.parse() else {
-                    silent.push(s.clone());
-                    continue;
+            loop {
+                let mut warning = None;
+                for attempt in 0..DNS_PROBE_TRIES {
+                    if attempt > 0 {
+                        thread::sleep(DNS_PROBE_GAP);
+                    }
+                    // Bu denetim hâlâ geçerli mi (kesildi ya da yeniden
+                    // bağlandıysa yeni denetim başlamıştır)?
+                    let Some((servers, domain, iface)) = me.dns_target(&id, generation) else {
+                        return;
+                    };
+                    warning = dns_check(&servers, &domain, iface.as_deref());
+                    if warning.is_none() {
+                        break;
+                    }
+                }
+                let servers = {
+                    let mut conns = me.conns.lock().unwrap();
+                    let Some(c) = conns.get_mut(&id) else {
+                        return;
+                    };
+                    if c.info.state != State::Connected || c.dns_gen != generation {
+                        return;
+                    }
+                    c.dns_warning = warning.clone();
+                    c.dns_probe
+                        .as_ref()
+                        .map(|(s, _)| s.join(", "))
+                        .unwrap_or_default()
                 };
-                if !iface
-                    .as_deref()
-                    .is_some_and(|i| crate::dnsprobe::via(ip, i))
-                {
-                    outside.push(s.clone());
-                } else if !crate::dnsprobe::answers(ip, &domain, Duration::from_secs(2)) {
-                    silent.push(s.clone());
+                match warning {
+                    None => {
+                        me.push_log(&id, &format!("[dns] {servers} yanıt veriyor"));
+                        me.analyze();
+                        return;
+                    }
+                    Some(_) => {
+                        me.analyze();
+                        thread::sleep(DNS_RECHECK);
+                    }
                 }
             }
-            let mut parts = Vec::new();
-            if !outside.is_empty() {
-                parts.push(format!(
-                    "Tünel DNS sunucusu tünelin ağlarında değil: {}.",
-                    outside.join(", ")
-                ));
-            }
-            if !silent.is_empty() {
-                parts.push(format!(
-                    "Tünel DNS sunucusu yanıt vermiyor: {}.",
-                    silent.join(", ")
-                ));
-            }
-            let warning = (!parts.is_empty()).then(|| {
-                format!(
-                    "{} {domain} altındaki adlar çözülemez; profilde DNS sunucusunun adresini denetle.",
-                    parts.join(" ")
-                )
-            });
-            {
-                let mut conns = me.conns.lock().unwrap();
-                let Some(c) = conns.get_mut(&id) else {
-                    return;
-                };
-                if c.info.state != State::Connected {
-                    return;
-                }
-                c.dns_warning = warning.clone();
-            }
-            if warning.is_none() {
-                me.push_log(&id, &format!("[dns] {} yanıt veriyor", servers.join(", ")));
-            }
-            me.analyze();
         });
+    }
+
+    /// Geçerli DNS denetiminin hedefi: bağlıysa ve denetim kuşağı aynıysa.
+    #[cfg(not(windows))]
+    fn dns_target(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<(Vec<String>, String, Option<String>)> {
+        let conns = self.conns.lock().unwrap();
+        let c = conns.get(id)?;
+        if c.info.state != State::Connected || c.dns_gen != generation {
+            return None;
+        }
+        c.dns_probe
+            .clone()
+            .map(|(s, d)| (s, d, c.info.iface.clone()))
     }
 
     fn schedule_analyze(self: &Arc<Self>) {
