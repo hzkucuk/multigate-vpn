@@ -24,9 +24,10 @@ use profiles::{Profile, Store};
 use serde::Serialize;
 #[cfg(not(windows))]
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager as _, State as TState, WindowEvent};
 use vpn::{ConnInfo, Manager, State};
@@ -42,6 +43,9 @@ const TRAY_ON: &[u8] = include_bytes!("../icons/tray-on.png");
 const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-win.png");
 #[cfg(windows)]
 const TRAY_ON: &[u8] = include_bytes!("../icons/tray-win-on.png");
+
+/// Menü başlığındaki uygulama simgesi.
+const MENU_ICON: &[u8] = include_bytes!("../icons/32x32.png");
 
 struct App {
     store: Mutex<Store>,
@@ -778,6 +782,23 @@ fn rebuild_tray(handle: &AppHandle) {
 
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
         let menu = Menu::new(handle)?;
+        // Başlık: uygulamanın adı ve ne işe yaradığı; tıklayınca pencere açılır.
+        menu.append(&IconMenuItem::with_id(
+            handle,
+            "header",
+            concat!("MultiGate VPN ", env!("CARGO_PKG_VERSION")),
+            true,
+            Image::from_bytes(MENU_ICON).ok(),
+            None::<&str>,
+        )?)?;
+        menu.append(&MenuItem::with_id(
+            handle,
+            "about",
+            "Birden çok VPN'e aynı anda bağlanır",
+            false,
+            None::<&str>,
+        )?)?;
+        menu.append(&PredefinedMenuItem::separator(handle)?)?;
         if profiles.is_empty() {
             menu.append(&MenuItem::with_id(
                 handle,
@@ -871,6 +892,13 @@ fn rebuild_tray(handle: &AppHandle) {
         .collect();
     let connected = up.len();
     let warn = up.iter().any(|i| !i.warnings.is_empty());
+    if any_connecting(&app) {
+        set_spin_frame(&tray, SPIN_FRAME.load(Ordering::Relaxed));
+        start_spinner(handle);
+        let _ = tray.set_title(None::<&str>);
+        let _ = tray.set_tooltip(Some("MultiGate VPN: bağlanıyor…"));
+        return;
+    }
     #[cfg(not(windows))]
     let colored = (connected > 0).then(|| badge::render(TRAY_ON, connected, warn));
     #[cfg(windows)]
@@ -895,12 +923,56 @@ fn rebuild_tray(handle: &AppHandle) {
     let _ = tray.set_tooltip(Some(tip));
 }
 
+/// Simge animasyonu çalışıyor mu; şu anki kare.
+static SPINNING: AtomicBool = AtomicBool::new(false);
+static SPIN_FRAME: AtomicUsize = AtomicUsize::new(0);
+const SPIN_STEP: std::time::Duration = std::time::Duration::from_millis(80);
+
+fn any_connecting(app: &App) -> bool {
+    app.mgr
+        .active_ids()
+        .iter()
+        .any(|id| app.mgr.info(id).state == State::Connecting)
+}
+
+fn set_spin_frame(tray: &tauri::tray::TrayIcon, frame: usize) {
+    if let Some(img) = badge::spinner(TRAY_ON, frame, cfg!(not(windows))) {
+        let _ = tray.set_icon(Some(img));
+    }
+}
+
+/// Bağlanan bir profil oldukça menü çubuğu simgesini döndürür; bitince
+/// simgeyi `rebuild_tray` ile olağan hâline getirir. Tek iş parçacığı.
+fn start_spinner(handle: &AppHandle) {
+    if SPINNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let h = handle.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(SPIN_STEP);
+        let still = h.try_state::<App>().is_some_and(|app| any_connecting(&app));
+        if !still {
+            SPINNING.store(false, Ordering::Release);
+            let h2 = h.clone();
+            let _ = h.run_on_main_thread(move || rebuild_tray(&h2));
+            return;
+        }
+        let frame = SPIN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        let h2 = h.clone();
+        let _ = h.run_on_main_thread(move || {
+            if let Some(tray) = h2.tray_by_id(TRAY_ID) {
+                set_spin_frame(&tray, frame);
+            }
+        });
+    });
+}
+
 fn on_menu(handle: &AppHandle, id: &str) {
     let Some(app) = handle.try_state::<App>() else {
         return;
     };
     match id {
-        "open" => show_window(handle, None),
+        "open" | "header" => show_window(handle, None),
         // Kurulum pencereden, onayla: açık tüneller kesilecek.
         "update" => {
             show_window(handle, None);

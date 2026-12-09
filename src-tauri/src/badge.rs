@@ -1,7 +1,7 @@
 //! Menü çubuğu simgesi: bağlıyken mavi kalkan ve sağ alt köşede bağlantı
 //! sayısını gösteren renkli bir rozet. Rozet çalışma anında çizilir.
 //! Windows'ta simge zaten renkli (mavi zemin, beyaz kalkan); rozet boyamadan
-//! üstüne çizilir.
+//! üstüne çizilir. Bağlanırken rozet yerine dönen bir yay çizilir.
 
 use tauri::image::Image;
 
@@ -35,6 +35,50 @@ pub fn render(shield_png: &[u8], count: usize, warn: bool) -> Option<Image<'stat
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn render_over(icon_png: &[u8], count: usize, warn: bool) -> Option<Image<'static>> {
     draw(icon_png, count, warn, false)
+}
+
+/// "Bağlanıyor" animasyonunun kare sayısı (bir tam tur).
+pub const SPIN_FRAMES: usize = 12;
+
+/// Bağlanırken: rozet yerinde dönen bir yay (kuyruğu solan). `frame` arttıkça
+/// yay saat yönünde döner; `recolor` macOS'taki tek renkli simge içindir.
+pub fn spinner(png: &[u8], frame: usize, recolor: bool) -> Option<Image<'static>> {
+    let base = Image::from_bytes(png).ok()?;
+    let (w, h) = (base.width() as usize, base.height() as usize);
+    let mut px = base.rgba().to_vec();
+    if recolor {
+        for p in px.as_chunks_mut::<4>().0 {
+            p[..3].copy_from_slice(&SHIELD);
+        }
+    }
+    let r = w as f32 * if recolor { 0.25 } else { 0.33 };
+    let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
+    let thick = (r * 0.4).max(1.5);
+    let tau = std::f32::consts::TAU;
+    let head = (frame % SPIN_FRAMES) as f32 * tau / SPIN_FRAMES as f32;
+    let span = tau * 0.75;
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            let i = (y * w + x) * 4;
+            let gap = (r + 2.5 - d).clamp(0.0, 1.0);
+            px[i + 3] = (px[i + 3] as f32 * (1.0 - gap)) as u8;
+            // Halkanın içi ve dışı kenarlarda yumuşak.
+            let ring = (r + 0.5 - d).clamp(0.0, 1.0) * (d - (r - thick) + 0.5).clamp(0.0, 1.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            let behind = (head - dy.atan2(dx)).rem_euclid(tau);
+            if behind > span {
+                continue;
+            }
+            let a = ring * (1.0 - behind / span).max(0.15);
+            px[i..i + 3].copy_from_slice(&SHIELD);
+            px[i + 3] = px[i + 3].max((a * 255.0) as u8);
+        }
+    }
+    Some(Image::new_owned(px, w as u32, h as u32))
 }
 
 fn draw(png: &[u8], count: usize, warn: bool, recolor: bool) -> Option<Image<'static>> {
@@ -128,6 +172,17 @@ mod tests {
         let (w, h) = (img.width(), img.height());
         let (bx, by) = (w - w / 4 - 1, h - w / 2 + 2);
         assert_eq!(pixel(&img, bx, by), [GREEN[0], GREEN[1], GREEN[2], 255]);
+    }
+
+    #[test]
+    fn spinner_frames_rotate_and_loop() {
+        let a = spinner(SHIELD_PNG, 0, true).unwrap();
+        let b = spinner(SHIELD_PNG, 3, true).unwrap();
+        assert_ne!(a.rgba(), b.rgba());
+        let again = spinner(SHIELD_PNG, SPIN_FRAMES, true).unwrap();
+        assert_eq!(a.rgba(), again.rgba());
+        const WIN_PNG: &[u8] = include_bytes!("../icons/tray-win-on.png");
+        assert!(spinner(WIN_PNG, 1, false).is_some());
     }
 
     #[test]

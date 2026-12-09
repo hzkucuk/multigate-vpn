@@ -28,7 +28,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 ## Features
 
 - **Several tunnels at once, mixed protocols.** Fortinet SSL VPN, Fortinet IPsec, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array), WireGuard and OpenVPN profiles can be up side by side. Each runs on its own interface.
-- **Menu bar first.** Connect and disconnect from the menu bar. A checkmark shows which tunnels are up, and the icon shows how many.
+- **Menu bar first.** Connect and disconnect from the menu bar. A checkmark shows which tunnels are up, and the icon shows how many. While a tunnel is connecting, the icon spins. The menu opens with the app name and what it does, then your profiles.
 - **Network conflict detection.** The app reads the routing table and warns you when:
   - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
   - a tunnel overlaps your local LAN,
