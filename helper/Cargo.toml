@@ -1,6 +1,6 @@
 [package]
 name = "multigate-helper"
-version = "0.8.3"
+version = "0.8.9"
 description = "Root helper for MultiGate VPN"
 license = "MIT"
 repository = "https://github.com/hzkucuk/multigate-vpn"

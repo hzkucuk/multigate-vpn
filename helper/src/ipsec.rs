@@ -845,7 +845,12 @@ pub fn resolve(server: &str) -> R<String> {
 }
 
 /// charon'a yüklenecek bağlantı tanımı.
-pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
+/// `local_addr`: IKEv2'de yerel adres (bkz. `source_addr`). Verilirse charon'un
+/// `local_addrs`ına yazılır: MOBIKE kapalı ve yerel adres sabitken charon ağ
+/// değişikliği (roam) olaylarını yok sayar. Yoksa başka bir uygulamanın
+/// açtığı tünel arayüzü bile bağlantıyı baştan kurdurur (sanal IP ve utun
+/// değişir, bekçi tüneli düşmüş sayar).
+pub fn conn_msg(id: &str, o: &Opts, remote: &str, local_addr: Option<Ipv4Addr>) -> Msg {
     // IKEv1 listesi gerçek ağ geçitlerinde denendi; değiştirilmez. IKEv2'de
     // IKE için önce AES-GCM (hızlı, IKEv1'de yok), SHA-1 yok. ESP'de GCM
     // önerilmez: macOS çekirdeğine (PF_KEY) kurulabildiği henüz doğrulanmadı.
@@ -929,6 +934,9 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
         // Yeniden anahtarlamayı hep istemci, ağ geçidinin ömründen (FortiGate
         // varsayılanı IKE 24 sa, ESP 12 sa) önce başlatır: iki uç aynı anda
         // başlatıp çakışmaz. reauth yok: parola yeniden sorulmaz, IP değişmez.
+        if let Some(a) = local_addr {
+            conn = conn.list("local_addrs", &[a.to_string()]);
+        }
         conn = conn
             .kv("mobike", "no")
             .kv("encap", "yes")
@@ -974,6 +982,22 @@ pub fn conn_msg(id: &str, o: &Opts, remote: &str) -> Msg {
     Msg::default().sec(id, conn)
 }
 
+/// Ağ geçidine giden paketlerin yerel (kaynak) adresi: çekirdeğin seçtiği.
+/// Bağlı olmayan UDP soketi bağlanır, paket gönderilmez.
+fn source_addr(remote: &str) -> Option<Ipv4Addr> {
+    let peer: Ipv4Addr = remote.parse().ok()?;
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((peer, 500)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(a) if usable_local(a) => Some(a),
+        _ => None,
+    }
+}
+
+fn usable_local(a: Ipv4Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_broadcast() || a.is_multicast())
+}
+
 /// Ağ geçidinin beklenen kimliği: PSK kiplerinde IP, sertifika kipinde
 /// sertifikanın konusu "CN=<sunucu adı>". FortiGate (localid boşken)
 /// kimlik olarak sertifikanın konusunu (DN) gönderir; vici'de SAN'a karşı
@@ -987,7 +1011,15 @@ fn remote_id(o: &Opts, remote: &str) -> String {
     }
 }
 
-fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &str) -> R<()> {
+fn load(
+    v: &mut Vici,
+    id: &str,
+    o: &Opts,
+    remote: &str,
+    local: Option<Ipv4Addr>,
+    password: &str,
+    psk: &str,
+) -> R<()> {
     // Sahip yalnızca ağ geçidinin kimliği (IP ya da sertifikadaki ad). Yerel
     // kimlik ya da kullanıcı adı eklenmez: eklenirse bu kimliği kullanan
     // başka bir bağlantı da eşleşip bu gizli bilgiyi kendi sunucusuna
@@ -1013,7 +1045,7 @@ fn load(v: &mut Vici, id: &str, o: &Opts, remote: &str, password: &str, psk: &st
                 .list("owners", &owners),
         ))?;
     }
-    ok(v.simple("load-conn", conn_msg(id, o, remote)))?;
+    ok(v.simple("load-conn", conn_msg(id, o, remote, local)))?;
     Ok(())
 }
 
@@ -1331,6 +1363,10 @@ const NETSTAT: &str = "/usr/sbin/netstat";
 const IFCONFIG: &str = "/sbin/ifconfig";
 /// Bekçinin rota denetim aralığı.
 const ROUTE_EVERY: Duration = Duration::from_secs(10);
+
+/// Yerel adres kaç rota turu üst üste görünmezse tünel indirilir (kısa
+/// Wi-Fi kopuşları tüneli düşürmesin).
+const LOCAL_GONE_CHECKS: u32 = 2;
 /// Bir tünel için en çok bu kadar rota (her biri birkaç alt süreç ister).
 const MAX_TUNNEL_ROUTES: usize = 32;
 /// Üst üste bu kadar başarısız rota turu tüneli indirir.
@@ -3166,6 +3202,13 @@ pub fn up(args: &[String]) -> R<u8> {
             "{n} ağ geçidinin kendi adresini ({remote}) kapsıyor"
         ));
     }
+    // IKEv2: yerel adres sabitlenir (bkz. `conn_msg`). IKEv1'de charon roam
+    // olaylarını zaten yok sayar.
+    let local = if o.ike == 2 {
+        source_addr(&remote)
+    } else {
+        None
+    };
     catch_signals();
 
     // Yükleme başarısız olursa (hangi adımda olursa olsun) charon boşta kalmasın.
@@ -3178,7 +3221,7 @@ pub fn up(args: &[String]) -> R<u8> {
             return Err(why);
         }
         let mut v = Vici::open()?;
-        load(&mut v, &id, &o, &remote, &password, &psk).map_err(|e| {
+        load(&mut v, &id, &o, &remote, local, &password, &psk).map_err(|e| {
             unload(&mut v, &id);
             format!("bağlantı tanımı yüklenemedi: {e}")
         })
@@ -3328,6 +3371,7 @@ pub fn up(args: &[String]) -> R<u8> {
     let mut checked = Instant::now();
     let mut routes_checked = Instant::now();
     let mut misses = 0u32;
+    let mut local_gone = 0u32;
     let code = loop {
         thread::sleep(Duration::from_millis(300));
         if stop() {
@@ -3354,6 +3398,25 @@ pub fn up(args: &[String]) -> R<u8> {
         // tünelin eksik rotası "onarılamadı" diye bildirilmesin.
         if misses == 0 && routes_checked.elapsed() >= ROUTE_EVERY {
             routes_checked = Instant::now();
+            // Yerel adres sabit olduğundan charon ağ değişikliğinde yeni
+            // adrese geçmez: adres Mac'ten kalktıysa (başka ağa geçildi)
+            // tünel indirilir, uygulama yeni adresle yeniden bağlanır.
+            if let Some(l) = local {
+                let (_, addrs) = ifconfig();
+                // Boş liste: ifconfig okunamadı; bilinmiyor, sayılmaz.
+                if addrs.is_empty() {
+                } else if addrs.iter().any(|a| a.addr == u32::from(l)) {
+                    local_gone = 0;
+                } else {
+                    local_gone += 1;
+                    if local_gone >= LOCAL_GONE_CHECKS {
+                        say_err!(
+                            "MULTIGATE-ERROR: yerel adres ({l}) artık yok, ağ değişmiş; bağlantı yenilenecek"
+                        );
+                        break 1;
+                    }
+                }
+            }
             if let Some(r) = routes.as_mut() {
                 if let Err(e) = r.check(&stop) {
                     say_err!(
@@ -3532,7 +3595,7 @@ mod tests {
             "198.51.100.0/25",
         ]))
         .unwrap();
-        let m = conn_msg("acme", &o, "203.0.113.7");
+        let m = conn_msg("acme", &o, "203.0.113.7", None);
         let Some(V::M(c)) = m.get("acme") else {
             panic!()
         };
@@ -3586,7 +3649,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(o.user, None);
-        let m = conn_msg("acme", &o, "203.0.113.7");
+        let m = conn_msg("acme", &o, "203.0.113.7", None);
         let Some(V::M(c)) = m.get("acme") else {
             panic!()
         };
@@ -3595,6 +3658,28 @@ mod tests {
         };
         assert_eq!(l1.str("auth").as_deref(), Some("psk"));
         assert_eq!(l1.str("eap_id"), None);
+        // Yerel adres verilince sabitlenir (roam olayları yok sayılır).
+        assert!(c.strs("local_addrs").is_empty());
+        let m = conn_msg(
+            "acme",
+            &o,
+            "203.0.113.7",
+            Some(Ipv4Addr::new(192, 0, 2, 10)),
+        );
+        let Some(V::M(c2)) = m.get("acme") else {
+            panic!()
+        };
+        assert_eq!(c2.strs("local_addrs"), vec!["192.0.2.10"]);
+        assert_eq!(c2.str("mobike").as_deref(), Some("no"));
+        assert!(usable_local(Ipv4Addr::new(192, 0, 2, 10)));
+        for bad in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            assert!(!usable_local(bad), "{bad}");
+        }
         assert!(c.get("local-2").is_none());
         assert_eq!(
             c.strs("proposals").first().map(String::as_str),
@@ -3652,7 +3737,7 @@ mod tests {
         ]))
         .unwrap();
         assert!(o.gw_cert);
-        let m = conn_msg("acme", &o, "203.0.113.7");
+        let m = conn_msg("acme", &o, "203.0.113.7", None);
         let Some(V::M(c)) = m.get("acme") else {
             panic!()
         };
@@ -3795,7 +3880,7 @@ mod tests {
     #[test]
     fn conn_uses_one_dh_group_for_aggressive_mode() {
         let o = parse_opts(&s(&["--server", "203.0.113.7", "--user", "ali"])).unwrap();
-        let m = conn_msg("acme", &o, "203.0.113.7");
+        let m = conn_msg("acme", &o, "203.0.113.7", None);
         let Some(V::M(c)) = m.get("acme") else {
             panic!()
         };
