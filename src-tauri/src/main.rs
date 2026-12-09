@@ -27,7 +27,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager as _, State as TState, WindowEvent};
 use vpn::{ConnInfo, Manager, State};
@@ -43,9 +43,6 @@ const TRAY_ON: &[u8] = include_bytes!("../icons/tray-on.png");
 const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-win.png");
 #[cfg(windows)]
 const TRAY_ON: &[u8] = include_bytes!("../icons/tray-win-on.png");
-
-/// Menü başlığındaki uygulama simgesi.
-const MENU_ICON: &[u8] = include_bytes!("../icons/32x32.png");
 
 struct App {
     store: Mutex<Store>,
@@ -783,12 +780,11 @@ fn rebuild_tray(handle: &AppHandle) {
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
         let menu = Menu::new(handle)?;
         // Başlık: uygulamanın adı ve ne işe yaradığı; tıklayınca pencere açılır.
-        menu.append(&IconMenuItem::with_id(
+        menu.append(&MenuItem::with_id(
             handle,
             "header",
             concat!("MultiGate VPN ", env!("CARGO_PKG_VERSION")),
             true,
-            Image::from_bytes(MENU_ICON).ok(),
             None::<&str>,
         )?)?;
         menu.append(&MenuItem::with_id(
