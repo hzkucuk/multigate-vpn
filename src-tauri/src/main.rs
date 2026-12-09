@@ -775,6 +775,12 @@ fn rebuild_tray(handle: &AppHandle) {
     let Some(tray) = handle.tray_by_id(TRAY_ID) else {
         return;
     };
+    // Menü açıkken menü çubuğu öğesine dokunmak (simge, başlık, ipucu) açık
+    // menüyü kapatır: menü kapanınca yeniden denenir.
+    if menu_tracking() {
+        defer_rebuild(handle);
+        return;
+    }
     let profiles = app.store.lock().unwrap().profiles.clone();
 
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
@@ -924,6 +930,36 @@ static SPINNING: AtomicBool = AtomicBool::new(false);
 static SPIN_FRAME: AtomicUsize = AtomicUsize::new(0);
 const SPIN_STEP: std::time::Duration = std::time::Duration::from_millis(80);
 
+/// macOS: bir menü açık mı (ana döngü menü izleme kipinde mi).
+#[cfg(target_os = "macos")]
+fn menu_tracking() -> bool {
+    use objc2_foundation::NSRunLoop;
+    NSRunLoop::mainRunLoop()
+        .currentMode()
+        .is_some_and(|m| m.to_string() == "NSEventTrackingRunLoopMode")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu_tracking() -> bool {
+    false
+}
+
+static REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Menü kapanana dek `rebuild_tray`'i kısa aralıklarla yeniden dener (tek iş).
+fn defer_rebuild(handle: &AppHandle) {
+    if REBUILD_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let h = handle.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        REBUILD_PENDING.store(false, Ordering::Release);
+        let h2 = h.clone();
+        let _ = h.run_on_main_thread(move || rebuild_tray(&h2));
+    });
+}
+
 fn any_connecting(app: &App) -> bool {
     app.mgr
         .active_ids()
@@ -939,6 +975,7 @@ fn set_spin_frame(tray: &tauri::tray::TrayIcon, frame: usize) {
 
 /// Bağlanan bir profil oldukça menü çubuğu simgesini döndürür; bitince
 /// simgeyi `rebuild_tray` ile olağan hâline getirir. Tek iş parçacığı.
+/// Menü açıkken kare atlanır (bkz. `menu_tracking`).
 fn start_spinner(handle: &AppHandle) {
     if SPINNING.swap(true, Ordering::AcqRel) {
         return;
@@ -956,6 +993,9 @@ fn start_spinner(handle: &AppHandle) {
         let frame = SPIN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         let h2 = h.clone();
         let _ = h.run_on_main_thread(move || {
+            if menu_tracking() {
+                return;
+            }
             if let Some(tray) = h2.tray_by_id(TRAY_ID) {
                 set_spin_frame(&tray, frame);
             }
