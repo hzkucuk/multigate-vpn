@@ -83,7 +83,7 @@ Ayrıntılar [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Var. macOS 12'de yardımcı 0.7.x'teki gibi `sudo` ile kurulur; 0.9.0'ın macOS 13 istemesi planlanıyor. |
 | Linux | 🛠 Planlandı, Windows'tan sonra. openfortivpn, strongSwan, OpenConnect, OpenVPN ve WireGuard orada zaten çalışıyor, iş büyük ölçüde paketlemeden ibaret. |
-| Windows | 🧪 0.7.0'dan beri önizleme. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Önizleme yükleyicileri (x64 ve ARM64) Releases sayfasında; kod imzalı değiller, SmartScreen uyarır. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
+| Windows | 🧪 0.7.0'dan beri önizleme. İki profil türü: Windows'un yerleşik IKEv2 istemcisiyle Fortinet **IPsec** IKEv2 (sertifika + EAP) ve kendi kurduğunuz resmî OpenVPN Community istemcisiyle **OpenVPN** (0.7.0'da yeni). Önizleme yükleyicileri (x64 ve ARM64) Releases sayfasında; 0.8.11'den itibaren x64 yükleyici ARM64 Windows'ta da çalışır (aşağıya bakın); kod imzalı değiller, SmartScreen uyarır. Bkz. [Windows (geliştiriliyor)](#windows-geliştiriliyor). Windows'ta Fortinet SSL VPN planlanmıyor ([yol haritası](docs/ROADMAP.md)). |
 | Android | Değerlendiriliyor. Henüz çalışma başlamadı. |
 
 Bütün platformlar tek bir sürüm numarasını paylaşacak.
@@ -225,6 +225,7 @@ Windows sürümü bir önizleme. Releases sayfasındaki yükleyiciler kod imzal�
 
 - **Windows'un kendi IKEv2 istemcisi.** Tüneli strongSwan değil, Windows'a yerleşik IKEv2 istemcisi (RAS API) kurar. Yönetici yetkisi, root yardımcısı ya da sudoers kuralı yoktur.
 - **Her tünel için bir süreç.** Uygulama her tünel için kendi `.exe`'sini `--ras-tunnel` kipinde başlatır. Bu süreç stdin'i kapanınca bağlantıyı keser; macOS'taki gibi tüneller uygulamadan uzun yaşamaz. Aynı profil iki kez bağlanamaz.
+- **ARM64 Windows'ta x64 yükleyici** (0.8.11'de yeni). x64 derlemesi ARM64 Windows'ta öykünmeyle çalışırken Windows EAP girişini reddediyor (RAS hatası 691); aynı kod ARM64 için derlenince bağlanıyor. Bu yüzden x64 yükleyici uygulamanın yerel ARM64 kopyasını da taşır (`arm64\multigate-vpn-arm64.exe`); ARM64 Windows'ta x64 uygulama tünel sürecini bu kopyayla başlatır. Böylece tek yükleyici hem Intel/AMD hem ARM bilgisayarlarda çalışır. ARM64 yükleyici yine yayımlanır. Bir Windows 11 ARM sanal makinesinde denendi; x64 yükleyici henüz bir Intel/AMD bilgisayarda denenmedi.
 - **Sabit şifreleme:** AES-GCM 128, SHA-256, DH grubu 14, PFS grubu 14. Profildeki DH grubu ve PFS ayarları kullanılmaz. FortiGate şablonu bu değerleri kabul eder.
 - **Split tünel ağ geçidinden gelir.** Ağ geçidinin gönderdiği traffic selector'lar rota olur. Profildeki **Tünelden geçecek ağlar** listesi Windows'ta kullanılmaz; bu yüzden ağ geçidinde phase 2 `src-subnet` ayarlı olmalı (şablon bunu yapar).
 - **VPN girdileri.** Her profil, kendi telefon defterinizde (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`) `MultiGate-<profil kimliği>` adlı bir girdi alır. Bu girdi Windows'un VPN ayarlarında görünür. Profil uygulamada silinince girdi de silinir.

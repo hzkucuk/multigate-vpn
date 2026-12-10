@@ -83,7 +83,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details.
 |---|---|
 | macOS 12+ (Apple Silicon, Intel) | ✅ Available. On macOS 12 the helper is installed with `sudo` as in 0.7.x; 0.9.0 is planned to require macOS 13. |
 | Linux | 🛠 Planned, after Windows. openfortivpn, strongSwan, OpenConnect, OpenVPN and WireGuard already run there, so most of the work is packaging. |
-| Windows | 🧪 Preview since 0.7.0. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Preview installers (x64 and ARM64) are on the Releases page; they are not code-signed, so SmartScreen warns. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
+| Windows | 🧪 Preview since 0.7.0. Two profile types: Fortinet **IPsec** IKEv2 (certificate + EAP), through Windows' built-in IKEv2 client, and **OpenVPN** (new in 0.7.0), through the official OpenVPN Community client, which you install yourself. Preview installers (x64 and ARM64) are on the Releases page; since 0.8.11 the x64 installer also works on ARM64 Windows (see below); they are not code-signed, so SmartScreen warns. See [Windows (in development)](#windows-in-development). Fortinet SSL VPN is not planned for Windows (see the [roadmap](docs/ROADMAP.md)). |
 | Android | Under consideration. No work has started. |
 
 All platforms will share one version number.
@@ -225,6 +225,7 @@ The Windows version is a preview. The installers on the Releases page are not co
 
 - **Windows' own IKEv2 client.** The tunnel is set up by the IKEv2 client built into Windows (the RAS API), not by strongSwan. No administrator rights, no root helper and no sudoers rule are involved.
 - **One process per tunnel.** The app starts its own `.exe` once per tunnel, in a `--ras-tunnel` mode. That process hangs up the connection when its stdin closes, so tunnels do not outlive the app, the same as on macOS. The same profile cannot be connected twice.
+- **x64 installer on ARM64 Windows** (new in 0.8.11). When the x64 build runs under emulation on ARM64 Windows, Windows rejects the EAP login (RAS error 691), although the same code built for ARM64 connects. So the x64 installer carries a native ARM64 copy of the app (`arm64\multigate-vpn-arm64.exe`), and on ARM64 Windows the x64 app starts that copy as the tunnel process. One installer then works on both Intel/AMD and ARM PCs. The ARM64 installer is still published. Tried in a Windows 11 ARM virtual machine; the x64 installer has not been tried on an Intel/AMD PC yet.
 - **Fixed encryption:** AES-GCM 128, SHA-256, DH group 14, PFS group 14. The profile's DH group and PFS settings are not used. The FortiGate template accepts these values.
 - **Split tunnel from the gateway.** The traffic selectors the gateway sends become routes. The profile's **Networks through the tunnel** list is not used on Windows, so the gateway's phase 2 `src-subnet` must be set (the template does this).
 - **VPN entries.** Each profile gets an entry named `MultiGate-<profile id>` in your own phone book (`%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk`). It shows up in Windows' VPN settings. Deleting the profile in the app deletes the entry.

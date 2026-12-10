@@ -41,6 +41,20 @@ jobs:
       - name: Test
         run: cargo test --locked -p multigate-vpn
 
+      # x64 paket ARM64 Windows'ta da çalışsın: x64 derlemesi öykünmeyle
+      # çalışırken RasDial EAP kimlik doğrulaması 691 alıyor, bu yüzden
+      # pakete yerel ARM64 kopya konur ve tünel alt süreci olarak o çalışır
+      # (bkz. src-tauri/src/ras.rs, tunnel_exe).
+      - name: ARM64 tunnel component (x64 installer)
+        if: github.event_name != 'pull_request' && matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --release --locked -p multigate-vpn --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path target/aarch64-pc-windows-msvc/release/multigate-vpn.exe).Path -replace '\\', '/'
+          Set-Content -Path src-tauri/ci-arm64.json -Value ('{"bundle":{"resources":{"' + $exe + '":"arm64/multigate-vpn-arm64.exe"}}}')
+
       # İmzasız yükleyici yalnız ana daldan ya da elle; çatal PR'larından
       # üretilip sürüm sanılmasın. CLI tam sürüme sabit (Cargo.lock'taki tauri).
       # Güncelleme imzası: anahtar GitHub gizli değerinde. Yoksa (çatal,
@@ -57,8 +71,9 @@ jobs:
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
             if ($env:GITHUB_REF -like 'refs/tags/v*') { throw "sürüm için TAURI_SIGNING_PRIVATE_KEY gerekli" }
             Set-Content -Path ci-no-updater.json -Value '{"bundle":{"createUpdaterArtifacts":false}}'
-            $extra = @('--config', 'ci-no-updater.json')
+            $extra += @('--config', 'ci-no-updater.json')
           }
+          if (Test-Path ci-arm64.json) { $extra += @('--config', 'ci-arm64.json') }
           npx --yes @tauri-apps/cli@2.13.0 build --bundles nsis @extra -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

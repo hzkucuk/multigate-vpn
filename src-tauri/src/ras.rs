@@ -952,9 +952,42 @@ mod win {
             .map(|(_, pw)| pw)
             .filter(|pw| !pw.is_empty())
             .ok_or("Kayıtlı parola yok; profili düzenleyip parolayı yeniden kaydet")?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = tunnel_exe()?;
         let args = tunnel_args(&p.id, &p.host, &p.username, &p.dns_servers, dns_domains);
         Ok((exe, args, format!("{password}\n")))
+    }
+
+    /// Pakete ARM64 tünel bileşeninin kondu yer (kurulum klasörüne göre).
+    pub const ARM64_TUNNEL: &str = "arm64\\multigate-vpn-arm64.exe";
+
+    /// Tüneli kuracak program. x64 derlemesi ARM64 Windows'ta öykünmeyle
+    /// çalışırken RasDial EAP kimlik doğrulaması hep 691 alıyor (aynı kod
+    /// ARM64 derlemesiyle bağlanıyor; ölçüldü 2026-12-10). Bu yüzden x64
+    /// paket, yanında gelen yerel ARM64 kopyayı tünel alt süreci olarak
+    /// çalıştırır. Öbür durumlarda uygulamanın kendi .exe'si.
+    fn tunnel_exe() -> Result<std::path::PathBuf, String> {
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !(cfg!(target_arch = "x86_64") && native_arm64()) {
+            return Ok(me);
+        }
+        let arm = me
+            .parent()
+            .map(|d| d.join(ARM64_TUNNEL))
+            .filter(|p| p.is_file())
+            .ok_or("Bu bilgisayar ARM işlemcili ve x64 paketin içinde ARM64 tünel bileşeni yok. MultiGate VPN'in ARM64 paketini kurun.")?;
+        Ok(arm)
+    }
+
+    /// Windows'un kendisi ARM64 mü (süreç x64 öykünmesiyle çalışsa da)?
+    fn native_arm64() -> bool {
+        use windows::Win32::System::SystemInformation::{
+            IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+        let mut process = IMAGE_FILE_MACHINE::default();
+        let mut native = IMAGE_FILE_MACHINE::default();
+        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) }.is_ok()
+            && native == IMAGE_FILE_MACHINE_ARM64
     }
 
     // ---- tünel alt süreci ------------------------------------------------
