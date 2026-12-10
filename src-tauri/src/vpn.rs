@@ -1210,6 +1210,10 @@ impl Manager {
                     args.extend(["--ike".into(), p.ike_version.to_string()]);
                     args.extend(["--dh".into(), p.dh_group.to_string()]);
                     args.extend(["--pfs".into(), if p.pfs { "on" } else { "off" }.into()]);
+                    // Yerel adres yalnız tünel düşünce yeniden bağlanacak
+                    // profilde sabitlenir (bkz. yardımcı `Opts::pin_local`).
+                    let pin = p.auto_reconnect && !p.ask_otp;
+                    args.extend(["--pin-local".into(), if pin { "on" } else { "off" }.into()]);
                     args.extend([
                         "--mode".into(),
                         if p.aggressive { "aggressive" } else { "main" }.into(),

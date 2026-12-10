@@ -770,6 +770,16 @@ fn show_window(handle: &AppHandle, focus_id: Option<&str>) {
 }
 
 fn rebuild_tray(handle: &AppHandle) {
+    // Menü çubuğu ve ana döngü (menu_tracking) yalnız ana iş parçacığından
+    // okunur; komutlar ve arka plan işleri buraya oradan gelir.
+    if MAIN_THREAD
+        .get()
+        .is_some_and(|t| *t != std::thread::current().id())
+    {
+        let h = handle.clone();
+        let _ = handle.run_on_main_thread(move || rebuild_tray(&h));
+        return;
+    }
     let Some(app) = handle.try_state::<App>() else {
         return;
     };
@@ -955,6 +965,9 @@ fn menu_tracking() -> bool {
     false
 }
 
+/// Ana iş parçacığı (Tauri `setup` orada çalışır).
+static MAIN_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
 static REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Menü kapanana dek `rebuild_tray`'i kısa aralıklarla yeniden dener (tek iş).
@@ -971,11 +984,14 @@ fn defer_rebuild(handle: &AppHandle) {
     });
 }
 
+/// Gerçekten bağlanmaya çalışan profil var mı. Yeniden bağlanmadan önceki
+/// bekleme sayılmaz: ağ geçidi uzun süre ulaşılamazsa simge durmadan dönüp
+/// öteki tünellerin sayısını ve uyarısını gizlemesin.
 fn any_connecting(app: &App) -> bool {
-    app.mgr
-        .active_ids()
-        .iter()
-        .any(|id| app.mgr.info(id).state == State::Connecting)
+    app.mgr.active_ids().iter().any(|id| {
+        let i = app.mgr.info(id);
+        i.state == State::Connecting && !i.reconnect.as_ref().is_some_and(|r| r.next_at.is_some())
+    })
 }
 
 fn set_spin_frame(tray: &tauri::tray::TrayIcon, frame: usize) {
@@ -1046,6 +1062,8 @@ fn on_menu(handle: &AppHandle, id: &str) {
                 show_window(handle, None);
                 let _ = handle.emit("notice", e);
             }
+            // Onay işareti tıklamayla değişir; gerçek durumu göstersin.
+            rebuild_tray(handle);
         }
         "disconnect-all" => {
             for id in app.mgr.active_ids() {
@@ -1117,6 +1135,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             instance::serve(app.handle().clone());
+            let _ = MAIN_THREAD.set(std::thread::current().id());
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 

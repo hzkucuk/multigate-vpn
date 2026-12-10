@@ -665,6 +665,11 @@ pub struct Opts {
     pub gw_cert: bool,
     /// Tünel DNS'i (bkz. dns.rs): tünel açıkken bu alanlar bu sunuculara sorulur.
     pub dns: crate::dns::TunnelDns,
+    /// IKEv2: yerel adres sabitlensin mi (`--pin-local on`). Uygulama bunu
+    /// yalnız tünel düşünce kendiliğinden yeniden bağlanacak profilde ister:
+    /// sabit adres Mac'ten kalkınca tünel indirilir. Kapalıyken charon ağ
+    /// değişikliğinde bağlantıyı kendisi yeniler.
+    pub pin_local: bool,
 }
 
 /// Ağ geçidi sertifikası için güven kökleri: ISRG Root X1 (RSA) ve X2
@@ -737,6 +742,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
     let (mut ike, mut dh, mut pfs, mut aggressive) = (1u8, "modp1536", true, true);
     let mut psk_only = false;
     let mut gw_cert = false;
+    let mut pin_local = false;
     let mut nets: Vec<String> = Vec::new();
     let (mut dns_servers, mut dns_domains) = (Vec::new(), Vec::new());
     for (flag, val) in parse_flags(args)? {
@@ -748,6 +754,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
             "--ike" if val == "1" || val == "2" => ike = if val == "1" { 1 } else { 2 },
             "--dh" if dh_name(&val).is_some() => dh = dh_name(&val).unwrap_or("modp1536"),
             "--pfs" if val == "on" || val == "off" => pfs = val == "on",
+            "--pin-local" if val == "on" || val == "off" => pin_local = val == "on",
             "--mode" if val == "aggressive" || val == "main" => aggressive = val == "aggressive",
             // psk: yalnız ön paylaşımlı anahtar (IKEv2). eap: PSK + EAP-MSCHAPv2.
             // cert: ağ geçidi sertifikası + EAP-MSCHAPv2 (IKEv2), PSK yok.
@@ -814,6 +821,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
         nets,
         gw_cert,
         dns,
+        pin_local,
     })
 }
 
@@ -3202,9 +3210,9 @@ pub fn up(args: &[String]) -> R<u8> {
             "{n} ağ geçidinin kendi adresini ({remote}) kapsıyor"
         ));
     }
-    // IKEv2: yerel adres sabitlenir (bkz. `conn_msg`). IKEv1'de charon roam
-    // olaylarını zaten yok sayar.
-    let local = if o.ike == 2 {
+    // IKEv2: yerel adres sabitlenir (bkz. `conn_msg`), uygulama yeniden
+    // bağlanacaksa. IKEv1'de charon roam olaylarını zaten yok sayar.
+    let local = if o.ike == 2 && o.pin_local {
         source_addr(&remote)
     } else {
         None
@@ -3288,7 +3296,11 @@ pub fn up(args: &[String]) -> R<u8> {
             break;
         }
         // charon yanıt verdi ve SA ayakta değil: okunamamak değil, düşme.
-        went_down = matches!(state, Some((false, _)));
+        // Hemen çıkılmaz (SA geçici olarak başka bir durumda olabilir);
+        // son sorgu zaman aşımına uğrasa da hata doğru nedeni gösterir.
+        if matches!(state, Some((false, _))) {
+            went_down = true;
+        }
         thread::sleep(Duration::from_millis(250));
     }
     if stop() {
@@ -3465,6 +3477,20 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn pin_local_flag() {
+        let base = ["--server", "203.0.113.7", "--user", "ali", "--ike", "2"];
+        assert!(!parse_opts(&s(&base)).unwrap().pin_local);
+        for (v, want) in [("on", true), ("off", false)] {
+            let mut a = base.to_vec();
+            a.extend(["--pin-local", v]);
+            assert_eq!(parse_opts(&s(&a)).unwrap().pin_local, want);
+        }
+        let mut a = base.to_vec();
+        a.extend(["--pin-local", "yes"]);
+        assert!(parse_opts(&s(&a)).is_err());
     }
 
     #[test]
