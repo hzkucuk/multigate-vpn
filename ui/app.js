@@ -1079,6 +1079,7 @@ checkSetup();
 invoke("pending_update").then(showUpdate, () => {});
 listen("update-none", (e) => toast(`MultiGate VPN güncel (sürüm ${e.payload}).`));
 listen("update-error", (e) => toast(String(e.payload)));
+listen("notice", (e) => toast(String(e.payload)));
 invoke("about").then(([app, helper]) => {
   $("version").textContent = helper && helper !== app
     ? `Sürüm ${app} · yardımcı ${helper}`

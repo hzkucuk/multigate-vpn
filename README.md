@@ -29,6 +29,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 
 - **Several tunnels at once, mixed protocols.** Fortinet SSL VPN, Fortinet IPsec, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array), WireGuard and OpenVPN profiles can be up side by side. Each runs on its own interface.
 - **Menu bar first.** Connect and disconnect from the menu bar. A checkmark shows which tunnels are up, and the icon shows how many. While a tunnel is connecting, the icon spins. The menu opens with the app name and what it does, then your profiles.
+- **Launch at login** (new in 0.8.10, macOS and Windows). The menu has a **Girişte başlat** (Launch at login) checkbox. It is on after the first start of 0.8.10; turn it off there if you do not want it. The app starts hidden, with only the menu bar (tray) icon. On macOS it is listed under **System Settings › General › Login Items & Extensions** and works only when the app runs from `/Applications`; on Windows it is a per-user entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Profiles with **Uygulama açılınca bağlan** (Connect when the app opens) then connect at login too.
 - **Network conflict detection.** The app reads the routing table and warns you when:
   - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
   - a tunnel overlaps your local LAN,

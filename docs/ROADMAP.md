@@ -14,7 +14,7 @@
 - [ ] 0.9.0: drop the `sudo` path and require macOS 13. Kept in 0.8.2, because the updater cannot yet hold 0.9.0 back from Macs on macOS 12.
 - [ ] SAML / SSO login (openfortivpn `--saml-login`)
 - [ ] Per-profile options: extra routes, a custom `pppd` interface name (DNS servers and domains: done for IPsec on macOS in 0.8.0 and on Windows in 0.8.2, see below)
-- [ ] Launch at login, and auto-reconnect
+- [x] Launch at login (0.8.10, macOS and Windows) and auto-reconnect
 - [ ] OpenConnect: multi-step logins and SAML (`--external-browser`)
 - [ ] WireGuard: show the latest handshake, and import QR codes
 - [ ] Fortinet IPsec: FortiToken / OTP, client certificates, and gateways that identify themselves with a domain name (FortiGate `localid` set) in certificate + EAP mode

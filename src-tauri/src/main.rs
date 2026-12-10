@@ -1,6 +1,7 @@
 // MultiGate VPN: birden çok VPN'e aynı anda bağlanan menü çubuğu (Windows'ta bildirim alanı) uygulaması.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod badge;
 #[cfg(not(windows))]
 mod dnsprobe;
@@ -873,6 +874,16 @@ fn rebuild_tray(handle: &AppHandle) {
                 None::<&str>,
             )?)?,
         }
+        if autostart::available() {
+            menu.append(&CheckMenuItem::with_id(
+                handle,
+                "autostart",
+                "Girişte başlat",
+                true,
+                autostart::enabled(),
+                None::<&str>,
+            )?)?;
+        }
         menu.append(&PredefinedMenuItem::separator(handle)?)?;
         menu.append(&MenuItem::with_id(
             handle,
@@ -1030,6 +1041,12 @@ fn on_menu(handle: &AppHandle, id: &str) {
                 };
             });
         }
+        "autostart" => {
+            if let Err(e) = autostart::set(!autostart::enabled()) {
+                show_window(handle, None);
+                let _ = handle.emit("notice", e);
+            }
+        }
         "disconnect-all" => {
             for id in app.mgr.active_ids() {
                 app.mgr.disconnect(&id);
@@ -1110,6 +1127,8 @@ fn main() {
                 let _ = store.import_forticlient();
                 let _ = store.save();
             }
+            // Girişte başlat: ilk açılışta bir kez açılır.
+            autostart::init_default(&dir);
             let mgr = Manager::new();
             let known: Vec<(String, profiles::Kind)> = store
                 .profiles

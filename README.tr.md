@@ -29,6 +29,7 @@ MultiGate VPN bu sınırı kaldırır. Her profil kendi tünelini ve kendi ağ a
 
 - **Aynı anda birden çok tünel, farklı protokoller.** Fortinet SSL VPN, Fortinet IPsec, OpenConnect (Cisco AnyConnect, Palo Alto GlobalProtect, Ivanti/Pulse, F5, Array), WireGuard ve OpenVPN profilleri yan yana açık durabilir. Her biri kendi arayüzünde çalışır.
 - **Menü çubuğu öncelikli.** Bağlanmak ve kesmek menü çubuğundan yapılır. Hangi tünellerin açık olduğunu tik işaretleri, kaç tane açık olduğunu simge gösterir. Bir tünel bağlanırken simge döner. Menünün en üstünde uygulamanın adı ve ne işe yaradığı, ardından profilleriniz yer alır.
+- **Girişte başlat** (0.8.10'da yeni, macOS ve Windows). Menüde **Girişte başlat** onay kutusu var. 0.8.10 ilk açıldığında açılır; istemezseniz oradan kapatın. Uygulama gizli başlar, yalnızca menü çubuğu (tepsi) simgesi görünür. macOS'ta **Sistem Ayarları › Genel › Giriş Öğeleri ve Uzantılar**'da listelenir ve yalnızca uygulama `/Applications` klasöründen çalışıyorsa kullanılabilir; Windows'ta kullanıcıya ait `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` kaydıdır. **Uygulama açılınca bağlan** seçili profiller böylece oturum açılınca da bağlanır.
 - **Ağ çakışması uyarısı.** Uygulama yönlendirme tablosunu okur ve şu durumlarda uyarır:
   - iki tünel aynı alt ağa yönlendiriyorsa (örneğin iki müşteri de `192.168.1.0/24` kullanıyorsa),
   - bir tünel yerel ağınızla çakışıyorsa,
