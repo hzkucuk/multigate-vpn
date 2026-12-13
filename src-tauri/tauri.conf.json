@@ -45,6 +45,11 @@
         "Library/LaunchDaemons/com.hzkucuk.multigatevpn.helper.plist": "launchd/com.hzkucuk.multigatevpn.helper.plist"
       }
     },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    },
     "createUpdaterArtifacts": true
   },
   "plugins": {

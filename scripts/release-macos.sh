@@ -94,12 +94,22 @@ if [ -n "${NOTARIZE_ENV:-}" ]; then
   version=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
   dmg="$out/dmg/MultiGate-VPN_${version}_macOS_universal.dmg"
   stage=$(mktemp -d)
-  trap 'rm -rf "$stage"' EXIT
+  mnt=$(mktemp -d)
+  trap 'hdiutil detach -quiet "$mnt" 2>/dev/null || true; rm -rf "$stage" "$mnt"' EXIT
   ditto "$app" "$stage/MultiGate VPN.app"
   ln -s /Applications "$stage/Applications"
+  # The mounted disk shows the app icon.
+  cp src-tauri/icons/icon.icns "$stage/.VolumeIcon.icns"
   mkdir -p "$out/dmg"
-  rm -f "$dmg"
-  hdiutil create -volname "MultiGate VPN" -srcfolder "$stage" -format UDZO "$dmg" >/dev/null
+  rm -f "$dmg" "$dmg.rw.dmg"
+  hdiutil create -volname "MultiGate VPN" -srcfolder "$stage" -format UDRW "$dmg.rw.dmg" >/dev/null
+  # The volume shows .VolumeIcon.icns only with the custom-icon flag on its
+  # root, which -srcfolder does not carry over: set it on the mounted image.
+  hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$mnt" "$dmg.rw.dmg"
+  SetFile -a C "$mnt"
+  hdiutil detach -quiet "$mnt"
+  hdiutil convert -quiet "$dmg.rw.dmg" -format UDZO -o "$dmg"
+  rm -f "$dmg.rw.dmg"
   codesign --force --timestamp -s "$APPLE_SIGNING_IDENTITY" "$dmg"
   xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" \
     --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
