@@ -123,7 +123,7 @@ Kalıcı kullanmak isterseniz uygulamayı `/Applications` klasörüne taşıyın
 ## İlk kullanım
 
 1. Uygulamayı `/Applications` klasörüne taşıyın ve oradan açın. Disk imajından ya da başka bir klasörden açmak yardımcı servisi için yetmez.
-2. Menü çubuğundaki kalkan simgesine tıklayın ve **Profilleri yönet…**'i seçin.
+2. Menü çubuğundaki MultiGate simgesine (tek gövdede birleşen üç kol) tıklayın ve **Profilleri yönet…**'i seçin.
 3. Yardımcıyı hazırlayın. Pencere ne gerektiğini gösterir:
    - **macOS 13 ve sonrası (yayın derlemeleri):** **Yardımcıyı etkinleştir**'e basın. macOS ardından izin isteyebilir: **Sistem Ayarları › Genel › Giriş Öğeleri ve Uzantılar**'ı (macOS 13 ve 14'te **Giriş Öğeleri**) açın ve **Arka Planda İzin Ver** altında **MultiGate VPN**'i açın. **Sistem Ayarları'nı aç** düğmesi bu sayfayı açar. Parola sorulmaz, `sudoers` kuralı yazılmaz. Hesabınız yönetici olmalıdır.
    - **macOS 12 ve geliştirme derlemeleri:** **Yardımcıyı kur**'a basın. macOS yönetici parolanızı **bir kez** sorar. Bu adım yardımcıyı `/usr/local/libexec` altına kopyalar ve tek bir `sudoers` kuralı ekler.

@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "multigate-vpn"
-version = "0.8.12"
+version = "0.8.13"
 dependencies = [
  "flate2",
  "keyring",

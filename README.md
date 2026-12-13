@@ -123,7 +123,7 @@ Move the app to `/Applications` if you want to keep it.
 ## First run
 
 1. Move the app to `/Applications` and open it from there. Opening it from the disk image or another folder is not enough for the helper service.
-2. Click the shield icon in the menu bar and choose **Manage profiles…**.
+2. Click the MultiGate icon in the menu bar (three branches joining into one) and choose **Manage profiles…**.
 3. Set up the helper. The window shows what is needed:
    - **macOS 13 and later (release builds):** click **Yardımcıyı etkinleştir** (Enable helper). macOS may then ask you to allow it: open **System Settings › General › Login Items & Extensions** (on macOS 13 and 14: **Login Items**) and turn on **MultiGate VPN** under **Allow in the Background**. The **Sistem Ayarları'nı aç** button opens that page. No password is asked and no `sudoers` rule is written. Your account must be an administrator.
    - **macOS 12 and development builds:** click **Yardımcıyı kur** (Install helper). macOS asks for your administrator password **once**. This copies the helper to `/usr/local/libexec` and adds a single `sudoers` rule.
