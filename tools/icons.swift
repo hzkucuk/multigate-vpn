@@ -11,25 +11,17 @@ func png(_ size: Int, _ path: String, _ draw: (CGRect) -> Void) {
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
 }
 
-func symbol(_ name: String, _ pt: CGFloat, _ color: NSColor, weight: NSFont.Weight = .semibold) -> NSImage {
-    let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: weight)
-        .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-    return NSImage(systemSymbolName: name, accessibilityDescription: nil)!.withSymbolConfiguration(cfg)!
-}
-
-func drawCentered(_ img: NSImage, in r: CGRect, dy: CGFloat = 0) {
-    let s = img.size
-    img.draw(in: CGRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2 + dy, width: s.width, height: s.height))
-}
-
 /// Üç kol: üç tünel tek bir çıkışta birleşir. Birim koordinatlar 100'lük,
 /// y aşağı; zeminin karesi (10…90) `t` dikdörtgenine eşlenir.
-func fork(in t: CGRect) {
-    let k = t.width / 80
+/// `lo…hi` birim aralığı `t`'ye yayılır: küçük simgelerde glif kareyi daha çok doldursun.
+/// `base` yanlışsa alttaki nokta çizilmez: bağlıyken o köşeye rozet gelir,
+/// noktanın rozetten taşan kırpığı leke gibi görünür.
+func fork(in t: CGRect, from lo: CGFloat = 10, to hi: CGFloat = 90, color: NSColor = .white, base: Bool = true) {
+    let k = t.width / (hi - lo)
     func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-        NSPoint(x: t.minX + (x - 10) * k, y: t.maxY - (y - 10) * k)
+        NSPoint(x: t.minX + (x - lo) * k, y: t.maxY - (y - lo) * k)
     }
-    NSColor.white.set()
+    color.set()
     let b = NSBezierPath()
     b.lineWidth = 7 * k
     b.lineCapStyle = .round
@@ -40,7 +32,9 @@ func fork(in t: CGRect) {
     b.move(to: p(50, 58))
     b.curve(to: p(68, 30), controlPoint1: p(50, 46), controlPoint2: p(68, 46))
     b.stroke()
-    for (x, y, r) in [(32.0, 29.0, 6.5), (50.0, 25.0, 6.5), (68.0, 29.0, 6.5), (50.0, 76.0, 5.5)] {
+    var dots = [(32.0, 29.0, 6.5), (50.0, 25.0, 6.5), (68.0, 29.0, 6.5)]
+    if base { dots.append((50.0, 76.0, 5.5)) }
+    for (x, y, r) in dots {
         let c = p(CGFloat(x), CGFloat(y))
         let rr = CGFloat(r) * k
         NSBezierPath(ovalIn: CGRect(x: c.x - rr, y: c.y - rr, width: 2 * rr, height: 2 * rr)).fill()
@@ -52,8 +46,9 @@ let forkBottom = NSColor(srgbRed: 0.090, green: 0.180, blue: 0.478, alpha: 1)  /
 
 let out = CommandLine.arguments[1]
 // Menü çubuğu (şablon, 22pt @2x = 44px)
-png(44, out + "/tray.png") { r in drawCentered(symbol("network.badge.shield.half.filled", 30, .black, weight: .medium), in: r) }
-png(44, out + "/tray-on.png") { r in drawCentered(symbol("lock.shield.fill", 30, .black, weight: .medium), in: r) }
+// Boşta ve bağlıyken aynı şekil; bağlıyken uygulama maviye boyar ve rozet ekler.
+png(44, out + "/tray.png") { r in fork(in: r, from: 15, to: 85, color: .black) }
+png(44, out + "/tray-on.png") { r in fork(in: r, from: 15, to: 85, color: .black, base: false) }
 // Uygulama ikonu
 png(1024, out + "/icon-src.png") { r in
     let inset = r.insetBy(dx: 100, dy: 100)

@@ -1,5 +1,4 @@
-// Windows simgeleri: SF Symbols yalnız Apple platformlarında kullanılabildiği
-// için kalkan burada kendi yolumuzla çizilir.
+// Windows simgeleri (uygulama ve bildirim alanı): üç kol, kendi yolumuzla çizilir.
 // Kullanım: swift tools/icons-win.swift src-tauri/icons
 import AppKit
 
@@ -15,47 +14,18 @@ func png(_ size: Int, _ path: String, _ draw: (CGRect) -> Void) {
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
 }
 
-/// Kalkan: üstte hafif sivri, yanlar düz, altta yumuşak bir uca iner.
-/// `r` kalkanın sığacağı dikdörtgen (AppKit: y yukarı).
-func shield(in r: CGRect) -> NSBezierPath {
-    // Birim koordinatlar, y aşağı; dikdörtgene çevrilir.
-    func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-        NSPoint(x: r.minX + x * r.width, y: r.maxY - y * r.height)
-    }
-    let b = NSBezierPath()
-    b.move(to: p(0.5, 0.0))
-    b.curve(to: p(1.0, 0.13), controlPoint1: p(0.68, 0.07), controlPoint2: p(0.86, 0.11))
-    b.line(to: p(1.0, 0.50))
-    b.curve(to: p(0.5, 1.0), controlPoint1: p(1.0, 0.78), controlPoint2: p(0.80, 0.90))
-    b.curve(to: p(0.0, 0.50), controlPoint1: p(0.20, 0.90), controlPoint2: p(0.0, 0.78))
-    b.line(to: p(0.0, 0.13))
-    b.curve(to: p(0.5, 0.0), controlPoint1: p(0.14, 0.11), controlPoint2: p(0.32, 0.07))
-    b.close()
-    return b
-}
-
-/// Yuvarlak köşeli zemin + ortada beyaz kalkan.
-func tile(_ r: CGRect, inset: CGFloat, radius: CGFloat, top: NSColor, bottom: NSColor, shieldScale: CGFloat) {
-    let t = r.insetBy(dx: inset, dy: inset)
-    let path = NSBezierPath(roundedRect: t, xRadius: radius, yRadius: radius)
-    NSGradient(colors: [top, bottom])!.draw(in: path, angle: -90)
-    let sw = t.width * shieldScale * 0.86
-    let sh = t.height * shieldScale
-    let s = CGRect(x: t.midX - sw / 2, y: t.midY - sh / 2 - t.height * 0.01, width: sw, height: sh)
-    NSColor.white.setFill()
-    shield(in: s).fill()
-}
-
 /// Üç kol: üç tünel tek bir çıkışta birleşir (tools/icons.swift ile aynı).
 /// Birim koordinatlar 100'lük, y aşağı; zeminin karesi (10…90) `t`'ye eşlenir.
-func fork(in t: CGRect) {
-    let k = t.width / 80
+/// `lo…hi` birim aralığı `t`'ye yayılır: küçük simgelerde glif kareyi daha çok doldursun.
+/// `weight` çizgiyi ve noktaları kalınlaştırır (16 px bildirim alanı için).
+func fork(in t: CGRect, from lo: CGFloat = 10, to hi: CGFloat = 90, color: NSColor = .white, weight: CGFloat = 1) {
+    let k = t.width / (hi - lo)
     func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-        NSPoint(x: t.minX + (x - 10) * k, y: t.maxY - (y - 10) * k)
+        NSPoint(x: t.minX + (x - lo) * k, y: t.maxY - (y - lo) * k)
     }
-    NSColor.white.set()
+    color.set()
     let b = NSBezierPath()
-    b.lineWidth = 7 * k
+    b.lineWidth = 7 * k * weight
     b.lineCapStyle = .round
     b.lineJoinStyle = .round
     b.move(to: p(50, 76)); b.line(to: p(50, 58))
@@ -66,7 +36,7 @@ func fork(in t: CGRect) {
     b.stroke()
     for (x, y, r) in [(32.0, 29.0, 6.5), (50.0, 25.0, 6.5), (68.0, 29.0, 6.5), (50.0, 76.0, 5.5)] {
         let c = p(CGFloat(x), CGFloat(y))
-        let rr = CGFloat(r) * k
+        let rr = CGFloat(r) * k * weight
         NSBezierPath(ovalIn: CGRect(x: c.x - rr, y: c.y - rr, width: 2 * rr, height: 2 * rr)).fill()
     }
 }
@@ -88,8 +58,10 @@ png(1024, out + "/icon-win-src.png") { r in
 }
 // Bildirim alanı: 32 px (Windows %100'de 16, %200'de 32 gösterir).
 png(32, out + "/tray-win.png") { r in
-    tile(r, inset: 0, radius: 6, top: grayTop, bottom: grayBottom, shieldScale: 0.82)
+    NSGradient(colors: [grayTop, grayBottom])!.draw(in: NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6), angle: -90)
+    fork(in: r.insetBy(dx: 1, dy: 1), from: 18, to: 82, weight: 1.4)
 }
 png(32, out + "/tray-win-on.png") { r in
-    tile(r, inset: 0, radius: 6, top: blueTop, bottom: blueBottom, shieldScale: 0.82)
+    NSGradient(colors: [blueTop, blueBottom])!.draw(in: NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6), angle: -90)
+    fork(in: r.insetBy(dx: 1, dy: 1), from: 18, to: 82, weight: 1.4)
 }
