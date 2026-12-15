@@ -363,7 +363,7 @@ function renderDetail() {
   if (isNew) {
     $("d-name").textContent = "Yeni profil";
     $("d-host").textContent = "";
-    for (const id of ["d-pill", "d-toggle", "d-otp", "d-cred", "d-engine", "d-error", "d-warn", "d-stats", "logbox"]) $(id).hidden = true;
+    for (const id of ["d-pill", "d-toggle", "d-otp", "d-cred", "d-engine", "d-error", "d-warn", "d-note", "d-stats", "logbox"]) $(id).hidden = true;
     $("btn-save").textContent = "Profili ekle";
     return;
   }
@@ -431,6 +431,8 @@ function renderDetail() {
   const warn = $("d-warn");
   warn.hidden = !c.warnings.length;
   $("d-warn-list").replaceChildren(...c.warnings.map((w) => el("li", null, w)));
+  $("d-note").hidden = !c.notes.length;
+  $("d-note-list").replaceChildren(...c.notes.map((n) => el("li", null, n)));
 
   const stats = $("d-stats");
   stats.hidden = c.state !== "connected";

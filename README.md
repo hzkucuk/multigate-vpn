@@ -32,7 +32,7 @@ MultiGate VPN removes that limit. Each profile gets its own tunnel and its own n
 - **Launch at login** (new in 0.8.10, macOS and Windows). The menu has a **Girişte başlat** (Launch at login) checkbox. It is on after the first start of 0.8.10; turn it off there if you do not want it. The app starts hidden, with only the menu bar (tray) icon. On macOS it is listed under **System Settings › General › Login Items & Extensions** and works only when the app runs from `/Applications`; on Windows it is a per-user entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Profiles with **Uygulama açılınca bağlan** (Connect when the app opens) then connect at login too.
 - **Network conflict detection.** The app reads the routing table and warns you when:
   - two tunnels route the same subnet (for example, both customers use `192.168.1.0/24`),
-  - a tunnel overlaps your local LAN,
+  - a tunnel overlaps your local LAN (if you allowed this in the profile, it is shown as information, not as a warning),
   - a gateway pushes a *full tunnel* (default route) that would take over all of your traffic,
   - an IPsec gateway announces a network that another tunnel already carries, another tunnel's gateway address, or a public network (new in 0.8.2, macOS). Depending on the case, the network is left out of the tunnel or installed with a warning; see [IPsec route protection](#ipsec-route-protection).
 - **FortiClient profile import.** The first launch imports your existing SSL VPN profiles (name, gateway, port, user) and IPsec profiles that use a pre-shared key (name, gateway, user, IKE version, DH group, PFS, mode, local ID). FortiClient stores the pre-shared key encrypted, so you type it in once yourself.

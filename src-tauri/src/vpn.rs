@@ -8,7 +8,7 @@
 use crate::profiles::{Kind, Profile};
 use crate::routes;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
 #[cfg(windows)]
@@ -53,6 +53,9 @@ pub struct ConnInfo {
     pub pending_cert: Option<String>,
     pub routes: Vec<String>,
     pub warnings: Vec<String>,
+    /// Beklenen durumlar (kullanıcının açtığı bir seçeneğin sonucu). Uyarı
+    /// değildir: menü çubuğu simgesini sarı yapmaz.
+    pub notes: Vec<String>,
     pub since: Option<u64>,
     /// Uygulama yeniden açıldığında bulunan, önceki oturumdan kalma tünel.
     pub external: bool,
@@ -294,6 +297,8 @@ pub struct Manager {
     conns: Mutex<HashMap<String, Conn>>,
     notify: Mutex<Option<Notify>>,
     names: Mutex<HashMap<String, String>>,
+    /// "Yerel ağımla çakışsa da tünele al" seçeneği açık profiller.
+    lan_overlap: Mutex<HashSet<String>>,
     resolver: Mutex<Option<Resolver>>,
     /// Uygulama çıkıyor: düşen tüneller yeniden kurulmaz.
     quitting: AtomicBool,
@@ -504,6 +509,7 @@ impl Manager {
             conns: Mutex::default(),
             notify: Mutex::default(),
             names: Mutex::default(),
+            lan_overlap: Mutex::default(),
             resolver: Mutex::default(),
             quitting: AtomicBool::new(false),
         })
@@ -533,6 +539,11 @@ impl Manager {
     /// Uyarı metinlerinde profil adlarını gösterebilmek için.
     pub fn set_names(&self, names: HashMap<String, String>) {
         *self.names.lock().unwrap() = names;
+    }
+
+    /// Yerel ağla çakışmayı bilerek kabul eden profiller.
+    pub fn set_lan_overlap(&self, ids: HashSet<String>) {
+        *self.lan_overlap.lock().unwrap() = ids;
     }
 
     fn changed(&self) {
@@ -1647,6 +1658,7 @@ impl Manager {
     pub fn analyze(&self) {
         let table = routes::read_table();
         let names = self.names.lock().unwrap().clone();
+        let lan_ok = self.lan_overlap.lock().unwrap().clone();
         let mut conns = self.conns.lock().unwrap();
 
         // Arayüzü günlükte yakalayamadıysak IP'den bul.
@@ -1696,6 +1708,7 @@ impl Manager {
             if c.info.state != State::Connected {
                 c.info.routes.clear();
                 c.info.warnings.clear();
+                c.info.notes.clear();
                 continue;
             }
             let Some(iface) = c.info.iface.clone() else {
@@ -1737,13 +1750,8 @@ impl Manager {
                     }
                 }
             }
-            for a in mine.iter().filter(|n| !n.is_default_like()) {
-                for (liface, l) in &table.local {
-                    if a.overlaps(l) {
-                        warnings.push(format!("Yerel ağınla çakışıyor: {a} ↔ {l} ({liface})."));
-                    }
-                }
-            }
+            let (lan_warnings, notes) = lan_conflicts(&mine, &table.local, lan_ok.contains(id));
+            warnings.extend(lan_warnings);
             if let Some(w) = &c.helper_warning {
                 warnings.push(w.clone());
             }
@@ -1764,10 +1772,41 @@ impl Manager {
             }
             c.info.routes = routes;
             c.info.warnings = warnings;
+            c.info.notes = notes;
         }
         drop(conns);
         self.changed();
     }
+}
+
+/// Tünel rotalarının yerel ağla çakışması: (uyarılar, bilgiler). Kullanıcı
+/// profilde çakışmayı kabul ettiyse bu beklenen durumdur, uyarı sayılmaz.
+fn lan_conflicts(
+    mine: &[routes::Net],
+    local: &[(String, routes::Net)],
+    accepted: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut notes = Vec::new();
+    for (liface, l) in local {
+        let hits: Vec<_> = mine
+            .iter()
+            .filter(|n| !n.is_default_like() && n.overlaps(l))
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        if accepted {
+            notes.push(format!(
+                "Yerel ağındaki {l} ({liface}) adresleri, profilde seçtiğin gibi tünele gidiyor."
+            ));
+        } else {
+            for a in hits {
+                warnings.push(format!("Yerel ağınla çakışıyor: {a} ↔ {l} ({liface})."));
+            }
+        }
+    }
+    (warnings, notes)
 }
 
 /// Bu oturumun başlatmadığı (önceki oturumdan kalan) ya da çıkışta
@@ -1881,6 +1920,30 @@ fn inet_addrs(ifcfg: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_lan_overlap_is_a_note_not_a_warning() {
+        let table = routes::parse_table(
+            "Destination Gateway Flags Netif Expire\n\
+             192.168.1 link#4 UCS en0 !\n\
+             192.168.1.0/25 utun4 USc utun4\n\
+             192.168.1.128/25 utun4 USc utun4\n\
+             10.20/16 utun4 USc utun4\n",
+        );
+        let mine = &table.by_iface["utun4"];
+        assert_eq!(mine.len(), 3);
+
+        let (warnings, notes) = lan_conflicts(mine, &table.local, false);
+        assert_eq!((warnings.len(), notes.len()), (2, 0));
+
+        // İki yarım rota tek bilgi satırı olur.
+        let (warnings, notes) = lan_conflicts(mine, &table.local, true);
+        assert_eq!((warnings.len(), notes.len()), (0, 1));
+        assert!(notes[0].contains("192.168.1.0/24"));
+
+        let (warnings, notes) = lan_conflicts(&mine[2..], &table.local, true);
+        assert!(warnings.is_empty() && notes.is_empty());
+    }
 
     #[test]
     fn ifconfig_keeps_duplicate_addresses_apart() {

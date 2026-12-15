@@ -73,15 +73,24 @@ struct SetupStatus {
 }
 
 fn refresh_names(app: &App) {
-    let names = app
-        .store
-        .lock()
-        .unwrap()
-        .profiles
-        .iter()
-        .map(|p| (p.id.clone(), p.name.clone()))
-        .collect();
+    let (names, lan) = {
+        let store = app.store.lock().unwrap();
+        (
+            store
+                .profiles
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect(),
+            store
+                .profiles
+                .iter()
+                .filter(|p| p.lan_overlap)
+                .map(|p| p.id.clone())
+                .collect(),
+        )
+    };
     app.mgr.set_names(names);
+    app.mgr.set_lan_overlap(lan);
 }
 
 // ---------- komutlar ----------
