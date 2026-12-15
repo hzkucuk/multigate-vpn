@@ -952,6 +952,12 @@ function openMenu(id, x, y) {
   m.querySelector(".ctx-item").focus();
 }
 
+// Tarayıcının kendi sağ tık menüsü (yenile, yazdır, incele…) çıkmaz. Yalnız
+// metin alanlarında ve seçili metinde kalır: kes, kopyala, yapıştır.
+document.addEventListener("contextmenu", (e) => {
+  const field = e.target.closest?.("textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=file])");
+  if (!field && getSelection().isCollapsed) e.preventDefault();
+});
 $("list").addEventListener("contextmenu", (e) => {
   e.preventDefault();
   const item = e.target.closest(".item");

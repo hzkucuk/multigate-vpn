@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MultiGate VPN",
-  "version": "0.8.16",
+  "version": "0.8.17",
   "identifier": "com.hzkucuk.multigatevpn",
   "build": {
     "frontendDist": "../ui"
@@ -18,7 +18,9 @@
         "minHeight": 520,
         "visible": false,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "devtools": false,
+        "browserAcceleratorKeys": false
       }
     ],
     "security": {
