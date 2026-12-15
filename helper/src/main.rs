@@ -17,7 +17,7 @@
 //!        sayısı, sonra yapılandırma (izin listesinden geçer, bkz. ovpn.rs).
 //!   multigate-helper ipsec-up   <id> --server S --user U [--ike 1|2] [--dh N] [--pfs on|off]
 //!                                 [--mode aggressive|main] [--localid L] [--localid-type fqdn|keyid|email]
-//!                                 [--peer-id address|any] [--ciphers standard|wide|legacy] [--dh2 N]
+//!                                 [--peer-id address|any] [--ciphers standard|wide|legacy] [--dh2 N] [--lan-overlap on|off]
 //!   multigate-helper ipsec-up   <id> --server S [--ike 1|2] --auth psk [--dh N] [--pfs on|off] [--localid L]
 //!   multigate-helper ipsec-up   <id> --server ALAN_ADI --ike 2 --auth cert --user U [--dh N] [--pfs on|off]
 //!        Fortinet IPsec (strongSwan). stdin: XAuth/EAP parolası (yalnız PSK'da boş satır), sonra PSK

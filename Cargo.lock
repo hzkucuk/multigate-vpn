@@ -2039,14 +2039,14 @@ dependencies = [
 
 [[package]]
 name = "multigate-helper"
-version = "0.8.14"
+version = "0.8.15"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "multigate-vpn"
-version = "0.8.14"
+version = "0.8.15"
 dependencies = [
  "flate2",
  "keyring",

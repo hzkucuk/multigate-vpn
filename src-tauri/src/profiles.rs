@@ -88,6 +88,10 @@ pub struct Profile {
     /// kimlikle tanıtabilir (ör. modem arkasında iç adresiyle).
     #[serde(default)]
     pub any_peer_id: bool,
+    /// IPsec (macOS): uzak ağ, Mac'in bulunduğu yerel ağla aynı olsa da
+    /// tünele alınır.
+    #[serde(default)]
+    pub lan_overlap: bool,
     /// IPsec: yalnız ön paylaşımlı anahtar, kullanıcı adı/parola yok.
     #[serde(default)]
     pub psk_only: bool,
@@ -642,6 +646,7 @@ impl Store {
                         .filter(|g| *g != dh && DH_GROUPS.contains(g))
                         .unwrap_or(0),
                     any_peer_id: false,
+                    lan_overlap: false,
                     psk_only: int("EnableXAuth") == Some(0) && int("IKEVersion") != Some(2),
                     gw_cert: false,
                     ovpn_user_auth: false,
@@ -702,6 +707,7 @@ impl Store {
                 ciphers: default_ciphers(),
                 dh_group2: 0,
                 any_peer_id: false,
+                lan_overlap: false,
                 psk_only: false,
                 gw_cert: false,
                 ovpn_user_auth: false,
@@ -740,6 +746,7 @@ fn normalize(p: &mut Profile) {
     if p.kind != Kind::Ipsec {
         p.psk_only = false;
         p.local_id_type = default_local_id_type();
+        p.lan_overlap = false;
         p.ciphers = default_ciphers();
         p.dh_group2 = 0;
     }

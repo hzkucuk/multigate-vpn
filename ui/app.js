@@ -307,6 +307,7 @@ function fillForm(v) {
   f.aggressive.checked = p.aggressive !== false;
   f.local_id.value = p.local_id || "";
   f.any_peer_id.checked = !!p.any_peer_id;
+  f.lan_overlap.checked = !!p.lan_overlap;
   f.local_id_type.value = p.local_id_type || "fqdn";
   f.ciphers.value = p.ciphers || "standard";
   f.dh_group2.value = String(p.dh_group2 || 0);
@@ -620,6 +621,7 @@ async function doSave() {
     aggressive: f.aggressive.checked,
     local_id: f.local_id.value.trim(),
     any_peer_id: kind === "ipsec" && f.ike_version.value !== "2cert" && f.any_peer_id.checked,
+    lan_overlap: kind === "ipsec" && f.lan_overlap.checked,
     local_id_type: f.local_id_type.value,
     ciphers: f.ciphers.value,
     dh_group2: Number(f.dh_group2.value),

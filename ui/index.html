@@ -180,6 +180,10 @@
             <label class="check"><input name="any_peer_id" type="checkbox"> Ağ geçidinin kimliği farklı olabilir</label>
             <span class="hint">Ağ geçidi bir modemin arkasındaysa kendini iç adresiyle tanıtabilir. Bu açıkken o kimlik kabul edilir; ortak anahtar yine denetlenir. Ortak anahtarı bilen biri ağ geçidi gibi davranabilir: yalnız güvendiğin ağ geçidinde aç.</span>
           </div>
+          <div data-kinds="ipsec" data-nowin>
+            <label class="check"><input name="lan_overlap" type="checkbox"> Yerel ağımla çakışsa da tünele al</label>
+            <span class="hint">Karşı taraf senin bulunduğun ağla aynı adresleri kullanıyorsa (ör. ikisi de 192.168.1.0/24) aç. Tünel açıkken o adresler karşı tarafa gider: kendi ağındaki yazıcı, NAS gibi cihazlara ulaşamazsın. Modemin yolu korunur, internet çalışmalı; DNS sunucun ağındaki başka bir cihazsa adlar çözülmeyebilir. Karşı tarafta senin modeminle aynı adresi taşıyan cihaza (ör. 192.168.1.1) ulaşılamaz.</span>
+          </div>
           <label data-kinds="ipsec" data-nowin><span>Tünelden geçecek ağlar <span class="muted">(boşsa ağ geçidi belirler)</span></span>
             <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="203.0.113.0/24"></textarea>
             <span class="hint">Her satıra bir ağ (IKEv1'de yalnızca bir tane). Ağ geçidi bütün trafiği tünele almak isterse (tam tünel) buraya şirket ağlarını yaz; yalnızca bunlar tünelden geçer.</span>

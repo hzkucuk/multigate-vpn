@@ -1233,6 +1233,9 @@ impl Manager {
                     if p.dh_group2 != 0 {
                         args.extend(["--dh2".into(), p.dh_group2.to_string()]);
                     }
+                    if p.lan_overlap {
+                        args.extend(["--lan-overlap".into(), "on".into()]);
+                    }
                     if p.any_peer_id {
                         args.extend(["--peer-id".into(), "any".into()]);
                     }

@@ -732,6 +732,9 @@ pub struct Opts {
     /// sabit adres Mac'ten kalkınca tünel indirilir. Kapalıyken charon ağ
     /// değişikliğinde bağlantıyı kendisi yeniler.
     pub pin_local: bool,
+    /// Ağ geçidinin ağı Mac'in bulunduğu yerel ağla aynı olsa da tünele
+    /// alınsın (`--lan-overlap on`, bkz. `lan_view`).
+    pub lan_overlap: bool,
 }
 
 /// Ağ geçidi sertifikası için güven kökleri: ISRG Root X1 (RSA) ve X2
@@ -805,6 +808,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
     let mut psk_only = false;
     let mut gw_cert = false;
     let mut pin_local = false;
+    let mut lan_overlap = false;
     let mut any_peer_id = false;
     let (mut dh2, mut ciphers, mut local_id_type) = (None, Ciphers::Standard, "fqdn");
     let mut nets: Vec<String> = Vec::new();
@@ -825,6 +829,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
             "--localid-type" if val == "keyid" => local_id_type = "keyid",
             "--localid-type" if val == "email" => local_id_type = "email",
             "--pfs" if val == "on" || val == "off" => pfs = val == "on",
+            "--lan-overlap" if val == "on" || val == "off" => lan_overlap = val == "on",
             "--pin-local" if val == "on" || val == "off" => pin_local = val == "on",
             "--peer-id" if val == "any" || val == "address" => any_peer_id = val == "any",
             "--mode" if val == "aggressive" || val == "main" => aggressive = val == "aggressive",
@@ -899,6 +904,7 @@ pub fn parse_opts(args: &[String]) -> R<Opts> {
         gw_cert,
         dns,
         pin_local,
+        lan_overlap,
     })
 }
 
@@ -1746,12 +1752,85 @@ fn route_plan(ts: &[String], peer: u32, local: &[Net], foreign: &Foreign, keep: 
             plan.exclude_peer = true;
         }
         for n in parts {
-            if !plan.nets.contains(n) && plan.nets.len() < MAX_TUNNEL_ROUTES {
+            if plan.nets.contains(n) {
+                continue;
+            }
+            if plan.nets.len() < MAX_TUNNEL_ROUTES {
                 plan.nets.push(*n);
+            } else {
+                plan.skipped.push(format!("{} (rota sınırı)", net_text(*n)));
             }
         }
     }
     plan
+}
+
+/// `--lan-overlap on` ile rota planının göreceği seçiciler ve atlananlar.
+/// Planda yerel ağlar artık engel değildir.
+///
+/// Her ağ seçicisi iki yarısına bölünür (192.168.1.0/24 -> .0/25 ve
+/// .128/25): yerel ağın kendi rotası yerinde kalır, en uzun önek eşleşmesiyle
+/// adresler tünele gider ve tünel kapanınca her şey eski hâline döner. Bölme
+/// yerel ağın o an görünüp görünmediğine bağlı değildir: Wi-Fi kopunca
+/// seçici bölünmeden kurulsaydı, ağ geri gelince çekirdek kendi ağ rotasını
+/// ekleyemezdi. Bir yarı bağlı bir ağa tam eşitse o da bölünür.
+///
+/// `own`: Mac'in kendi adresleri ve yönlendiricisi; tek başına seçici olarak
+/// tünele alınmazlar (ağ seçicilerinde daha dar /32 rotaları öne geçer, bkz.
+/// `Routes::check_router`).
+fn lan_view(ts: &[String], local: &[Net], own: &[u32]) -> (Vec<String>, Vec<String>) {
+    fn halve((a, p): Net, local: &[Net], first: bool, out: &mut Vec<String>) {
+        if p >= 32 || !(first || local.contains(&(a, p))) {
+            out.push(net_text((a, p)));
+            return;
+        }
+        halve((a, p + 1), local, false, out);
+        halve((a | (1 << (31 - p)), p + 1), local, false, out);
+    }
+    let (mut out, mut skipped) = (Vec::new(), Vec::new());
+    for t in ts {
+        match parse_ts(t) {
+            Some((a, 32)) if own.contains(&a) => {
+                skipped.push(format!("{} (bu Mac ya da yönlendirici)", net_text((a, 32))));
+            }
+            Some((a, p)) if (1..32).contains(&p) => halve((a, p), local, true, &mut out),
+            _ => out.push(t.clone()),
+        }
+    }
+    (out, skipped)
+}
+
+/// Sistemin fiziksel yönlendiricisi. Varsayılan rota başka bir tüneldeyse
+/// fiziksel arayüzlerin kendi (kapsamlı) varsayılan rotalarına bakılır.
+fn physical_router(iface: &str, addrs: &[IfAddr]) -> Option<u32> {
+    default_gw(iface).or_else(|| {
+        addrs
+            .iter()
+            .filter(|a| !is_tunnel_iface(&a.name) && !a.name.starts_with("lo"))
+            .find_map(|a| {
+                let args = ["-n", "get", "-ifscope", a.name.as_str(), "default"];
+                let g = parse_route_get(&run_route(&args.map(str::to_string)));
+                (g.iface.as_deref() == Some(a.name.as_str()))
+                    .then(|| default_gw_of(&g, iface))
+                    .flatten()
+            })
+    })
+}
+
+/// Mac'in IPv4 adresleri ve yönlendiricisi (bkz. `lan_view`).
+fn own_addrs(iface: &str, addrs: &[IfAddr]) -> Vec<u32> {
+    let mut v: Vec<u32> = addrs.iter().map(|a| a.addr).collect();
+    v.extend(physical_router(iface, addrs));
+    v
+}
+
+/// Yerel ağdaki bir cihazın çekirdeğin türettiği (ARP) kaydı mı? Arayüze
+/// kapsamlıdır; `--lan-overlap on` ile kurulan kapsamsız /32 onu geçer.
+fn cloned_neighbour(g: &RouteGet) -> bool {
+    g.flag("WASCLONED")
+        && g.flag("IFSCOPE")
+        && !g.flag("ROUTER")
+        && !g.iface.as_deref().is_some_and(is_tunnel_iface)
 }
 
 /// `route -n get` çıktısı.
@@ -2101,9 +2180,13 @@ fn replaceable(other: &NetRoute, net: Net, own: &[String], vip: u32, addrs: &[If
 }
 
 /// Ağın rotasını tünelin arayüzünde olacak biçimde kurar ve doğrular.
-fn ensure_net(net: Net, iface: &str, own: &[String], vip: u32, addrs: &[IfAddr]) -> Fix {
-    let fix = match classify(&route_get(net), net, iface) {
+/// `lan`: yerel ağdaki tek bir adres istenmişse türetilmiş ARP kaydı engel
+/// sayılmaz (bkz. `cloned_neighbour`).
+fn ensure_net(net: Net, iface: &str, own: &[String], vip: u32, addrs: &[IfAddr], lan: bool) -> Fix {
+    let now = route_get(net);
+    let fix = match classify(&now, net, iface) {
         NetRoute::Ok => return Fix::Fine,
+        NetRoute::Other { .. } if lan && net.1 == 32 && cloned_neighbour(&now) => Fix::Added,
         NetRoute::Missing => Fix::Added,
         other => {
             let NetRoute::Other { iface: o, .. } = &other else {
@@ -2437,6 +2520,8 @@ fn foreign_excl_via(to: &RouteGet, iface: &str, cap: u8) -> Option<Option<u32>> 
 
 /// Bir tünelin yardımcı tarafından kurulan rotaları.
 struct Routes {
+    /// Yerel ağla çakışan seçiciler de tünele alınsın (`--lan-overlap on`).
+    lan: bool,
     id: String,
     vip: u32,
     iface: String,
@@ -2623,6 +2708,7 @@ fn warning_line(last: Option<&str>, now: Option<&str>) -> Option<String> {
 impl Routes {
     fn blank() -> Routes {
         Routes {
+            lan: false,
             id: "ofis".into(),
             vip: 0,
             iface: "utun4".into(),
@@ -2659,6 +2745,7 @@ impl Routes {
         iface: &str,
         peer: &str,
         ts: &[String],
+        lan: bool,
         stop: &dyn Fn() -> bool,
     ) -> R<Routes> {
         let peer = u32::from(
@@ -2679,8 +2766,30 @@ impl Routes {
         }
         let (_, addrs) = ifconfig();
         let others = foreign(id, iface, peer, &netstat_rows());
-        let plan = route_plan(ts, peer, &connected(&addrs), &others, &[]);
+        let local = connected(&addrs);
+        let plan = if lan {
+            // Yarım rotalar yerel ağınkinden dar: oradaki bir ağ geçidinin
+            // paketleri de tünele girerdi.
+            let near = |ip: u32| local.iter().any(|l| net_overlaps(ip, 32, l.0, l.1));
+            if let Some(g) = std::iter::once(&peer)
+                .chain(&others.peers)
+                .find(|g| near(**g))
+            {
+                return Err(format!(
+                    "bir VPN ağ geçidi ({}) bulunduğun yerel ağda; \"Yerel ağımla çakışsa da \
+                     tünele al\" seçeneği bu durumda kullanılamaz",
+                    Ipv4Addr::from(*g)
+                ));
+            }
+            let (ts, skipped) = lan_view(ts, &local, &own_addrs(iface, &addrs));
+            let mut plan = route_plan(&ts, peer, &[], &others, &[]);
+            plan.skipped.extend(skipped);
+            plan
+        } else {
+            route_plan(ts, peer, &local, &others, &[])
+        };
         let mut r = Routes {
+            lan,
             id: id.to_string(),
             vip,
             iface: iface.to_string(),
@@ -2713,6 +2822,13 @@ impl Routes {
         r.public = plan.public;
         if plan.nets.is_empty() {
             r.note_warning();
+            if r.skipped.iter().any(|x| x.contains("(yerel ağ ")) {
+                return Err(
+                    "uzak ağ, şu an bulunduğun yerel ağla aynı; profilde \"Yerel ağımla çakışsa \
+                     da tünele al\" seçeneğini aç ya da başka bir ağdan bağlan"
+                        .into(),
+                );
+            }
             return Err("ağ geçidi rota kurulabilecek bir ağ bildirmedi".into());
         }
         r.nets = plan.nets;
@@ -2739,7 +2855,7 @@ impl Routes {
                 r.in_install = false;
                 return Ok(r);
             }
-            match ensure_net(n, iface, &r.own, vip, &addrs) {
+            match ensure_net(n, iface, &r.own, vip, &addrs, lan) {
                 Fix::Fine | Fix::Added => {}
                 Fix::Replaced(o) => say!(
                     "MULTIGATE-INFO: {} için {o} arayüzündeki eski rota kaldırıldı",
@@ -2752,9 +2868,16 @@ impl Routes {
                 }
             }
         }
-        if let Err(e) = r.check_peer(&addrs) {
+        if let Err(e) = r.check_peer(&addrs).and_then(|()| r.check_router(&addrs)) {
             r.remove();
             return Err(e);
+        }
+        if lan && conflicts.len() == r.nets.len() {
+            r.remove();
+            return Err(format!(
+                "hiçbir ağ tünele alınamadı, başka rotalar tutuyor: {}",
+                conflicts.join(", ")
+            ));
         }
         r.check_foreign(&addrs);
         r.note_conflicts(conflicts);
@@ -2799,7 +2922,11 @@ impl Routes {
             .chain(&self.foreign_over)
             .map(|g| Ipv4Addr::from(*g).to_string())
             .collect();
-        let now = warning_text(&self.blocked, &inside, &self.public, &failed);
+        let mut blocked = self.blocked.clone();
+        if self.lan {
+            blocked.extend(self.conflicts.iter().cloned());
+        }
+        let now = warning_text(&blocked, &inside, &self.public, &failed);
         if let Some(line) = warning_line(self.warning.as_deref(), now.as_deref()) {
             say!("{line}");
             self.warning = now;
@@ -3037,6 +3164,26 @@ impl Routes {
         Ok(())
     }
 
+    /// Yerel ağ tünele alındıysa sistemin yönlendiricisi yine fiziksel
+    /// arayüzden görülmeli: tünele kayarsa internet ve tünelin kendi
+    /// paketleri kesilir.
+    fn check_router(&self, addrs: &[IfAddr]) -> R<()> {
+        if !self.lan {
+            return Ok(());
+        }
+        // Yönlendirici yoksa (ağ kopuk) korunacak bir yol da yok.
+        let Some(gw) = physical_router(&self.iface, addrs) else {
+            return Ok(());
+        };
+        if route_to(gw).iface.as_deref() == Some(self.iface.as_str()) {
+            return Err(format!(
+                "yerel yönlendiriciye ({}) giden trafik tünele giriyor",
+                Ipv4Addr::from(gw)
+            ));
+        }
+        Ok(())
+    }
+
     /// Ağ geçidinin bildirdiği seçiciler değiştiyse (yeniden anahtarlama)
     /// rota listesini günceller; düşen ağların bizim rotalarını kaldırır.
     /// Başka tünellere karşı denetimler yalnız yeni ağlara uygulanır: bu
@@ -3051,7 +3198,15 @@ impl Routes {
         // (her turda vici, lsof ve WireGuard soketleri yoklanmasın). Yeni
         // aday ağlar aynı kaldıkça görüntü FOREIGN_TTL boyunca yeniden
         // kullanılır: kalıcı atlanan bir seçici her turda sorgu başlatmaz.
-        let local = connected(addrs);
+        let mut local = connected(addrs);
+        let (view, lan_skipped) = if self.lan {
+            let v = lan_view(ts, &local, &own_addrs(&self.iface, addrs));
+            local.clear();
+            v
+        } else {
+            (ts.to_vec(), Vec::new())
+        };
+        let ts = view.as_slice();
         let base = route_plan(ts, self.peer, &local, &Foreign::default(), &self.nets);
         let fresh: Vec<Net> = base
             .nets
@@ -3074,7 +3229,9 @@ impl Routes {
                 None => (base, false),
             }
         };
-        self.note_skipped(plan.skipped);
+        let mut skipped = plan.skipped;
+        skipped.extend(lan_skipped);
+        self.note_skipped(skipped);
         self.blocked = plan.blocked;
         self.public = plan.public;
         if seen_foreign {
@@ -3144,7 +3301,7 @@ impl Routes {
             if stop() {
                 return Ok(());
             }
-            match ensure_net(n, &self.iface, &self.own, self.vip, &addrs) {
+            match ensure_net(n, &self.iface, &self.own, self.vip, &addrs, self.lan) {
                 Fix::Fine => {}
                 Fix::Added => say!("MULTIGATE-INFO: {} rotası yeniden kuruldu", net_text(n)),
                 Fix::Replaced(o) => say!(
@@ -3160,7 +3317,10 @@ impl Routes {
         if stop() {
             return Ok(());
         }
-        if let Err(e) = self.check_peer(&addrs) {
+        if let Err(e) = self
+            .check_peer(&addrs)
+            .and_then(|()| self.check_router(&addrs))
+        {
             failed = Some(e);
         }
         self.check_foreign(&addrs);
@@ -3518,7 +3678,7 @@ pub fn up(args: &[String]) -> R<u8> {
     // taşımayan bir tünel "Bağlı" görünmesin.
     let mut routes = match (vip, &iface) {
         (Some(ip), Some(ifc)) => {
-            match Routes::install(&id, u32::from(ip), ifc, &remote, &ts, &stop) {
+            match Routes::install(&id, u32::from(ip), ifc, &remote, &ts, o.lan_overlap, &stop) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     teardown(&id);
@@ -4123,6 +4283,62 @@ mod tests {
             "any",
         ]);
         assert!(parse_opts(&cert).is_err());
+    }
+
+    #[test]
+    fn lan_overlap_splits_the_local_network() {
+        let ip = |a, b, c, d| u32::from(Ipv4Addr::new(a, b, c, d));
+        let lan = (ip(192, 168, 1, 0), 24);
+        let peer = ip(203, 0, 113, 7);
+        let ts = s(&["192.168.1.0/24", "192.168.1.50/32", "192.168.1.1/32"]);
+        let own = [ip(192, 168, 1, 1), ip(192, 168, 1, 124)];
+        let text = |p: &Plan| p.nets.iter().map(|n| net_text(*n)).collect::<Vec<_>>();
+        // Kapalıyken yerel ağ ve içindeki adresler tünele alınmaz.
+        let p = route_plan(&ts, peer, &[lan], &Foreign::default(), &[]);
+        assert!(p.nets.is_empty() && p.skipped.len() == 3);
+        // Açıkken iki yarı; yerel ağ görünse de görünmese de aynı plan
+        // (Wi-Fi kopup gelince rotalar oynamaz). Yönlendirici alınmaz.
+        for local in [&[lan][..], &[], &[(ip(10, 0, 0, 0), 24)]] {
+            let (t, skipped) = lan_view(&ts, local, &own);
+            let p = route_plan(&t, peer, &[], &Foreign::default(), &[]);
+            assert_eq!(
+                text(&p),
+                s(&["192.168.1.0/25", "192.168.1.128/25", "192.168.1.50/32"])
+            );
+            assert_eq!(skipped.len(), 1);
+        }
+        // Yarı, bağlı bir ağa eşitse o da bölünür; hiçbir rota yerel ağınkiyle
+        // aynı olmaz.
+        let (t, _) = lan_view(&ts[..1], &[(ip(192, 168, 1, 0), 25)], &own);
+        assert_eq!(
+            t,
+            s(&["192.168.1.0/26", "192.168.1.64/26", "192.168.1.128/25"])
+        );
+        // Tam tünel bölünmeden gider; ayrılmış bloklar açıkken de alınmaz.
+        assert_eq!(lan_view(&s(&["0.0.0.0/0"]), &[], &own).0, s(&["0.0.0.0/0"]));
+        let (t, _) = lan_view(&s(&["127.0.0.0/8", "169.254.0.0/16"]), &[lan], &own);
+        assert!(route_plan(&t, peer, &[], &Foreign::default(), &[])
+            .nets
+            .is_empty());
+        let a = s(&["--server", "203.0.113.7", "--user", "ali"]);
+        assert!(!parse_opts(&a).unwrap().lan_overlap);
+        let mut b = a.clone();
+        b.extend(s(&["--lan-overlap", "on"]));
+        assert!(parse_opts(&b).unwrap().lan_overlap);
+    }
+
+    #[test]
+    fn arp_records_do_not_hold_a_remote_address() {
+        let get = |flags: &str, ifc: &str| {
+            parse_route_get(&format!(
+                "   route to: 192.168.1.50\ndestination: 192.168.1.50\n  interface: {ifc}\n      flags: <{flags}>\n"
+            ))
+        };
+        let arp = "UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF";
+        assert!(cloned_neighbour(&get(arp, "en0")));
+        assert!(!cloned_neighbour(&get(&format!("{arp},ROUTER"), "en0")));
+        assert!(!cloned_neighbour(&get("UP,HOST,DONE,STATIC", "en0")));
+        assert!(!cloned_neighbour(&get(arp, "utun4")));
     }
 
     #[test]
