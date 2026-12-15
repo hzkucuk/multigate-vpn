@@ -10,7 +10,11 @@ const KEYCHAIN_SERVICE: &str = "MultiGate VPN";
 const FORTICLIENT_PLIST: &str = "/Library/Application Support/Fortinet/FortiClient/conf/vpn.plist";
 pub const OC_PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "f5", "fortinet", "array"];
 /// IPsec için desteklenen Diffie-Hellman grupları.
-pub const DH_GROUPS: [u8; 8] = [2, 5, 14, 15, 16, 19, 20, 21];
+pub const DH_GROUPS: [u8; 14] = [2, 5, 14, 15, 16, 17, 18, 19, 20, 21, 28, 29, 30, 31];
+/// IPsec şifre listeleri (yardımcının `--ciphers` değerleri).
+pub const CIPHERS: [&str; 3] = ["standard", "wide", "legacy"];
+/// IPsec yerel kimlik türleri (yardımcının `--localid-type` değerleri).
+pub const LOCAL_ID_TYPES: [&str; 3] = ["fqdn", "keyid", "email"];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -71,7 +75,20 @@ pub struct Profile {
     /// IPsec: yerel kimlik (FortiClient'taki "Local ID"), çoğu zaman boş.
     #[serde(default)]
     pub local_id: String,
-    /// IPsec (IKEv2): yalnız ön paylaşımlı anahtar, kullanıcı adı/parola yok.
+    /// IPsec (macOS): yerel kimliğin türü, bkz. `LOCAL_ID_TYPES`.
+    #[serde(default = "default_local_id_type")]
+    pub local_id_type: String,
+    /// IPsec (macOS): şifre listesi, bkz. `CIPHERS`.
+    #[serde(default = "default_ciphers")]
+    pub ciphers: String,
+    /// IPsec (macOS): faz 2 (PFS) DH grubu; 0 ise faz 1'inki.
+    #[serde(default)]
+    pub dh_group2: u8,
+    /// IPsec (PSK kipleri, macOS): ağ geçidi kendini bağlanılan IP'den başka bir
+    /// kimlikle tanıtabilir (ör. modem arkasında iç adresiyle).
+    #[serde(default)]
+    pub any_peer_id: bool,
+    /// IPsec: yalnız ön paylaşımlı anahtar, kullanıcı adı/parola yok.
     #[serde(default)]
     pub psk_only: bool,
     /// IPsec: tünelden geçecek ağlar (CIDR). Boşsa ağ geçidinin seçtiği ağlar.
@@ -109,14 +126,46 @@ pub struct Profile {
     pub ovpn_user_auth: bool,
 }
 
+fn default_local_id_type() -> String {
+    "fqdn".into()
+}
+
+fn default_ciphers() -> String {
+    "standard".into()
+}
+
+/// FortiClient öneri listelerine ("AES128|SHA1,3DES|MD5") yeten en güçlü
+/// şifre listesi: her fazda en az bir çifti kapsayan. Listede 3DES/MD5
+/// geçmesi tek başına zayıf listeyi açmaz.
+fn ciphers_for(phases: &[String]) -> &'static str {
+    let covers = |enc: &[&str], auth: &[&str]| {
+        phases.iter().filter(|p| !p.trim().is_empty()).all(|p| {
+            p.to_ascii_uppercase().split(',').any(|pair| {
+                pair.split_once('|')
+                    .is_some_and(|(e, a)| enc.contains(&e.trim()) && auth.contains(&a.trim()))
+            })
+        })
+    };
+    if covers(&["AES128", "AES256"], &["SHA1", "SHA256"]) {
+        "standard"
+    } else if covers(
+        &["AES128", "AES192", "AES256"],
+        &["SHA1", "SHA256", "SHA384", "SHA512"],
+    ) {
+        "wide"
+    } else {
+        "legacy"
+    }
+}
+
 impl Profile {
-    /// Kullanıcı adı/parola ile kimlik doğrulanıyor mu? WireGuard, IKEv2
+    /// Kullanıcı adı/parola ile kimlik doğrulanıyor mu? WireGuard, IPsec
     /// yalnız PSK ve auth-user-pass içermeyen OpenVPN'de hayır.
     pub fn has_user_auth(&self) -> bool {
         match self.kind {
             Kind::Wireguard => false,
             Kind::Openvpn => self.ovpn_user_auth,
-            Kind::Ipsec => !(self.psk_only && self.ike_version == 2),
+            Kind::Ipsec => !self.psk_only,
             Kind::Fortinet | Kind::Openconnect => true,
         }
     }
@@ -585,7 +634,15 @@ impl Store {
                     } else {
                         String::new()
                     },
-                    psk_only: false,
+                    local_id_type: default_local_id_type(),
+                    ciphers: ciphers_for(&[text("Phase1Proposals"), text("Phase2Proposals")])
+                        .into(),
+                    dh_group2: int("Phase2DHGroup")
+                        .and_then(|g| u8::try_from(g).ok())
+                        .filter(|g| *g != dh && DH_GROUPS.contains(g))
+                        .unwrap_or(0),
+                    any_peer_id: false,
+                    psk_only: int("EnableXAuth") == Some(0) && int("IKEVersion") != Some(2),
                     gw_cert: false,
                     ovpn_user_auth: false,
                     split_nets: Vec::new(),
@@ -641,6 +698,10 @@ impl Store {
                 pfs: true,
                 aggressive: true,
                 local_id: String::new(),
+                local_id_type: default_local_id_type(),
+                ciphers: default_ciphers(),
+                dh_group2: 0,
+                any_peer_id: false,
                 psk_only: false,
                 gw_cert: false,
                 ovpn_user_auth: false,
@@ -676,9 +737,20 @@ fn normalize(p: &mut Profile) {
     if p.kind != Kind::Ipsec {
         p.local_id.clear();
     }
-    if p.kind != Kind::Ipsec || p.ike_version != 2 {
+    if p.kind != Kind::Ipsec {
         p.psk_only = false;
+        p.local_id_type = default_local_id_type();
+        p.ciphers = default_ciphers();
+        p.dh_group2 = 0;
+    }
+    if p.kind != Kind::Ipsec || p.ike_version != 2 {
         p.gw_cert = false;
+    }
+    if p.kind != Kind::Ipsec || p.gw_cert {
+        p.any_peer_id = false;
+    }
+    if p.dh_group2 == p.dh_group {
+        p.dh_group2 = 0;
     }
     if p.gw_cert {
         p.psk_only = false;
@@ -907,7 +979,9 @@ pub fn validate(p: &Profile) -> Result<(), String> {
             if !matches!(p.ike_version, 1 | 2) {
                 return Err("IKE sürümü 1 ya da 2 olmalı".into());
             }
-            if !DH_GROUPS.contains(&p.dh_group) {
+            if !DH_GROUPS.contains(&p.dh_group)
+                || (p.dh_group2 != 0 && !DH_GROUPS.contains(&p.dh_group2))
+            {
                 return Err("Desteklenmeyen DH grubu".into());
             }
             if p.split_nets.len() > 16 {
@@ -920,6 +994,12 @@ pub fn validate(p: &Profile) -> Result<(), String> {
                 return Err(format!(
                     "Geçersiz ağ: {bad} (ör. 192.168.10.0/24; ana makine bitleri sıfır olmalı)"
                 ));
+            }
+            if !CIPHERS.contains(&p.ciphers.as_str()) {
+                return Err("Bilinmeyen şifre listesi".into());
+            }
+            if !LOCAL_ID_TYPES.contains(&p.local_id_type.as_str()) {
+                return Err("Bilinmeyen yerel kimlik türü".into());
             }
             validate_dns(p)?;
             if !p.local_id.is_empty() && !valid_ident(&p.local_id) {
@@ -1601,11 +1681,35 @@ mod tests {
             assert!(validate(p).is_err(), "{bad}");
         }
         p.split_nets.clear();
-        // IKEv1'de yalnız PSK olmaz.
+        // IKEv1'de de yalnız PSK olur (eski ağ geçitleri).
         p.ike_version = 1;
+        p.any_peer_id = true;
+        p.dh_group2 = p.dh_group;
         normalize(p);
-        assert!(!p.psk_only);
-        assert!(validate(p).is_err());
+        assert!(p.psk_only && p.any_peer_id && !p.has_user_auth());
+        assert_eq!(p.dh_group2, 0);
+        assert!(validate(p).is_ok());
+        for (c, t, g) in [
+            ("des", "fqdn", 0),
+            ("wide", "asn1dn", 0),
+            ("wide", "fqdn", 1),
+        ] {
+            let mut q = p.clone();
+            (q.ciphers, q.local_id_type, q.dh_group2) = (c.into(), t.into(), g);
+            assert!(validate(&q).is_err(), "{c} {t} {g}");
+        }
+        // FortiClient önerilerinden şifre listesi.
+        let list = |x: &str| ciphers_for(&[x.to_string()]);
+        assert_eq!(list("AES128|SHA1,AES256|SHA256"), "standard");
+        assert_eq!(list("AES256|SHA512"), "wide");
+        assert_eq!(list("AES256|SHA512,3DES|MD5"), "wide");
+        assert_eq!(list("3DES|MD5,AES128|SHA1"), "standard");
+        assert_eq!(list("3DES|SHA1,AES128|MD5"), "legacy");
+        assert_eq!(
+            ciphers_for(&["AES128|SHA1".into(), "3DES|MD5".into()]),
+            "legacy"
+        );
+        p.psk_only = false;
         p.username = "CN=x".into();
         p.username = "*".into();
         assert!(validate(p).is_err());

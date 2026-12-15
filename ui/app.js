@@ -231,7 +231,7 @@ function applyKind() {
   f.host.required = kind !== "wireguard" && kind !== "openvpn";
   f.port.required = kind === "fortinet";
   // IKEv2 yalnız PSK: kullanıcı adı ve parola yok.
-  const pskOnly = kind === "ipsec" && f.ike_version.value === "2psk";
+  const pskOnly = kind === "ipsec" && f.ike_version.value.endsWith("psk");
   // OpenVPN: yapılandırmada auth-user-pass yoksa kullanıcı adı ve parola yok.
   const noUser = pskOnly || (kind === "openvpn" && !ovpnAuth());
   f.username.required = kind !== "wireguard" && !noUser;
@@ -244,7 +244,7 @@ function applyKind() {
   f.host.placeholder = gwCert ? "vpn.example.com (sertifikadaki ad, IP değil)" : "vpn.example.com ya da IP";
   // Agresif/ana mod yalnızca IKEv1'de anlamlı.
   for (const n of f.querySelectorAll("[data-ike]")) {
-    if (kind === "ipsec") n.hidden = n.dataset.ike !== f.ike_version.value;
+    if (kind === "ipsec") n.hidden = !n.dataset.ike.split(" ").includes(f.ike_version.value);
   }
   // Kullanıcı adı soruluyorsa parola da sorulur: "sakla" kapalı ve kilitli.
   const userAuth = kind !== "wireguard" && !noUser;
@@ -280,7 +280,7 @@ function fillForm(v) {
         trusted_certs: [], oc_protocol: "anyconnect", authgroup: "",
         ike_version: 1, dh_group: 5, pfs: true, aggressive: true, local_id: "",
         auto_reconnect: true, connect_on_launch: false, remember_password: true, ask_username: false };
-  const ikeValue = p.ike_version === 2 && p.psk_only ? "2psk" : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
+  const ikeValue = p.psk_only ? `${p.ike_version || 1}psk` : p.ike_version === 2 && p.gw_cert ? "2cert" : String(p.ike_version || 1);
   const win = onWindows();
   syncOptions(f.kind, win ? WIN_KINDS : null, v ? p.kind || "fortinet" : null);
   syncOptions(f.ike_version, win ? WIN_IKE : null, v ? ikeValue : null);
@@ -306,6 +306,10 @@ function fillForm(v) {
   f.pfs.checked = p.pfs !== false;
   f.aggressive.checked = p.aggressive !== false;
   f.local_id.value = p.local_id || "";
+  f.any_peer_id.checked = !!p.any_peer_id;
+  f.local_id_type.value = p.local_id_type || "fqdn";
+  f.ciphers.value = p.ciphers || "standard";
+  f.dh_group2.value = String(p.dh_group2 || 0);
   f.split_nets.value = (p.split_nets || []).join("\n");
   f.dns_domains.value = (p.dns_domains || []).join("\n");
   f.dns_servers.value = (p.dns_servers || []).join("\n");
@@ -608,13 +612,17 @@ async function doSave() {
     ask_otp: f.ask_otp.checked,
     oc_protocol: f.oc_protocol.value,
     authgroup: f.authgroup.value.trim(),
-    ike_version: f.ike_version.value === "1" ? 1 : 2,
-    psk_only: kind === "ipsec" && f.ike_version.value === "2psk",
+    ike_version: f.ike_version.value.startsWith("1") ? 1 : 2,
+    psk_only: kind === "ipsec" && f.ike_version.value.endsWith("psk"),
     gw_cert: kind === "ipsec" && f.ike_version.value === "2cert",
     dh_group: Number(f.dh_group.value),
     pfs: f.pfs.checked,
     aggressive: f.aggressive.checked,
     local_id: f.local_id.value.trim(),
+    any_peer_id: kind === "ipsec" && f.ike_version.value !== "2cert" && f.any_peer_id.checked,
+    local_id_type: f.local_id_type.value,
+    ciphers: f.ciphers.value,
+    dh_group2: Number(f.dh_group2.value),
     split_nets: kind === "ipsec" ? f.split_nets.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
     dns_domains: kind === "ipsec" ? f.dns_domains.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],
     dns_servers: kind === "ipsec" ? f.dns_servers.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean) : [],

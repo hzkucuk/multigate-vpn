@@ -329,7 +329,10 @@ fn leading_ipv4(s: &str) -> Option<String> {
 /// charon'un günlük satırından kullanıcıya anlaşılır bir hata çıkarır.
 fn ipsec_error(line: &str) -> Option<String> {
     let l = line.to_ascii_lowercase();
-    let msg = if l.contains("hash does not match") || l.contains("integrity check failed") {
+    let msg = if l.contains("hash does not match")
+        || l.contains("integrity check failed")
+        || l.contains("invalid hash_v1 payload length")
+    {
         "Ön paylaşımlı anahtar (PSK) yanlış görünüyor."
     } else if l.contains("authentication_failed")
         || (l.contains("xauth") && l.contains("failed"))
@@ -337,8 +340,8 @@ fn ipsec_error(line: &str) -> Option<String> {
     {
         "Kullanıcı adı ya da parola kabul edilmedi."
     } else if l.contains("no_proposal_chosen") || l.contains("no acceptable proposal") {
-        "Şifreleme önerileri eşleşmedi: IKE sürümünü, DH grubunu ve PFS ayarını FortiGate'tekiyle karşılaştır."
-    } else if l.contains("does not match to") || l.contains("no matching peer config") {
+        "Şifreleme önerileri eşleşmedi: IKE sürümünü, DH gruplarını, PFS'yi ve şifre listesini ağ geçidindekiyle karşılaştır."
+    } else if l.contains("no matching peer config") {
         "Ağ geçidinin bildirdiği kimlik, adresiyle eşleşmiyor (ağ geçidi NAT arkasında ya da kendi kimliği ayarlı olabilir). Bu kurulum henüz desteklenmiyor."
     } else if l.contains("invalid_id_information") {
         "Ağ geçidi kimliği kabul etmedi: Yerel kimlik (Local ID) ayarını kontrol et."
@@ -1183,7 +1186,7 @@ impl Manager {
                     format!("{secret}\n{}\n", otp.unwrap_or(""))
                 }
                 Kind::Ipsec => {
-                    let psk_only = p.psk_only && p.ike_version == 2;
+                    let psk_only = p.psk_only;
                     let gw_cert = p.gw_cert && p.ike_version == 2;
                     let Some((psk, password)) =
                         crate::profiles::split_ipsec(secret).filter(|(psk, pw)| {
@@ -1220,6 +1223,18 @@ impl Manager {
                     ]);
                     if !p.local_id.is_empty() {
                         args.extend(["--localid".into(), p.local_id.clone()]);
+                    }
+                    if !p.local_id.is_empty() && p.local_id_type != "fqdn" {
+                        args.extend(["--localid-type".into(), p.local_id_type.clone()]);
+                    }
+                    if p.ciphers != "standard" {
+                        args.extend(["--ciphers".into(), p.ciphers.clone()]);
+                    }
+                    if p.dh_group2 != 0 {
+                        args.extend(["--dh2".into(), p.dh_group2.to_string()]);
+                    }
+                    if p.any_peer_id {
+                        args.extend(["--peer-id".into(), "any".into()]);
                     }
                     for n in &p.split_nets {
                         args.extend(["--net".into(), n.clone()]);
@@ -1920,6 +1935,14 @@ mod tests {
             .contains("DH"));
         assert!(ipsec_error("giving up after 3 retransmits").is_some());
         assert_eq!(ipsec_error("establishing CHILD_SA acme"), None);
+        // Kimlik uyuşmazlığını yardımcı açıklar (MULTIGATE-ERROR); buradan
+        // üretilen bir hata onu gizlerdi.
+        for l in [
+            "IDir '192.168.3.2' does not match to '203.0.113.7'",
+            "no shared key found for '192.0.2.10' - '192.168.3.2'",
+        ] {
+            assert_eq!(ipsec_error(l), None);
+        }
     }
 
     /// openvpn 2.7.10 satırları. Biçimler ikilideki biçim dizgelerinden

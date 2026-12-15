@@ -111,6 +111,7 @@
             <label class="grow">IKE sürümü
               <select name="ike_version">
                 <option value="1">IKEv1 (XAuth)</option>
+                <option value="1psk">IKEv1 (yalnız PSK)</option>
                 <option value="2">IKEv2 (EAP)</option>
                 <option value="2psk">IKEv2 (yalnız PSK)</option>
                 <option value="2cert">IKEv2 (sertifika + EAP)</option>
@@ -123,16 +124,61 @@
                 <option value="14">14 (modp2048)</option>
                 <option value="15">15 (modp3072)</option>
                 <option value="16">16 (modp4096)</option>
+                <option value="17">17 (modp6144)</option>
+                <option value="18">18 (modp8192)</option>
                 <option value="19">19 (ecp256)</option>
                 <option value="20">20 (ecp384)</option>
                 <option value="21">21 (ecp521)</option>
+                <option value="28">28 (brainpool 256)</option>
+                <option value="29">29 (brainpool 384)</option>
+                <option value="30">30 (brainpool 512)</option>
+                <option value="31">31 (curve25519)</option>
               </select>
             </label>
           </div>
           <div class="row" data-kinds="ipsec" data-nowin>
             <label class="grow"><span>Yerel kimlik <span class="muted">(Local ID, çoğu zaman boş)</span></span><input name="local_id" class="mono"></label>
             <label class="check"><input name="pfs" type="checkbox"> PFS</label>
-            <label class="check" data-ike="1"><input name="aggressive" type="checkbox"> Agresif mod</label>
+            <label class="check" data-ike="1 1psk"><input name="aggressive" type="checkbox"> Agresif mod</label>
+          </div>
+          <div class="row" data-kinds="ipsec" data-nowin>
+            <label class="grow">Şifre listesi
+              <select name="ciphers">
+                <option value="standard">Standart (AES, SHA-1/SHA-256)</option>
+                <option value="wide">Geniş (+ AES-192, SHA-384/512)</option>
+                <option value="legacy">Eski cihaz (+ 3DES, MD5; zayıf)</option>
+              </select>
+            </label>
+            <label class="grow">Faz 2 DH grubu
+              <select name="dh_group2">
+                <option value="0">Faz 1 ile aynı</option>
+                <option value="2">2 (modp1024, zayıf)</option>
+                <option value="5">5 (modp1536)</option>
+                <option value="14">14 (modp2048)</option>
+                <option value="15">15 (modp3072)</option>
+                <option value="16">16 (modp4096)</option>
+                <option value="17">17 (modp6144)</option>
+                <option value="18">18 (modp8192)</option>
+                <option value="19">19 (ecp256)</option>
+                <option value="20">20 (ecp384)</option>
+                <option value="21">21 (ecp521)</option>
+                <option value="28">28 (brainpool 256)</option>
+                <option value="29">29 (brainpool 384)</option>
+                <option value="30">30 (brainpool 512)</option>
+                <option value="31">31 (curve25519)</option>
+              </select>
+            </label>
+            <label class="grow">Yerel kimlik türü
+              <select name="local_id_type">
+                <option value="fqdn">Alan adı (FQDN)</option>
+                <option value="keyid">Grup adı (Key ID)</option>
+                <option value="email">E-posta</option>
+              </select>
+            </label>
+          </div>
+          <div data-kinds="ipsec" data-ike="1 1psk 2 2psk" data-nowin>
+            <label class="check"><input name="any_peer_id" type="checkbox"> Ağ geçidinin kimliği farklı olabilir</label>
+            <span class="hint">Ağ geçidi bir modemin arkasındaysa kendini iç adresiyle tanıtabilir. Bu açıkken o kimlik kabul edilir; ortak anahtar yine denetlenir. Ortak anahtarı bilen biri ağ geçidi gibi davranabilir: yalnız güvendiğin ağ geçidinde aç.</span>
           </div>
           <label data-kinds="ipsec" data-nowin><span>Tünelden geçecek ağlar <span class="muted">(boşsa ağ geçidi belirler)</span></span>
             <textarea name="split_nets" rows="2" class="mono" spellcheck="false" placeholder="203.0.113.0/24"></textarea>
