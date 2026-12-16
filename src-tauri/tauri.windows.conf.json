@@ -9,7 +9,9 @@
         "height": 640,
         "minWidth": 760,
         "minHeight": 520,
-        "visible": false
+        "visible": false,
+        "devtools": false,
+        "browserAcceleratorKeys": false
       }
     ]
   },
