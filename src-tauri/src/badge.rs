@@ -1,158 +1,353 @@
-//! Menü çubuğu simgesi: bağlıyken mavi kalkan ve sağ alt köşede bağlantı
-//! sayısını gösteren renkli bir rozet. Rozet çalışma anında çizilir.
-//! Windows'ta simge zaten renkli (mavi zemin, beyaz kalkan); rozet boyamadan
-//! üstüne çizilir. Bağlanırken rozet yerine dönen bir yay çizilir.
+//! Menü çubuğu simgesi. Bağlıyken üç oktan yukarı doğru sürekli yeşil bir ışık
+//! akar ve bağlantı sayısı renkli bir rozette gösterilir. Bütün kareler çalışma
+//! anında çizilir.
+//!
+//! macOS'ta tek renkli simge maviye boyanır; rozet okların üstüne binmeden
+//! sağına konur (menü çubuğu kareden geniş simge kabul eder). Windows yalnız
+//! kare simge kabul eder: renkli simgenin sağ alt köşesine çizilir.
+//! Bağlanırken rozetin yerinde dönen bir yay vardır.
 
 use tauri::image::Image;
 
-const SHIELD: [u8; 3] = [0x0A, 0x84, 0xFF];
-const GREEN: [u8; 3] = [0x30, 0xD1, 0x58];
-const ORANGE: [u8; 3] = [0xFF, 0x9F, 0x0A];
+type Rgb = [u8; 3];
 
-/// 5x7 rakamlar; son eleman "+" (9'dan fazlası için).
-const GLYPHS: [[u8; 7]; 11] = [
-    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-];
-
-/// `shield_png`'deki şekli maviye boyar ve üstüne `count` rozetini çizer.
-/// `warn` doğruysa rozet turuncu olur.
-#[cfg_attr(windows, allow(dead_code))]
-pub fn render(shield_png: &[u8], count: usize, warn: bool) -> Option<Image<'static>> {
-    draw(shield_png, count, warn, true)
-}
-
-/// Renkli simgenin üstüne rozeti çizer; simgenin renklerine dokunmaz.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn render_over(icon_png: &[u8], count: usize, warn: bool) -> Option<Image<'static>> {
-    draw(icon_png, count, warn, false)
-}
+const BLUE: Rgb = [0x0A, 0x84, 0xFF];
+const GREEN: Rgb = [0x30, 0xD1, 0x58];
+const ORANGE: Rgb = [0xFF, 0x9F, 0x0A];
+/// Rozetteki rakam: parlak zeminde beyazdan çok daha okunur.
+const INK: Rgb = [0x04, 0x20, 0x0D];
+const LIGHT: Rgb = [0x5A, 0xFF, 0x8C];
+/// Windows'ta beyaz oklar ışık görünsün diye bu tona çekilir.
+const WIN_ARROWS: Rgb = [0x78, 0xB9, 0xFF];
 
 /// "Bağlanıyor" animasyonunun kare sayısı (bir tam tur).
 pub const SPIN_FRAMES: usize = 12;
+/// Işığın bir kez yükselmesinin kare sayısı (80 ms'lik karelerle 2 saniye).
+pub const FLOW_FRAMES: usize = 25;
 
-/// Bağlanırken: rozet yerinde mavi bir daire ve içinde dönen, kuyruğu solan
-/// beyaz bir yay (sayı rozetiyle aynı yapı: açık ve koyu zeminde görünür).
-/// `frame` arttıkça yay saat yönünde döner; `recolor` macOS'taki tek renkli
-/// simge içindir.
+/// Rozetin ölçüleri, 44 piksellik macOS simgesine göre.
+const PILL_X: f32 = 43.0;
+const PILL_W: f32 = 30.0;
+const PILL_W_WIDE: f32 = 42.0;
+const PILL_H: f32 = 34.0;
+
+/// Bağlı simge: `frame` arttıkça ışık yükselir. `warn` rozeti turuncu yapar;
+/// `recolor` macOS'taki tek renkli simge içindir.
+pub fn connected(
+    png: &[u8],
+    count: usize,
+    warn: bool,
+    frame: usize,
+    recolor: bool,
+) -> Option<Image<'static>> {
+    let base = Image::from_bytes(png).ok()?;
+    let color = if warn { ORANGE } else { GREEN };
+    let wide = count > 9;
+    let phase = (frame % FLOW_FRAMES) as f32 / FLOW_FRAMES as f32;
+    let k = base.height() as f32 / 44.0;
+    let pill = if wide { PILL_W_WIDE } else { PILL_W };
+    let mut c = Canvas::new(&base, recolor, pill, Some(phase));
+    let (cx, cy, size) = if recolor {
+        let (cx, cy) = ((PILL_X + pill / 2.0) * k, c.h as f32 / 2.0);
+        let half = (pill / 2.0 * k, PILL_H / 2.0 * k);
+        c.fill(color, |x, y| rounded_rect(x - cx, y - cy, half, 10.0 * k));
+        (cx, cy, k)
+    } else {
+        let (cx, cy, r) = c.corner_disc();
+        c.cut(|x, y| (x - cx).hypot(y - cy) - r - 1.5);
+        c.fill(color, |x, y| (x - cx).hypot(y - cy) - r);
+        (cx, cy, c.h as f32 / 49.0)
+    };
+    if wide {
+        let s = size * 0.78;
+        c.glyph(9, cx - 8.0 * s, cy, s);
+        c.glyph(10, cx + 9.0 * s, cy, s);
+    } else {
+        c.glyph(count, cx, cy, size);
+    }
+    Some(c.into_image())
+}
+
+/// Bağlanırken: rozetin yerinde mavi bir daire ve içinde saat yönünde dönen,
+/// kuyruğu solan beyaz bir yay.
 pub fn spinner(png: &[u8], frame: usize, recolor: bool) -> Option<Image<'static>> {
     let base = Image::from_bytes(png).ok()?;
-    let (w, h) = (base.width() as usize, base.height() as usize);
-    let mut px = base.rgba().to_vec();
-    if recolor {
-        for p in px.as_chunks_mut::<4>().0 {
-            p[..3].copy_from_slice(&SHIELD);
-        }
-    }
-    let r = w as f32 * if recolor { 0.25 } else { 0.33 };
-    let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
+    let mut c = Canvas::new(&base, recolor, PILL_W, None);
+    let (cx, cy, r) = if recolor {
+        let k = c.h as f32 / 44.0;
+        (
+            (PILL_X + PILL_W / 2.0) * k,
+            c.h as f32 / 2.0,
+            PILL_W / 2.0 * k,
+        )
+    } else {
+        let d = c.corner_disc();
+        c.cut(|x, y| (x - d.0).hypot(y - d.1) - d.2 - 1.5);
+        d
+    };
+    c.fill(BLUE, |x, y| (x - cx).hypot(y - cy) - r);
+
     let outer = r * 0.78;
     let thick = (r * 0.32).max(1.5);
     let tau = std::f32::consts::TAU;
     let head = (frame % SPIN_FRAMES) as f32 * tau / SPIN_FRAMES as f32;
     let span = tau * 0.75;
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let d = (dx * dx + dy * dy).sqrt();
-            let i = (y * w + x) * 4;
-            // Dairenin çevresinde ince bir boşluk: simgeden ayrılsın.
-            let gap = (r + 2.5 - d).clamp(0.0, 1.0);
-            px[i + 3] = (px[i + 3] as f32 * (1.0 - gap)) as u8;
-            let cover = (r + 0.5 - d).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
-            }
-            let mut c = [SHIELD[0] as f32, SHIELD[1] as f32, SHIELD[2] as f32];
-            // Halka, kenarları yumuşak; kuyruk başa göre solar.
-            let ring =
-                (outer + 0.5 - d).clamp(0.0, 1.0) * (d - (outer - thick) + 0.5).clamp(0.0, 1.0);
-            let behind = (head - dy.atan2(dx)).rem_euclid(tau);
-            if ring > 0.0 && behind <= span {
-                let a = ring * (1.0 - behind / span).max(0.2);
-                for v in &mut c {
-                    *v += (255.0 - *v) * a;
-                }
-            }
-            px[i..i + 3].copy_from_slice(&c.map(|v| v as u8));
-            px[i + 3] = px[i + 3].max((cover * 255.0) as u8);
+    c.blend([255; 3], |x, y| {
+        let (dx, dy) = (x - cx, y - cy);
+        let d = dx.hypot(dy);
+        let ring = cover(d - outer) * cover(outer - thick - d);
+        let behind = (head - dy.atan2(dx)).rem_euclid(tau);
+        if behind <= span {
+            ring * (1.0 - behind / span).max(0.2)
+        } else {
+            0.0
         }
-    }
-    Some(Image::new_owned(px, w as u32, h as u32))
+    });
+    Some(c.into_image())
 }
 
-fn draw(png: &[u8], count: usize, warn: bool, recolor: bool) -> Option<Image<'static>> {
-    let base = Image::from_bytes(png).ok()?;
-    let (w, h) = (base.width() as usize, base.height() as usize);
-    let mut px = base.rgba().to_vec();
-    if recolor {
-        for p in px.as_chunks_mut::<4>().0 {
-            p[..3].copy_from_slice(&SHIELD);
-        }
-    }
+/// İşaretli uzaklıktan (içerisi eksi) kenarı yumuşatılmış örtme oranı.
+fn cover(distance: f32) -> f32 {
+    (0.5 - distance).clamp(0.0, 1.0)
+}
 
-    // Windows simgeyi 16 piksele küçültür: rozet ve rakam orada da okunsun
-    // diye renkli (Windows) simgede daha büyük çizilir.
-    let r = w as f32 * if recolor { 0.25 } else { 0.33 };
-    let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
-    let color = if warn { ORANGE } else { GREEN };
-    for y in 0..h {
-        for x in 0..w {
-            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-            let i = (y * w + x) * 4;
-            // Rozetin çevresinde ince bir boşluk: kalkandan ayrılsın.
-            let gap = (r + 2.5 - d).clamp(0.0, 1.0);
-            px[i + 3] = (px[i + 3] as f32 * (1.0 - gap)) as u8;
-            let cover = (r + 0.5 - d).clamp(0.0, 1.0);
-            if cover > 0.0 {
-                px[i..i + 3].copy_from_slice(&color);
-                px[i + 3] = px[i + 3].max((cover * 255.0) as u8);
-            }
-        }
-    }
+fn rounded_rect(x: f32, y: f32, half: (f32, f32), r: f32) -> f32 {
+    let (qx, qy) = (x.abs() - half.0 + r, y.abs() - half.1 + r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
 
-    let glyph = &GLYPHS[count.min(10)];
-    let scale = if recolor {
-        (w / 22).max(1)
-    } else {
-        (w / 16).max(1)
-    };
-    let (gw, gh) = (5 * scale, 7 * scale);
-    let ox = (cx - gw as f32 / 2.0).round() as usize;
-    let oy = (cy - gh as f32 / 2.0).round() as usize;
-    for (row, bits) in glyph.iter().enumerate() {
-        for col in 0..5 {
-            if bits & (0x10 >> col) == 0 {
-                continue;
-            }
-            for dy in 0..scale {
-                for dx in 0..scale {
-                    let (x, y) = (ox + col * scale + dx, oy + row * scale + dy);
-                    if x < w && y < h {
-                        let i = (y * w + x) * 4;
-                        px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Işığın `y` satırındaki gücü (0–1): önü keskin, kuyruğu uzun. Dalga dönemlidir;
+/// biri uçlardan çıkarken yenisi alttan girer, döngü sıçramaz.
+fn glow(y: f32, phase: f32) -> f32 {
+    const PERIOD: f32 = 1.35;
+    let head = 1.08 - PERIOD * phase;
+    [-PERIOD, 0.0, PERIOD]
+        .into_iter()
+        .map(|shift| {
+            let e = y - head + shift;
+            let width = if e < 0.0 { 0.05 } else { 0.2 };
+            (-(e / width).powi(2)).exp()
+        })
+        .fold(0.0, f32::max)
+}
+
+/// Okların örtme haritasını halka ışığı için yayar (dört geçişli kutu süzgeci).
+fn blur(mask: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut cur = mask.to_vec();
+    for pass in 0..4 {
+        let src = cur.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let at = |d: isize| {
+                    let (nx, ny) = if pass % 2 == 0 {
+                        (x as isize + d, y as isize)
+                    } else {
+                        (x as isize, y as isize + d)
+                    };
+                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                        0.0
+                    } else {
+                        src[ny as usize * w + nx as usize]
                     }
+                };
+                cur[y * w + x] = (at(-1) + at(0) + at(1)) / 3.0;
+            }
+        }
+    }
+    cur
+}
+
+struct Canvas {
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+impl Canvas {
+    /// Simgeyi (varsa ışığıyla) tuvale koyar. macOS'ta tuval sağda `pill`
+    /// genişliğinde bir rozete yer açacak kadar geniştir.
+    fn new(base: &Image, recolor: bool, pill: f32, phase: Option<f32>) -> Self {
+        let (bw, h) = (base.width() as usize, base.height() as usize);
+        let w = if recolor {
+            ((PILL_X + pill) * h as f32 / 44.0).ceil() as usize
+        } else {
+            bw
+        };
+        let src = base.rgba().as_chunks::<4>().0;
+        // Okların maskesi: macOS'ta saydamlık, Windows'ta zeminden açık olan yer.
+        let mask: Vec<f32> = src
+            .iter()
+            .map(|p| {
+                let a = p[3] as f32 / 255.0;
+                if recolor {
+                    a
+                } else {
+                    a * ((p[0] as f32 - 90.0) / 150.0).clamp(0.0, 1.0)
+                }
+            })
+            .collect();
+        let halo = blur(&mask, bw, h);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let g = phase.map_or(0.0, |p| glow(y as f32 / h as f32, p));
+            for x in 0..bw.min(w) {
+                let (s, t, b) = (src[y * bw + x], mask[y * bw + x], halo[y * bw + x]);
+                let i = (y * w + x) * 4;
+                if recolor {
+                    let around = b * g * 0.85 * (1.0 - t);
+                    let alpha = t + around;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        let (blue, light) = (BLUE[c] as f32, LIGHT[c] as f32);
+                        let arrow = mix(blue, light, g * 0.95);
+                        let air = mix(blue, light, 0.6);
+                        px[i + c] = ((arrow * t + air * around) / alpha).round() as u8;
+                    }
+                    px[i + 3] = (alpha * 255.0).round() as u8;
+                } else {
+                    for c in 0..3 {
+                        let mut v = s[c] as f32;
+                        if phase.is_some() {
+                            let light = LIGHT[c] as f32;
+                            v = mix(v, mix(WIN_ARROWS[c] as f32, light, g), t);
+                            v = mix(v, light, b * g * 0.35 * (1.0 - t));
+                        }
+                        px[i + c] = v.round() as u8;
+                    }
+                    px[i + 3] = s[3];
                 }
             }
         }
+        Self { px, w, h }
     }
-    Some(Image::new_owned(px, w as u32, h as u32))
+
+    /// Windows'ta rozetin yeri: sağ alt köşe (merkez x, y, yarıçap).
+    fn corner_disc(&self) -> (f32, f32, f32) {
+        let r = self.w as f32 * 0.33;
+        (self.w as f32 - r - 0.5, self.h as f32 - r - 0.5, r)
+    }
+
+    fn each(&mut self, mut f: impl FnMut(f32, f32, &mut [u8; 4])) {
+        for (i, p) in self.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            f((i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5, p);
+        }
+    }
+
+    /// Şeklin içini saydam yapar (rozetin çevresindeki boşluk).
+    fn cut(&mut self, shape: impl Fn(f32, f32) -> f32) {
+        self.each(|x, y, p| p[3] = (p[3] as f32 * (1.0 - cover(shape(x, y)))) as u8);
+    }
+
+    fn fill(&mut self, color: Rgb, shape: impl Fn(f32, f32) -> f32) {
+        self.blend(color, |x, y| cover(shape(x, y)));
+    }
+
+    /// Rengi verilen örtme oranıyla üste koyar.
+    fn blend(&mut self, color: Rgb, amount: impl Fn(f32, f32) -> f32) {
+        self.each(|x, y, p| {
+            let a = amount(x, y);
+            if a <= 0.0 {
+                return;
+            }
+            let under = p[3] as f32 / 255.0 * (1.0 - a);
+            let alpha = a + under;
+            for c in 0..3 {
+                p[c] = ((color[c] as f32 * a + p[c] as f32 * under) / alpha).round() as u8;
+            }
+            p[3] = (alpha * 255.0).round() as u8;
+        });
+    }
+
+    /// Rakamı (10: "+") merkezi verilen noktada, `scale` ölçeğiyle çizer.
+    fn glyph(&mut self, index: usize, cx: f32, cy: f32, scale: f32) {
+        let lines = strokes(index);
+        self.fill(INK, |x, y| {
+            let p = ((x - cx) / scale + 5.0, (y - cy) / scale + 8.5);
+            let d = lines
+                .iter()
+                .flat_map(|l| l.windows(2))
+                .map(|s| segment_distance(p, s[0], s[1]))
+                .fold(f32::MAX, f32::min);
+            (d - STROKE / 2.0) * scale
+        });
+    }
+
+    fn into_image(self) -> Image<'static> {
+        Image::new_owned(self.px, self.w as u32, self.h as u32)
+    }
+}
+
+type Point = (f32, f32);
+
+const STROKE: f32 = 4.6;
+
+fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).max(f32::EPSILON);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0);
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
+/// Elips yayı; açılar derece, y aşağı doğru (0 sağ, 90 alt, 270 üst).
+fn arc(c: Point, r: Point, from: f32, to: f32) -> Vec<Point> {
+    (0..=20)
+        .map(|i| {
+            let a = mix(from, to, i as f32 / 20.0).to_radians();
+            (c.0 + r.0 * a.cos(), c.1 + r.1 * a.sin())
+        })
+        .collect()
+}
+
+/// Rakamların çizgileri, 10x17'lik kutuda; 10 ve üstü "+".
+fn strokes(index: usize) -> Vec<Vec<Point>> {
+    match index {
+        0 => vec![arc((5.0, 8.5), (5.0, 8.5), 0.0, 360.0)],
+        1 => vec![vec![(1.5, 3.5), (6.0, 0.0), (6.0, 17.0)]],
+        2 => {
+            let mut l = arc((5.0, 5.0), (5.0, 5.0), 190.0, 400.0);
+            l.extend([(0.0, 17.0), (10.0, 17.0)]);
+            vec![l]
+        }
+        3 => vec![
+            arc((5.0, 4.3), (4.5, 4.3), 205.0, 450.0),
+            arc((5.0, 12.8), (5.0, 4.2), 270.0, 515.0),
+        ],
+        4 => vec![vec![(7.5, 17.0), (7.5, 0.0), (-0.5, 12.0), (10.5, 12.0)]],
+        5 => {
+            let mut l = vec![(9.0, 0.0), (1.2, 0.0)];
+            l.extend(arc((4.7, 11.6), (5.3, 5.4), 222.0, 505.0));
+            vec![l]
+        }
+        6 => vec![
+            arc((5.0, 11.8), (5.0, 5.2), 0.0, 360.0),
+            arc((9.0, 11.8), (9.0, 11.8), 180.0, 265.0),
+        ],
+        7 => vec![vec![(0.0, 0.0), (10.0, 0.0), (3.5, 17.0)]],
+        8 => vec![
+            arc((5.0, 4.2), (4.3, 4.2), 0.0, 360.0),
+            arc((5.0, 12.7), (5.0, 4.3), 0.0, 360.0),
+        ],
+        // 6'nın yarım tur dönmüşü.
+        9 => strokes(6)
+            .into_iter()
+            .map(|l| l.into_iter().map(|(x, y)| (10.0 - x, 17.0 - y)).collect())
+            .collect(),
+        _ => vec![vec![(0.5, 8.5), (9.5, 8.5)], vec![(5.0, 4.0), (5.0, 13.0)]],
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SHIELD_PNG: &[u8] = include_bytes!("../icons/tray-on.png");
+    const MAC_PNG: &[u8] = include_bytes!("../icons/tray-on.png");
+    const WIN_PNG: &[u8] = include_bytes!("../icons/tray-win-on.png");
 
     fn pixel(img: &Image, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * img.width() + x) * 4) as usize;
@@ -161,46 +356,78 @@ mod tests {
 
     #[test]
     fn badge_is_green_or_orange() {
-        let ok = render(SHIELD_PNG, 2, false).unwrap();
-        let warn = render(SHIELD_PNG, 2, true).unwrap();
-        let (w, h) = (ok.width(), ok.height());
-        // Rozetin sol üst kenarına yakın, rakamın dışında kalan bir nokta.
-        let (x, y) = (w - w / 4 - 1, h - w / 2 + 2);
-        assert_eq!(pixel(&ok, x, y), [GREEN[0], GREEN[1], GREEN[2], 255]);
-        assert_eq!(pixel(&warn, x, y), [ORANGE[0], ORANGE[1], ORANGE[2], 255]);
+        for (png, mac, x, y) in [(MAC_PNG, true, 46, 22), (WIN_PNG, false, 12, 21)] {
+            let ok = connected(png, 2, false, 0, mac).unwrap();
+            let warn = connected(png, 2, true, 0, mac).unwrap();
+            assert_eq!(pixel(&ok, x, y), [GREEN[0], GREEN[1], GREEN[2], 255]);
+            assert_eq!(pixel(&warn, x, y), [ORANGE[0], ORANGE[1], ORANGE[2], 255]);
+        }
     }
 
     #[test]
-    fn windows_icon_keeps_its_colors() {
-        const WIN_PNG: &[u8] = include_bytes!("../icons/tray-win-on.png");
-        let base = Image::from_bytes(WIN_PNG).unwrap();
-        let img = render_over(WIN_PNG, 1, false).unwrap();
-        // Sol üst köşe rozetten uzak: zemin rengi korunur.
-        let (x, y) = (base.width() / 3, base.height() / 3);
-        assert_eq!(pixel(&img, x, y), pixel(&base, x, y));
-        let (w, h) = (img.width(), img.height());
-        let (bx, by) = (w - w / 4 - 1, h - w / 2 + 2);
-        assert_eq!(pixel(&img, bx, by), [GREEN[0], GREEN[1], GREEN[2], 255]);
+    fn mac_badge_does_not_cover_the_arrows() {
+        let base = Image::from_bytes(MAC_PNG).unwrap();
+        let img = connected(MAC_PNG, 2, false, 0, true).unwrap();
+        assert!(img.width() > base.width());
+        assert_eq!(img.height(), base.height());
+        for y in 0..base.height() {
+            for x in 0..base.width() {
+                assert!(pixel(&img, x, y)[3] >= pixel(&base, x, y)[3], "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_icon_stays_square() {
+        let img = connected(WIN_PNG, 12, false, 3, false).unwrap();
+        assert_eq!((img.width(), img.height()), (32, 32));
+    }
+
+    #[test]
+    fn light_rises_and_loops() {
+        let brightest = |phase: f32| {
+            (0..100)
+                .max_by(|a, b| {
+                    let g = |y: i32| glow(y as f32 / 100.0, phase);
+                    g(*a).total_cmp(&g(*b))
+                })
+                .unwrap()
+        };
+        assert!(brightest(0.2) > brightest(0.4));
+        assert!(brightest(0.4) > brightest(0.6));
+        for y in 0..=20 {
+            let y = y as f32 / 20.0;
+            assert!((glow(y, 0.0) - glow(y, 1.0)).abs() < 0.01);
+        }
+        for (png, mac) in [(MAC_PNG, true), (WIN_PNG, false)] {
+            let frame = |f| connected(png, 1, false, f, mac).unwrap().rgba().to_vec();
+            assert_ne!(frame(0), frame(8));
+            assert_eq!(frame(0), frame(FLOW_FRAMES));
+        }
     }
 
     #[test]
     fn spinner_frames_rotate_and_loop() {
-        let a = spinner(SHIELD_PNG, 0, true).unwrap();
-        let b = spinner(SHIELD_PNG, 3, true).unwrap();
-        assert_ne!(a.rgba(), b.rgba());
-        let again = spinner(SHIELD_PNG, SPIN_FRAMES, true).unwrap();
-        assert_eq!(a.rgba(), again.rgba());
-        const WIN_PNG: &[u8] = include_bytes!("../icons/tray-win-on.png");
-        assert!(spinner(WIN_PNG, 1, false).is_some());
+        for (png, mac) in [(MAC_PNG, true), (WIN_PNG, false)] {
+            let frame = |f| spinner(png, f, mac).unwrap().rgba().to_vec();
+            assert_ne!(frame(0), frame(3));
+            assert_eq!(frame(0), frame(SPIN_FRAMES));
+        }
     }
 
     #[test]
     fn different_counts_draw_different_digits() {
-        let one = render(SHIELD_PNG, 1, false).unwrap();
-        let two = render(SHIELD_PNG, 2, false).unwrap();
-        let many = render(SHIELD_PNG, 42, false).unwrap();
-        assert_ne!(one.rgba(), two.rgba());
-        assert_ne!(two.rgba(), many.rgba());
-        assert_eq!(many.rgba(), render(SHIELD_PNG, 10, false).unwrap().rgba());
+        let draw = |n| {
+            connected(MAC_PNG, n, false, 0, true)
+                .unwrap()
+                .rgba()
+                .to_vec()
+        };
+        for a in 1..=10 {
+            for b in a + 1..=10 {
+                assert_ne!(draw(a), draw(b), "{a} {b}");
+            }
+        }
+        assert_eq!(draw(42), draw(10));
     }
 }

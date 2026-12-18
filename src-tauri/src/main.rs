@@ -924,30 +924,21 @@ fn rebuild_tray(handle: &AppHandle) {
         .collect();
     let connected = up.len();
     let warn = up.iter().any(|i| !i.warnings.is_empty());
-    if any_connecting(&app) {
-        set_spin_frame(&tray, SPIN_FRAME.load(Ordering::Relaxed));
-        start_spinner(handle);
-        let _ = tray.set_title(None::<&str>);
-        let _ = tray.set_tooltip(Some("MultiGate VPN: bağlanıyor…"));
-        return;
-    }
-    #[cfg(not(windows))]
-    let colored = (connected > 0).then(|| badge::render(TRAY_ON, connected, warn));
-    #[cfg(windows)]
-    let colored = (connected > 0).then(|| badge::render_over(TRAY_ON, connected, warn));
-    match colored.flatten() {
-        Some(img) => {
-            let _ = tray.set_icon(Some(img));
-        }
-        None => {
-            if let Ok(img) = Image::from_bytes(TRAY_IDLE) {
-                // Windows'ta şablon yok: renkli simge olduğu gibi kullanılır.
-                let _ = tray.set_icon_templated(Some(img));
-            }
-        }
+    let connecting = any_connecting(&app);
+    TRAY_COUNT.store(connected, Ordering::SeqCst);
+    TRAY_WARN.store(warn, Ordering::SeqCst);
+    TRAY_CONNECTING.store(connecting, Ordering::SeqCst);
+    if tray_animated() {
+        set_tray_frame(&tray);
+        start_animation(handle);
+    } else if let Ok(img) = Image::from_bytes(TRAY_IDLE) {
+        // Windows'ta şablon yok: renkli simge olduğu gibi kullanılır.
+        let _ = tray.set_icon_templated(Some(img));
     }
     let _ = tray.set_title(None::<&str>);
-    let tip = if connected == 0 {
+    let tip = if connecting {
+        "MultiGate VPN: bağlanıyor…".to_string()
+    } else if connected == 0 {
         "MultiGate VPN: bağlantı yok".to_string()
     } else {
         format!("MultiGate VPN: {connected} bağlantı")
@@ -956,9 +947,19 @@ fn rebuild_tray(handle: &AppHandle) {
 }
 
 /// Simge animasyonu çalışıyor mu; şu anki kare.
-static SPINNING: AtomicBool = AtomicBool::new(false);
-static SPIN_FRAME: AtomicUsize = AtomicUsize::new(0);
-const SPIN_STEP: std::time::Duration = std::time::Duration::from_millis(80);
+static ANIMATING: AtomicBool = AtomicBool::new(false);
+static TRAY_FRAME: AtomicUsize = AtomicUsize::new(0);
+const FRAME_STEP: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Simgenin gösterdiği durum; yalnız `rebuild_tray` yazar. Animasyon her karede
+/// profilleri yeniden sorgulamasın diye burada tutulur.
+static TRAY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TRAY_WARN: AtomicBool = AtomicBool::new(false);
+static TRAY_CONNECTING: AtomicBool = AtomicBool::new(false);
+
+fn tray_animated() -> bool {
+    TRAY_CONNECTING.load(Ordering::SeqCst) || TRAY_COUNT.load(Ordering::SeqCst) > 0
+}
 
 /// macOS: bir menü açık mı (ana döngü menü izleme kipinde mi).
 #[cfg(target_os = "macos")]
@@ -1003,37 +1004,56 @@ fn any_connecting(app: &App) -> bool {
     })
 }
 
-fn set_spin_frame(tray: &tauri::tray::TrayIcon, frame: usize) {
-    if let Some(img) = badge::spinner(TRAY_ON, frame, cfg!(not(windows))) {
+/// Simgenin o anki karesi: bağlanırken dönen yay, bağlıyken yükselen ışık.
+fn set_tray_frame(tray: &tauri::tray::TrayIcon) {
+    let frame = TRAY_FRAME.load(Ordering::Relaxed);
+    let mac = cfg!(not(windows));
+    let img = if TRAY_CONNECTING.load(Ordering::SeqCst) {
+        badge::spinner(TRAY_ON, frame, mac)
+    } else {
+        let count = TRAY_COUNT.load(Ordering::SeqCst);
+        let warn = TRAY_WARN.load(Ordering::SeqCst);
+        badge::connected(TRAY_ON, count, warn, frame, mac)
+    };
+    if let Some(img) = img {
         let _ = tray.set_icon(Some(img));
     }
 }
 
-/// Bağlanan bir profil oldukça menü çubuğu simgesini döndürür; bitince
-/// simgeyi `rebuild_tray` ile olağan hâline getirir. Tek iş parçacığı.
-/// Menü açıkken kare atlanır (bkz. `menu_tracking`).
-fn start_spinner(handle: &AppHandle) {
-    if SPINNING.swap(true, Ordering::AcqRel) {
+/// Bağlanan ya da bağlı bir profil oldukça simgeyi canlandırır. Tek iş
+/// parçacığı. Menü açıkken kare atlanır (bkz. `menu_tracking`).
+fn start_animation(handle: &AppHandle) {
+    if ANIMATING.swap(true, Ordering::SeqCst) {
         return;
     }
     let h = handle.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(SPIN_STEP);
-        let still = h.try_state::<App>().is_some_and(|app| any_connecting(&app));
-        if !still {
-            SPINNING.store(false, Ordering::Release);
-            let h2 = h.clone();
-            let _ = h.run_on_main_thread(move || rebuild_tray(&h2));
+        std::thread::sleep(FRAME_STEP);
+        if !tray_animated() {
+            ANIMATING.store(false, Ordering::SeqCst);
+            // Tam bu sırada yeni bir bağlantı geldiyse işi bırakma.
+            if tray_animated() && !ANIMATING.swap(true, Ordering::SeqCst) {
+                continue;
+            }
             return;
         }
-        let frame = SPIN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // Bağlanma bittiyse (ya da yeniden denemeyi bekliyorsa) durumu yenile.
+        if TRAY_CONNECTING.load(Ordering::SeqCst)
+            && !h.try_state::<App>().is_some_and(|app| any_connecting(&app))
+        {
+            let h2 = h.clone();
+            let _ = h.run_on_main_thread(move || rebuild_tray(&h2));
+            continue;
+        }
+        TRAY_FRAME.fetch_add(1, Ordering::Relaxed);
         let h2 = h.clone();
         let _ = h.run_on_main_thread(move || {
-            if menu_tracking() {
+            // Kare sıradayken bağlantı kapanmış olabilir: boş simgeyi ezme.
+            if menu_tracking() || !tray_animated() {
                 return;
             }
             if let Some(tray) = h2.tray_by_id(TRAY_ID) {
-                set_spin_frame(&tray, frame);
+                set_tray_frame(&tray);
             }
         });
     });
