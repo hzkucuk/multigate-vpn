@@ -15,6 +15,7 @@ mod ovpn;
 mod ovpn_win;
 mod profiles;
 mod ras;
+mod resume;
 mod routes;
 #[cfg(target_os = "macos")]
 mod service;
@@ -460,9 +461,11 @@ fn reconnect_secret(
     resolve(app, &p, session).map_err(ResolveError::Stop)
 }
 
-/// Açılışta bağlanması istenen profilleri bağlar. Parolası sorulan,
-/// doğrulama kodu isteyen ya da gizli bilgisi kayıtlı olmayanlar atlanır.
-fn connect_on_launch(handle: &AppHandle) {
+/// Açılışta bağlanması istenen profilleri ve güncellemeden önce açık olanları
+/// (`resumed`) bağlar. Parolası sorulan, doğrulama kodu isteyen ya da gizli
+/// bilgisi kayıtlı olmayanlar atlanır; bunlardan biri güncellemeden önce
+/// açıksa pencere o profilde açılır.
+fn connect_on_launch(handle: &AppHandle, resumed: &[String]) {
     let app = handle.state::<App>();
     let wanted: Vec<Profile> = app
         .store
@@ -470,18 +473,31 @@ fn connect_on_launch(handle: &AppHandle) {
         .unwrap()
         .profiles
         .iter()
-        .filter(|p| p.connect_on_launch)
+        .filter(|p| p.connect_on_launch || resumed.contains(&p.id))
         .cloned()
         .collect();
     if wanted.is_empty() {
         return;
     }
-    let helper_ok = helper_state() == "ok";
+    let mut helper = helper_state();
+    // Güncellemeden hemen sonra yardımcı servisi yeniden başlıyor olabilir.
+    for _ in 0..15 {
+        if resumed.is_empty() || helper != "service-broken" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        helper = helper_state();
+    }
+    let helper_ok = helper == "ok";
+    let mut ask: Option<String> = None;
     for p in wanted {
-        let skip = |why: &str| {
-            app.mgr
-                .note(&p.id, &format!("[açılışta bağlan] atlandı: {why}"))
+        let was_open = resumed.contains(&p.id);
+        let tag = if was_open {
+            "[güncelleme sonrası bağlan]"
+        } else {
+            "[açılışta bağlan]"
         };
+        let skip = |why: &str| app.mgr.note(&p.id, &format!("{tag} atlandı: {why}"));
         if matches!(
             app.mgr.info(&p.id).state,
             State::Connected | State::Connecting | State::Disconnecting
@@ -494,10 +510,16 @@ fn connect_on_launch(handle: &AppHandle) {
         }
         if p.ask_otp {
             skip("doğrulama kodu gerekiyor");
+            if was_open {
+                ask.get_or_insert(p.id);
+            }
             continue;
         }
         if p.needs_prompt() {
             skip("parola (ya da kullanıcı adı) her bağlantıda soruluyor");
+            if was_open {
+                ask.get_or_insert(p.id);
+            }
             continue;
         }
         if !app.store.lock().unwrap().has_secret(&p.id) {
@@ -506,14 +528,18 @@ fn connect_on_launch(handle: &AppHandle) {
         }
         match resolve(&app, &p, None) {
             Ok((prof, secret)) => {
-                app.mgr.note(&p.id, "[açılışta bağlan] bağlanılıyor");
+                app.mgr.note(&p.id, &format!("{tag} bağlanılıyor"));
                 if let Err(e) = app.mgr.connect(&prof, &secret, None, None, true) {
-                    app.mgr
-                        .note(&p.id, &format!("[açılışta bağlan] başarısız: {e}"));
+                    app.mgr.note(&p.id, &format!("{tag} başarısız: {e}"));
                 }
             }
             Err(e) => skip(&e),
         }
+    }
+    if let Some(id) = ask {
+        // Arayüz yeni açılıyor; profili seçen olayı dinlemeye başlasın.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        show_window(handle, Some(&id));
     }
 }
 
@@ -800,15 +826,24 @@ fn pending_update() -> Option<update::UpdateInfo> {
     update::pending()
 }
 
-/// Tünelleri düzgünce kapatır, güncellemeyi kurar ve yeniden başlar.
+/// Tünelleri düzgünce kapatır, güncellemeyi kurar ve yeniden başlar. Açık olan
+/// profillere yeniden başlayınca yine bağlanılır (bkz. resume.rs).
 /// Arayüz, açık tünel varsa önce kullanıcıya sorar.
 #[tauri::command]
 async fn install_update(handle: AppHandle, app: TState<'_, App>) -> Result<(), String> {
     let mgr = app.mgr.clone();
+    let dir = handle.path().app_config_dir().map_err(|e| e.to_string())?;
     update::install(
         &handle,
-        || app.mgr.disconnect_all_blocking(),
-        move || mgr.resume(),
+        || {
+            // Kesmeden önce: sonra hiçbiri açık görünmez.
+            resume::save(&dir, app.mgr.active_ids());
+            app.mgr.disconnect_all_blocking();
+        },
+        || {
+            resume::clear(&dir);
+            mgr.resume();
+        },
     )
     .await
 }
@@ -1300,9 +1335,10 @@ fn main() {
                 });
             }
             let h = app.handle().clone();
+            let resumed = resume::take(&dir);
             std::thread::spawn(move || {
                 mgr.reconcile(&known);
-                connect_on_launch(&h);
+                connect_on_launch(&h, &resumed);
             });
             Ok(())
         })
