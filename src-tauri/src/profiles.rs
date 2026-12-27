@@ -644,6 +644,47 @@ impl Store {
         Ok(p)
     }
 
+    /// Profilin kopyasını aslının hemen altına ekler. Kopya açılışta kendiliğinden
+    /// bağlanmaz: aynı ağ geçidine aynı kullanıcıyla ikinci oturum, aslını
+    /// düşürebilir. Gizli bilgiyi çağıran taşır.
+    pub fn duplicate(&mut self, id: &str) -> Result<Profile, String> {
+        let i = self
+            .profiles
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or("Profil bulunamadı")?;
+        let mut p = self.profiles[i].clone();
+        p.name = self.copy_name(&p.name);
+        p.id = self.unique_id(&p.name);
+        p.connect_on_launch = false;
+        prepare(&mut p)?;
+        let before = self.profiles.clone();
+        self.profiles.insert(i + 1, p.clone());
+        self.save_or(before)?;
+        Ok(p)
+    }
+
+    /// "Ofis" → "Ofis kopyası", sonra "Ofis kopyası 2"… Uzun ad, ek 64 bayta
+    /// sığacak kadar kısaltılır.
+    fn copy_name(&self, name: &str) -> String {
+        let mut n = 1;
+        loop {
+            let suffix = match n {
+                1 => " kopyası".to_string(),
+                n => format!(" kopyası {n}"),
+            };
+            let mut end = name.len().min(64 - suffix.len());
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            let c = format!("{}{suffix}", name[..end].trim_end());
+            if self.profiles.iter().all(|p| p.name != c) {
+                return c;
+            }
+            n += 1;
+        }
+    }
+
     /// Kaydeder; yazılamazsa listeyi eski hâline döndürür (ekranda görünen
     /// ile diskteki ayrışmasın).
     fn save_or(&mut self, before: Vec<Profile>) -> Result<(), String> {
@@ -1635,6 +1676,42 @@ mod tests {
         s.restore(&first.id, None).unwrap();
         assert!(Store::load(&d).profiles.is_empty());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn duplicate_is_independent_and_next_to_the_original() {
+        let dir = temp_dir("duplicate");
+        let mut store = Store::load(&dir);
+        let mut a = ssl("Ofis");
+        a.connect_on_launch = true;
+        let a = store.upsert(a).unwrap();
+        store.upsert(ssl("Depo")).unwrap();
+        let c1 = store.duplicate(&a.id).unwrap();
+        let c2 = store.duplicate(&a.id).unwrap();
+        assert_eq!(c1.name, "Ofis kopyası");
+        assert_eq!(c2.name, "Ofis kopyası 2");
+        assert!(c1.id != a.id && c2.id != a.id && c1.id != c2.id);
+        assert_eq!((&c1.host, &c1.username), (&a.host, &a.username));
+        // Kopya açılışta bağlanmaz; aslı değişmez.
+        assert!(!c1.connect_on_launch);
+        assert!(store.get(&a.id).unwrap().connect_on_launch);
+        let again = Store::load(&dir);
+        let names: Vec<_> = again.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Ofis", "Ofis kopyası 2", "Ofis kopyası", "Depo"]);
+        assert!(store.duplicate("yok").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_shortens_long_names() {
+        let dir = temp_dir("duplicate-long");
+        let mut store = Store::load(&dir);
+        let a = store.upsert(ssl(&"ş".repeat(32))).unwrap();
+        for _ in 0..11 {
+            let c = store.duplicate(&a.id).unwrap();
+            assert!(c.name.len() <= 64 && c.name.contains("ş kopyası"));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Diske yazılamayan profil listede de kalmaz (yeniden denenince ikinci

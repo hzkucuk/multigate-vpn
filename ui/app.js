@@ -891,7 +891,7 @@ $("list").addEventListener("keydown", (e) => {
 });
 // ---------- sağ tık menüsü ----------
 // Liste öğesinde sağ tık, Shift+F10 ya da menü tuşu: bağlan/kes, düzenle,
-// yeni profil, sil. Silme menü içinde ikinci tıklamayla onaylanır.
+// kopya oluştur, yeni profil, sil. Silme menü içinde ikinci tıklamayla onaylanır.
 function closeMenu(refocus) {
   const m = $("ctx");
   if (m.hidden) return;
@@ -923,6 +923,18 @@ function openMenu(id, x, y) {
     closeMenu(false);
     $("settings").open = true;
     $("form").name.focus();
+  });
+  add("Kopya oluştur", async () => {
+    closeMenu(false);
+    const copy = await call("duplicate_profile", { id: v.profile.id });
+    selected = copy.id;
+    formFor = undefined;
+    await refresh();
+    // Kopyada ilk iş ad ve ayarları değiştirmek.
+    $("settings").open = true;
+    $("form").name.focus();
+    $("form").name.select();
+    toast(`“${copy.name}” oluşturuldu.`);
   });
   add("Yeni profil", () => {
     closeMenu(false);

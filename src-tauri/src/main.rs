@@ -224,6 +224,38 @@ async fn save_profile(
     Ok(saved)
 }
 
+/// Profili kayıtlı parolası/yapılandırmasıyla kopyalar. Gizli bilgi arayüze
+/// uğramaz: anahtar deposundan okunup kopyanın kaydına yazılır.
+#[tauri::command]
+async fn duplicate_profile(
+    app: TState<'_, App>,
+    handle: AppHandle,
+    id: String,
+) -> Result<Profile, String> {
+    // Önce okunur: okunamıyorsa hiçbir şey değişmez.
+    let has = app.store.lock().unwrap().has_secret(&id);
+    let secret = if has {
+        profiles::get_secret(&id)?
+    } else {
+        None
+    };
+    let copy = app.store.lock().unwrap().duplicate(&id)?;
+    if let Some(sec) = secret {
+        let stored = profiles::set_secret(copy.kind, &copy.id, &sec);
+        let mut store = app.store.lock().unwrap();
+        if let Err(e) = stored {
+            return Err(match store.restore(&copy.id, None) {
+                Ok(()) => format!("Kopyalanmadı: {e}"),
+                Err(e2) => format!("Parola kopyalanamadı: {e}; kopya geri alınamadı: {e2}"),
+            });
+        }
+        store.mark_secret(&copy.id, true);
+    }
+    refresh_names(&app);
+    rebuild_tray(&handle);
+    Ok(copy)
+}
+
 #[tauri::command]
 async fn delete_profile(app: TState<'_, App>, handle: AppHandle, id: String) -> Result<(), String> {
     app.mgr.disconnect(&id);
@@ -1289,6 +1321,7 @@ fn main() {
             install_update,
             list_profiles,
             save_profile,
+            duplicate_profile,
             delete_profile,
             connect,
             disconnect,
