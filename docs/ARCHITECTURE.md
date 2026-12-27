@@ -35,6 +35,7 @@ multigate-vpn/
 ### The app (`multigate-vpn`)
 - Runs as a menu bar app with no Dock icon. Closing the window hides it, and only **Quit** exits. Quitting first disconnects every tunnel.
 - Profiles are kept in `~/Library/Application Support/com.hzkucuk.multigatevpn/profiles.json`. Passwords, IPsec pre-shared keys, WireGuard configs and OpenVPN configs are **not** stored there; they live in the macOS Keychain under the service `MultiGate VPN`.
+- **The profile file is never silently replaced (0.8.20).** It is written to a temporary file first and then renamed over the old one. If the app cannot read it at startup, it loads the entries it can, keeps the original next to it as `profiles.bozuk-<hash>.json` and says so in the window. If even that copy cannot be made, nothing is saved over the file.
 - For each connection the app starts `multigate-helper connect …` (see [How the helper is started](#how-the-helper-is-started)), writes the password to the helper's stdin, and reads the merged output line by line:
 
   | Log line | Meaning |

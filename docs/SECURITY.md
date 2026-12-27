@@ -295,7 +295,7 @@ New in 0.7.0, tested only against a test server in a virtual machine. The detail
 
 ## Automatic updates
 
-The app checks `https://github.com/hzkucuk/multigate-vpn/releases/latest/download/latest.json` over HTTPS, 20 seconds after it starts and every 6 hours after that. The request carries no profile data.
+The app checks `https://github.com/hzkucuk/multigate-vpn/releases/latest/download/latest.json` over HTTPS, 20 seconds after it starts and every 6 hours after that (15 minutes after a failed check). The request carries no profile data.
 
 - **Signature.** Every installer and archive is signed with a minisign key when the release is built. The public key is built into the app (`plugins.updater.pubkey` in `tauri.conf.json`). The updater downloads the file, checks its signature against that key and refuses it if they do not match. A compromised GitHub account or a forged `latest.json` cannot install code unless it also has the private key.
 - **Private key.** The key is kept offline on the maintainer's machine and, for the Windows builds, as an encrypted GitHub Actions secret. If it is lost, existing installs can no longer be updated automatically; if it leaks, an attacker who can also serve `latest.json` could push an update. In either case a new key is shipped in a manually downloaded release.

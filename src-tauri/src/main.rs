@@ -31,7 +31,7 @@ use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager as _, State as TState, WindowEvent};
-use vpn::{ConnInfo, Manager, State};
+use vpn::{ConnInfo, Manager, ResolveError, State};
 
 const TRAY_ID: &str = "multigate-vpn";
 // macOS: tek renkli şablon (menü çubuğu rengini sistem verir).
@@ -170,13 +170,10 @@ async fn save_profile(
     // Gizli bilgi kararı, kaydedilecek (normalize edilmiş) hâle göre ve
     // profil yazılmadan önce verilir: hata varsa hiçbir şey değişmez.
     profiles::prepare(&mut profile)?;
-    let was_prompting = app
-        .store
-        .lock()
-        .unwrap()
-        .get(&profile.id)
-        .is_some_and(|old| old.needs_prompt());
+    let before = app.store.lock().unwrap().get(&profile.id).cloned();
+    let was_prompting = before.as_ref().is_some_and(|old| old.needs_prompt());
     let id = profile.id.clone();
+    let mut unreadable = None;
     let action = profiles::plan_secret(
         &profile,
         password.as_deref(),
@@ -185,18 +182,34 @@ async fn save_profile(
         kind_changed,
         || {
             if id.is_empty() {
-                None
-            } else {
-                profiles::get_secret(&id)
+                return None;
             }
+            profiles::get_secret(&id).unwrap_or_else(|e| {
+                unreadable = Some(e);
+                None
+            })
         },
-    )?;
+    );
+    // Okunamayan kayıt "yok" sayılıp üstüne yazılmaz.
+    if let Some(e) = unreadable {
+        return Err(e);
+    }
+    let action = action?;
     let saved = app.store.lock().unwrap().upsert(profile)?;
     match action {
         profiles::SecretAction::Keep => {}
         profiles::SecretAction::Store(sec) => {
-            profiles::set_secret(saved.kind, &saved.id, &sec)?;
-            app.store.lock().unwrap().mark_secret(&saved.id, true);
+            let stored = profiles::set_secret(saved.kind, &saved.id, &sec);
+            let mut store = app.store.lock().unwrap();
+            if let Err(e) = stored {
+                // Profil gizli bilgisiz kalmasın; yeniden kaydedince ikinci
+                // bir kopya da oluşmasın.
+                return Err(match store.restore(&saved.id, before) {
+                    Ok(()) => format!("Kaydedilmedi: {e}"),
+                    Err(e2) => format!("Parola kaydedilemedi: {e}; profil geri alınamadı: {e2}"),
+                });
+            }
+            store.mark_secret(&saved.id, true);
         }
         profiles::SecretAction::Delete => {
             let had = app.store.lock().unwrap().has_secret(&saved.id);
@@ -237,7 +250,7 @@ fn resolve(
 ) -> Result<(Profile, String), String> {
     let mut p = p.clone();
     if !p.needs_prompt() {
-        let Some(secret) = profiles::get_secret(&p.id) else {
+        let Some(secret) = profiles::get_secret(&p.id)? else {
             app.store.lock().unwrap().mark_secret(&p.id, false);
             return Err("Bu profil için kayıtlı parola ya da yapılandırma yok".into());
         };
@@ -258,7 +271,7 @@ fn resolve(
     let secret = if p.kind == profiles::Kind::Ipsec && p.gw_cert {
         profiles::cert_secret(&s.password)?
     } else if p.kind == profiles::Kind::Ipsec {
-        let stored = profiles::get_secret(&p.id);
+        let stored = profiles::get_secret(&p.id)?;
         let Some((psk, _)) = stored.as_deref().and_then(profiles::split_ipsec) else {
             app.store.lock().unwrap().mark_secret(&p.id, false);
             return Err("Ön paylaşımlı anahtar kayıtlı değil; ayarlardan girip kaydet".into());
@@ -266,7 +279,7 @@ fn resolve(
         profiles::ipsec_secret(psk, &s.password, false)?
     } else if p.kind == profiles::Kind::Openvpn {
         // Yapılandırma Anahtar Zinciri'nden, parola kullanıcıdan.
-        let stored = profiles::get_secret(&p.id);
+        let stored = profiles::get_secret(&p.id)?;
         let Some((_, conf)) = stored.as_deref().and_then(profiles::split_ovpn) else {
             app.store.lock().unwrap().mark_secret(&p.id, false);
             return Err(
@@ -388,27 +401,31 @@ fn reconnect_secret(
     app: &App,
     id: &str,
     session: Option<&vpn::Session>,
-) -> Result<(Profile, String), String> {
-    let p = app
-        .store
-        .lock()
-        .unwrap()
-        .get(id)
-        .cloned()
-        .ok_or("profil silinmiş")?;
+) -> Result<(Profile, String), ResolveError> {
+    let stop = |why: &str| Err(ResolveError::Stop(why.into()));
+    let Some(p) = app.store.lock().unwrap().get(id).cloned() else {
+        return stop("profil silinmiş");
+    };
     if !p.auto_reconnect {
-        return Err("profilde yeniden bağlanma kapalı".into());
+        return stop("profilde yeniden bağlanma kapalı");
     }
     if p.ask_otp {
-        return Err("doğrulama kodu gerekiyor".into());
+        return stop("doğrulama kodu gerekiyor");
     }
-    if helper_state() != "ok" {
-        return Err("yardımcı kurulu değil ya da güncel değil".into());
+    match helper_state() {
+        "ok" => {}
+        // Kayıtlı ve izinli ama şu an yanıt vermiyor: geçici olabilir.
+        "service-broken" => {
+            return Err(ResolveError::Later("VPN yardımcısı yanıt vermiyor".into()))
+        }
+        _ => return stop("yardımcı kurulu değil ya da güncel değil"),
     }
     if p.needs_prompt() && session.is_none() {
-        return Err("parola bellekte yok, yeniden girilmeli".into());
+        return stop("parola bellekte yok, yeniden girilmeli");
     }
-    resolve(app, &p, session)
+    // Anahtar Zinciri okunamıyorsa da durulur: her denemede izin sorusu
+    // açılmasın.
+    resolve(app, &p, session).map_err(ResolveError::Stop)
 }
 
 /// Açılışta bağlanması istenen profilleri bağlar. Parolası sorulan,
@@ -737,6 +754,12 @@ async fn about() -> (String, Option<String>) {
     #[cfg(windows)]
     let helper = None;
     (app, helper)
+}
+
+/// Açılışta profil dosyasıyla ilgili bir sorun olduysa metni.
+#[tauri::command]
+async fn load_problem(app: TState<'_, App>) -> Result<Option<String>, String> {
+    Ok(app.store.lock().unwrap().load_problem.clone())
 }
 
 /// Arka plandaki denetimin bulduğu güncelleme (ağa çıkmaz).
@@ -1099,9 +1122,13 @@ fn on_menu(handle: &AppHandle, id: &str) {
                 app.mgr.disconnect(&id);
             }
         }
+        // Tünellerin inmesi saniyeler sürebilir: ana iş parçacığını bekletme.
         "quit" => {
-            app.mgr.disconnect_all_blocking();
-            handle.exit(0);
+            let h = handle.clone();
+            std::thread::spawn(move || {
+                h.state::<App>().mgr.disconnect_all_blocking();
+                h.exit(0);
+            });
         }
         other => {
             let Some(pid) = other.strip_prefix("toggle:") else {
@@ -1170,7 +1197,7 @@ fn main() {
 
             let dir = app.path().app_config_dir()?;
             let mut store = Store::load(&dir);
-            if !store.exists() {
+            if !store.exists() && store.load_problem.is_none() {
                 // İlk açılış: FortiClient'taki SSL profillerini içeri al.
                 let _ = store.import_forticlient();
                 let _ = store.save();
@@ -1256,6 +1283,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             check_update,
             pending_update,
+            load_problem,
             about,
             open_helper_settings,
             install_update,

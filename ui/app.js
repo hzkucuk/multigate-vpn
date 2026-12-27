@@ -1095,6 +1095,10 @@ listen("update-available", (e) => showUpdate(e.payload));
 refresh();
 checkSetup();
 invoke("pending_update").then(showUpdate, () => {});
+invoke("load_problem").then((text) => {
+  $("load-problem").textContent = text || "";
+  $("load-problem").hidden = !text;
+}, () => {});
 listen("update-none", (e) => toast(`MultiGate VPN güncel (sürüm ${e.payload}).`));
 listen("update-error", (e) => toast(String(e.payload)));
 listen("notice", (e) => toast(String(e.payload)));

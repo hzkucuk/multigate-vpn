@@ -251,7 +251,9 @@ pub fn plan_secret(
             {
                 return Ok(SecretAction::Keep);
             }
-            let old = if p.id.is_empty() || kind_changed {
+            // Her şey yeniden girildiyse eski kayda gerek yok (okunamıyor olabilir).
+            let complete = conf.is_some() && (!want_pw || new_pw.is_some());
+            let old = if p.id.is_empty() || kind_changed || complete {
                 None
             } else {
                 old()
@@ -332,7 +334,13 @@ pub fn plan_secret(
                 return Ok(SecretAction::Keep);
             }
             // Biri boş bırakıldıysa Anahtar Zinciri'ndeki değeri koru.
-            let old = if p.id.is_empty() { None } else { old() };
+            // İkisi de girildiyse eski kayda gerek yok (okunamıyor olabilir).
+            let complete = psk.is_some() && (psk_only || password.is_some());
+            let old = if p.id.is_empty() || complete {
+                None
+            } else {
+                old()
+            };
             let old = old.as_deref().and_then(split_ipsec);
             let psk = psk.or(old.map(|o| o.0));
             let pw = if psk_only {
@@ -469,15 +477,86 @@ pub struct Store {
     /// değişince macOS'ta izin sorusu açar ve beklemeye yol açar.
     /// `None`: dizin henüz yok (eski sürümden geçiş), arka planda doldurulur.
     secrets: Option<std::collections::HashSet<String>>,
+    /// Açılışta profil dosyası (bütünüyle) okunamadıysa kullanıcıya gösterilir.
+    pub load_problem: Option<String>,
+    /// Okunamayan dosyanın kopyası da alınamadı: üstüne yazılmaz.
+    blocked: bool,
+}
+
+/// Önce yanına yazar, sonra yerine koyar: yazım yarıda kesilirse eski dosya
+/// bütün kalır.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+/// Okunabilen profiller ve hepsi okunabildi mi. Bozuk ya da bilinmeyen türde
+/// bir kayıt ötekileri düşürmez.
+fn parse_profiles(data: &[u8]) -> (Vec<Profile>, bool) {
+    if let Ok(all) = serde_json::from_slice::<Vec<Profile>>(data) {
+        return (all, true);
+    }
+    let good = serde_json::from_slice::<Vec<serde_json::Value>>(data)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    (good, false)
+}
+
+/// Okunamayan dosyanın içeriğini yanında saklar. Ad içeriğin özetinden
+/// gelir: aynı dosya her açılışta yeniden kopyalanmaz.
+fn keep_broken(path: &Path, data: &[u8]) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(data)[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("profiles.bozuk-{hex}.json");
+    let copy = path.with_file_name(&name);
+    if fs::read(&copy).ok().as_deref() != Some(data) {
+        write_atomic(&copy, data)?;
+    }
+    Ok(name)
 }
 
 impl Store {
     pub fn load(dir: &Path) -> Store {
         let path = dir.join("profiles.json");
-        let profiles = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut load_problem = None;
+        let mut blocked = false;
+        let profiles = match fs::read(&path) {
+            Ok(data) => {
+                let (profiles, complete) = parse_profiles(&data);
+                if !complete {
+                    load_problem = Some(match keep_broken(&path, &data) {
+                        Ok(name) => format!(
+                            "Profil dosyasının bir bölümü okunamadı ({} profil okundu). Eski dosya silinmedi, {name} adıyla saklandı.",
+                            profiles.len()
+                        ),
+                        Err(e) => {
+                            blocked = true;
+                            format!("Profil dosyası okunamadı ve kopyası alınamadı ({e}). Üstüne yazılmaması için değişiklikler kaydedilmeyecek.")
+                        }
+                    });
+                }
+                profiles
+            }
+            // Dosya yok: ilk açılış.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                blocked = true;
+                load_problem = Some(format!(
+                    "Profil dosyası açılamadı ({e}). Üstüne yazılmaması için değişiklikler kaydedilmeyecek; sorunu giderip uygulamayı yeniden başlat."
+                ));
+                Vec::new()
+            }
+        };
         let secrets = fs::read_to_string(dir.join("secrets.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
@@ -485,6 +564,8 @@ impl Store {
             path,
             profiles,
             secrets,
+            load_problem,
+            blocked,
         }
     }
 
@@ -524,7 +605,7 @@ impl Store {
             let mut ids: Vec<&String> = set.iter().collect();
             ids.sort();
             if let Ok(json) = serde_json::to_string_pretty(&ids) {
-                let _ = fs::write(self.secrets_path(), json);
+                let _ = write_atomic(&self.secrets_path(), json.as_bytes());
             }
         }
     }
@@ -534,11 +615,14 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        if self.blocked {
+            return Err("Kaydedilmedi: açılışta profil dosyası okunamadı, üstüne yazılmadı. Sorunu giderip uygulamayı yeniden başlat".into());
+        }
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(&self.profiles).map_err(|e| e.to_string())?;
-        fs::write(&self.path, json).map_err(|e| e.to_string())
+        write_atomic(&self.path, json.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn get(&self, id: &str) -> Option<&Profile> {
@@ -551,19 +635,43 @@ impl Store {
         if p.id.is_empty() {
             p.id = self.unique_id(&p.name);
         }
+        let before = self.profiles.clone();
         match self.profiles.iter_mut().find(|x| x.id == p.id) {
             Some(slot) => *slot = p.clone(),
             None => self.profiles.push(p.clone()),
         }
-        self.save()?;
+        self.save_or(before)?;
         Ok(p)
     }
 
+    /// Kaydeder; yazılamazsa listeyi eski hâline döndürür (ekranda görünen
+    /// ile diskteki ayrışmasın).
+    fn save_or(&mut self, before: Vec<Profile>) -> Result<(), String> {
+        self.save().inspect_err(|_| self.profiles = before)
+    }
+
+    /// Yarım kalan bir kaydı geri alır: profil önceki hâline döner, önceden
+    /// yoksa listeden çıkar.
+    pub fn restore(&mut self, id: &str, old: Option<Profile>) -> Result<(), String> {
+        let before = self.profiles.clone();
+        match old {
+            Some(o) => {
+                if let Some(slot) = self.profiles.iter_mut().find(|x| x.id == id) {
+                    *slot = o;
+                }
+            }
+            None => self.profiles.retain(|p| p.id != id),
+        }
+        self.save_or(before)
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        let before = self.profiles.clone();
         self.profiles.retain(|p| p.id != id);
+        self.save_or(before)?;
         let _ = delete_secret(id);
         self.mark_secret(id, false);
-        self.save()
+        Ok(())
     }
 
     fn unique_id(&self, name: &str) -> String {
@@ -1248,7 +1356,9 @@ fn legacy_chunk_key(id: &str, i: usize) -> String {
 /// Gizli bilgi deposu: gerçekte işletim sisteminin anahtar deposu, testlerde
 /// bellek.
 trait SecretStore {
-    fn get(&self, key: &str) -> Option<String>;
+    /// `Ok(None)`: kayıt yok. `Err`: depo okunamadı (kilitli, izin
+    /// verilmedi); kaydın olup olmadığı bilinmiyor.
+    fn get(&self, key: &str) -> Result<Option<String>, String>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     #[cfg_attr(not(windows), allow(dead_code))]
     fn delete(&self, key: &str) -> Result<(), String>;
@@ -1258,8 +1368,13 @@ trait SecretStore {
 struct Keyring;
 
 impl SecretStore for Keyring {
-    fn get(&self, key: &str) -> Option<String> {
-        entry(key).ok()?.get_password().ok()
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        match entry(key)?.get_password() {
+            Ok(s) => Ok(Some(s)),
+            // Metin olmayan kayıt da kullanılamaz: yok sayılır, yeniden yazılabilir.
+            Err(keyring::Error::NoEntry | keyring::Error::BadEncoding(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         entry(key)?.set_password(value).map_err(|e| e.to_string())
@@ -1270,10 +1385,10 @@ impl SecretStore for Keyring {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn current_generation(s: &impl SecretStore, id: &str) -> Option<u32> {
-    s.get(id)
+fn current_generation(s: &impl SecretStore, id: &str) -> Result<Option<u32>, String> {
+    Ok(s.get(id)?
         .and_then(|m| parse_chunk_header(&m))
-        .map(|h| h.generation)
+        .map(|h| h.generation))
 }
 
 /// Bir neslin (`None`: eski biçimin) `from` ve sonrasındaki parçalarını
@@ -1294,7 +1409,7 @@ fn delete_chunks(s: &impl SecretStore, id: &str, generation: Option<u32>, from: 
 /// bırakmış olabileceği sonraki nesil ve eski biçim.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn delete_all_chunks(s: &impl SecretStore, id: &str) {
-    let current = current_generation(s, id);
+    let current = current_generation(s, id).unwrap_or(None);
     if let Some(g) = current {
         delete_chunks(s, id, Some(g), 1);
     }
@@ -1309,7 +1424,7 @@ fn store_chunked(s: &impl SecretStore, id: &str, secret: &str) -> Result<(), Str
     if parts.len() > MAX_CHUNKS {
         return Err("Gizli bilgi Kimlik Bilgisi Yöneticisi'ne sığmayacak kadar büyük".into());
     }
-    let old = current_generation(s, id);
+    let old = current_generation(s, id)?;
     let generation = next_generation(old);
     if parts.len() == 1 {
         s.set(id, secret)?;
@@ -1335,17 +1450,24 @@ fn store_chunked(s: &impl SecretStore, id: &str, secret: &str) -> Result<(), Str
 }
 
 /// Ana kayıt parça başlığıysa parçaları birleştirir ve özeti doğrular.
-fn load_chunked(s: &impl SecretStore, id: &str) -> Option<String> {
-    let main = s.get(id)?;
+fn load_chunked(s: &impl SecretStore, id: &str) -> Result<Option<String>, String> {
+    let Some(main) = s.get(id)? else {
+        return Ok(None);
+    };
     if !main.starts_with(CHUNK_MARK) {
-        return Some(main);
+        return Ok(Some(main));
     }
-    let h = parse_chunk_header(&main)?;
+    let Some(h) = parse_chunk_header(&main) else {
+        return Ok(None);
+    };
     let mut out = String::new();
     for i in 1..=h.count {
-        out.push_str(&s.get(&chunk_key(id, h.generation, i))?);
+        match s.get(&chunk_key(id, h.generation, i))? {
+            Some(part) => out.push_str(&part),
+            None => return Ok(None),
+        }
     }
-    (sha256_hex(&out) == h.sha256).then_some(out)
+    Ok((sha256_hex(&out) == h.sha256).then_some(out))
 }
 
 #[cfg(not(windows))]
@@ -1393,14 +1515,24 @@ pub fn split_ipsec(secret: &str) -> Option<(&str, &str)> {
     ok.then_some((psk, pw))
 }
 
-pub fn get_secret(id: &str) -> Option<String> {
-    load_chunked(&Keyring, id)
+/// `Ok(None)`: kayıt yok. `Err`: anahtar deposu okunamadı; kayıt duruyor
+/// olabilir, "yok" sayılmaz.
+pub fn get_secret(id: &str) -> Result<Option<String>, String> {
+    load_chunked(&Keyring, id).map_err(|e| {
+        let store = if cfg!(windows) {
+            "Kimlik Bilgisi Yöneticisi"
+        } else {
+            "Anahtar Zinciri"
+        };
+        format!("{store} okunamadı ({e}); izin verip yeniden dene")
+    })
 }
 
 /// Anahtar Zinciri'ne gerçekten bakar (izin sorusu açabilir). Yalnızca
-/// arka plan iş parçacığında, eski sürümden geçişte kullanılır.
+/// arka plan iş parçacığında, eski sürümden geçişte kullanılır. Depo
+/// okunamazsa kayıt var sayılır: bağlanırken yeniden bakılır.
 pub fn keychain_has_secret(id: &str) -> bool {
-    get_secret(id).is_some()
+    !matches!(get_secret(id), Ok(None))
 }
 
 pub fn delete_secret(id: &str) -> Result<(), String> {
@@ -1412,6 +1544,110 @@ pub fn delete_secret(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Testin kendi boş klasörü.
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mg-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ssl(name: &str) -> Profile {
+        serde_json::from_value(serde_json::json!({
+            "id": "", "name": name, "host": "vpn.example.com", "port": 443, "username": "ali"
+        }))
+        .unwrap()
+    }
+
+    /// Okunamayan profil dosyasının üstüne yazılmaz: içeriği yanında kalır.
+    #[test]
+    fn unreadable_profiles_are_kept() {
+        let d = temp_dir("bozuk");
+        let broken = r#"[{"id":"ofis","name":"Ofis","host":"vpn.exa"#;
+        fs::write(d.join("profiles.json"), broken).unwrap();
+        let mut s = Store::load(&d);
+        s.upsert(ssl("Yeni")).unwrap();
+        let kept = fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| fs::read_to_string(e.unwrap().path()).ok())
+            .any(|c| c == broken);
+        assert!(kept, "eski dosyanın içeriği kayboldu");
+        assert!(s.load_problem.is_some());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Tek bozuk (ya da yeni sürümden kalma, bilinmeyen türde) kayıt öteki
+    /// profilleri düşürmez.
+    #[test]
+    fn one_bad_entry_does_not_drop_the_rest() {
+        let d = temp_dir("tekbozuk");
+        let mut s = Store::load(&d);
+        assert!(s.load_problem.is_none(), "dosya yokken sorun yok");
+        s.upsert(ssl("Ofis")).unwrap();
+        let mut all: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(d.join("profiles.json")).unwrap()).unwrap();
+        let mut odd = all[0].clone();
+        odd["id"] = "yeni".into();
+        odd["kind"] = "gelecekten".into();
+        all.push(odd);
+        fs::write(d.join("profiles.json"), serde_json::to_vec(&all).unwrap()).unwrap();
+        for _ in 0..2 {
+            let s = Store::load(&d);
+            assert_eq!(s.profiles.len(), 1);
+            assert_eq!(s.profiles[0].name, "Ofis");
+            assert!(s.load_problem.is_some());
+        }
+        let copies = fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                let n = e.as_ref().unwrap().file_name();
+                n.to_string_lossy().starts_with("profiles.bozuk-")
+            })
+            .count();
+        assert_eq!(copies, 1);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Açılamayan dosyanın üstüne yazılmaz.
+    #[test]
+    fn unopenable_profiles_block_saving() {
+        let d = temp_dir("acilamaz");
+        // Dosya yerine klasör: okuma "yok"tan başka bir hata verir.
+        fs::create_dir(d.join("profiles.json")).unwrap();
+        let mut s = Store::load(&d);
+        assert!(s.load_problem.is_some());
+        assert!(s.upsert(ssl("Ofis")).is_err());
+        assert!(s.profiles.is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn restore_undoes_a_half_saved_profile() {
+        let d = temp_dir("geri");
+        let mut s = Store::load(&d);
+        let first = s.upsert(ssl("Ofis")).unwrap();
+        let mut changed = first.clone();
+        changed.host = "vpn2.example.com".into();
+        s.upsert(changed).unwrap();
+        s.restore(&first.id, Some(first.clone())).unwrap();
+        assert_eq!(s.get(&first.id).unwrap().host, "vpn.example.com");
+        s.restore(&first.id, None).unwrap();
+        assert!(Store::load(&d).profiles.is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Diske yazılamayan profil listede de kalmaz (yeniden denenince ikinci
+    /// bir kopya oluşmasın).
+    #[test]
+    fn failed_save_leaves_no_ghost_profile() {
+        let d = temp_dir("yazilamaz");
+        let mut s = Store::load(&d.join("dosya/alt"));
+        fs::write(d.join("dosya"), b"klasor degil").unwrap();
+        assert!(s.upsert(ssl("Ofis")).is_err());
+        assert!(s.profiles.is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn long_secrets_are_chunked() {
@@ -1472,11 +1708,15 @@ mod tests {
         map: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
         fail_after: std::cell::Cell<Option<usize>>,
         fail_deletes: std::cell::Cell<bool>,
+        locked: std::cell::Cell<bool>,
     }
 
     impl SecretStore for MemStore {
-        fn get(&self, key: &str) -> Option<String> {
-            self.map.borrow().get(key).cloned()
+        fn get(&self, key: &str) -> Result<Option<String>, String> {
+            if self.locked.get() {
+                return Err("kilitli".into());
+            }
+            Ok(self.map.borrow().get(key).cloned())
         }
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
             match self.fail_after.get() {
@@ -1515,20 +1755,33 @@ mod tests {
         let a = long('a', CRED_UNITS * 2 + 10);
         store_chunked(&s, "p", &a).unwrap();
         assert_eq!(s.keys(), ["p", "p#1#1", "p#1#2", "p#1#3"]);
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(a.as_str()));
         // Yeni nesil yazılınca eskisi silinir.
         let b = long('b', CRED_UNITS + 1);
         store_chunked(&s, "p", &b).unwrap();
         assert_eq!(s.keys(), ["p", "p#2#1", "p#2#2"]);
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(b.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(b.as_str()));
         // Tek parçaya dönünce bütün parçalar gider.
         store_chunked(&s, "p", "kısa").unwrap();
         assert_eq!(s.keys(), ["p"]);
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some("kısa"));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some("kısa"));
         // Başka profilin parçalarına dokunulmaz.
         store_chunked(&s, "q", &a).unwrap();
         store_chunked(&s, "p", &b).unwrap();
-        assert_eq!(load_chunked(&s, "q").as_deref(), Some(a.as_str()));
+        assert_eq!(load_chunked(&s, "q").unwrap().as_deref(), Some(a.as_str()));
+    }
+
+    /// Kilitli depo "kayıt yok" sayılmaz, üstüne de yazılmaz.
+    #[test]
+    fn locked_store_is_not_a_missing_secret() {
+        let s = MemStore::default();
+        assert_eq!(load_chunked(&s, "p"), Ok(None));
+        store_chunked(&s, "p", "gizli").unwrap();
+        s.locked.set(true);
+        assert!(load_chunked(&s, "p").is_err());
+        assert!(store_chunked(&s, "p", "yeni").is_err());
+        s.locked.set(false);
+        assert_eq!(load_chunked(&s, "p"), Ok(Some("gizli".into())));
     }
 
     #[test]
@@ -1541,16 +1794,16 @@ mod tests {
         s.fail_after.set(Some(1));
         assert!(store_chunked(&s, "p", &b).is_err());
         s.fail_after.set(None);
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(a.as_str()));
         // Başlıktan hemen önce kesilir: eski kayıt yine bütün.
         s.fail_after.set(Some(4));
         assert!(store_chunked(&s, "p", &b).is_err());
         s.fail_after.set(None);
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(a.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(a.as_str()));
         // Sonraki başarılı yazım yarım neslin artıklarını da temizler.
         let c = long('c', CRED_UNITS + 5);
         store_chunked(&s, "p", &c).unwrap();
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(c.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(c.as_str()));
         assert_eq!(s.keys(), ["p", "p#2#1", "p#2#2"]);
     }
 
@@ -1561,15 +1814,15 @@ mod tests {
         store_chunked(&s, "p", &a).unwrap();
         // Başka bir yazımın parçasıyla karışmış kayıt okunmaz.
         s.map.borrow_mut().insert("p#1#2".into(), "b".into());
-        assert_eq!(load_chunked(&s, "p"), None);
+        assert_eq!(load_chunked(&s, "p").unwrap(), None);
         // Eksik parça.
         s.map.borrow_mut().remove("p#1#2");
-        assert_eq!(load_chunked(&s, "p"), None);
+        assert_eq!(load_chunked(&s, "p").unwrap(), None);
         // Eski (nesilsiz) başlık gizli bilgi diye döndürülmez.
         s.map
             .borrow_mut()
             .insert("p".into(), format!("{CHUNK_MARK}2"));
-        assert_eq!(load_chunked(&s, "p"), None);
+        assert_eq!(load_chunked(&s, "p").unwrap(), None);
     }
 
     #[test]
@@ -1589,7 +1842,7 @@ mod tests {
         s.fail_deletes.set(true);
         let b = long('b', CRED_UNITS * 2);
         store_chunked(&s, "p", &b).unwrap();
-        assert_eq!(load_chunked(&s, "p").as_deref(), Some(b.as_str()));
+        assert_eq!(load_chunked(&s, "p").unwrap().as_deref(), Some(b.as_str()));
     }
 
     #[test]
@@ -1871,6 +2124,24 @@ mod tests {
             plan_secret(&i, None, None, true, false, old),
             Ok(SecretAction::Keep)
         );
+    }
+
+    /// Her parça yeniden girildiyse kayıtlı olana bakılmaz: okunamayan bir
+    /// kayıt üstüne yazılarak onarılabilir.
+    #[test]
+    fn full_reentry_does_not_read_the_old_secret() {
+        let read = || -> Option<String> { panic!("eski kayıt okundu") };
+        let i = sample("ipsec");
+        assert_eq!(
+            plan_secret(&i, Some("pw"), Some("psk"), false, false, read),
+            Ok(SecretAction::Store("psk\npw".into()))
+        );
+        let mut o = sample("openvpn");
+        o.ovpn_user_auth = true;
+        assert!(matches!(
+            plan_secret(&o, Some("pw"), Some(OVPN), false, false, read),
+            Ok(SecretAction::Store(_))
+        ));
     }
 
     const OVPN: &str = "client\ndev tun\nremote vpn.example.com 1194\nauth-user-pass\n";

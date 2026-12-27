@@ -16,6 +16,16 @@ use tauri_plugin_updater::UpdaterExt;
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 /// Sonraki denetimler.
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Denetim yapılamadıysa (ağ yok, GitHub yanıt vermiyor) yeniden deneme.
+const AFTER_ERROR: Duration = Duration::from_secs(15 * 60);
+
+fn next_check(ok: bool) -> Duration {
+    if ok {
+        EVERY
+    } else {
+        AFTER_ERROR
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -53,13 +63,15 @@ pub fn spawn_checker(handle: AppHandle, on_found: impl Fn(&AppHandle) + Send + '
         std::thread::sleep(FIRST_CHECK);
         loop {
             let before = pending();
-            if let Ok(Some(info)) = tauri::async_runtime::block_on(check(&handle)) {
+            let result = tauri::async_runtime::block_on(check(&handle));
+            let wait = next_check(result.is_ok());
+            if let Ok(Some(info)) = result {
                 if before.as_ref() != Some(&info) {
                     let _ = handle.emit("update-available", &info);
                     on_found(&handle);
                 }
             }
-            std::thread::sleep(EVERY);
+            std::thread::sleep(wait);
         }
     });
 }
@@ -229,6 +241,12 @@ mod tests {
 
     fn v(s: &str) -> semver::Version {
         semver::Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn failed_check_is_retried_soon() {
+        assert_eq!(next_check(true), EVERY);
+        assert!(next_check(false) <= Duration::from_secs(30 * 60));
     }
 
     #[test]

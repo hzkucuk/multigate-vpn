@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg_attr(windows, allow(dead_code))]
 pub const HELPER: &str = "/usr/local/libexec/multigate-helper";
@@ -24,6 +24,11 @@ const LOG_LINES: usize = 600;
 /// Yardımcının `status` yanıtı için en uzun bekleme.
 #[cfg(not(windows))]
 const HELPER_STATUS_TIMEOUT: Duration = Duration::from_secs(20);
+/// Yardımcının `disconnect` komutuna tanınan süre (motora 10 sn tanır).
+#[cfg(not(windows))]
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Çıkarken kendi tünellerimizin inmesi için beklenen süre.
+const OWN_STOP_WAIT: Duration = Duration::from_secs(12);
 
 /// Başlatılmış tünel süreci: stdin, stdout, stderr ve bitişini bekleyen iş.
 type Spawned = (
@@ -198,6 +203,9 @@ struct Conn {
     /// Bu denemede kimlik doğrulama hatası ya da kurulu olmayan yardımcı
     /// görüldü: yeniden denemek işe yaramaz.
     fatal: bool,
+    /// Bu deneme için kullanıcı "Kes"e bastı ya da uygulama kapatıyor. Durum
+    /// süreç bitmeden sıfırlanmış olsa da `finish` bunu bilir.
+    stop_requested: bool,
     /// Ardışık yeniden bağlanma denemesi sayısı; bağlanınca sıfırlanır.
     retry: u32,
     /// OpenVPN: ilk bağlantı kurulmadan görülen iç yeniden başlatmalar.
@@ -288,10 +296,18 @@ fn helper_warning_line(line: &str) -> Option<Option<String>> {
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// Yeniden bağlanırken güncel profili ve gizli bilgiyi verir. `Err`,
-/// yeniden bağlanmanın durması gerektiğini ve nedenini bildirir.
+/// Yeniden bağlanma bilgisi neden alınamadı.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    /// Kullanıcı bir şey yapmadan düzelmez: yeniden bağlanma durur.
+    Stop(String),
+    /// Geçici (ör. yardımcı şu an yanıt vermiyor): sonra yeniden denenir.
+    Later(String),
+}
+
+/// Yeniden bağlanırken güncel profili ve gizli bilgiyi verir.
 pub type Resolver =
-    Arc<dyn Fn(&str, Option<&Session>) -> Result<(Profile, String), String> + Send + Sync>;
+    Arc<dyn Fn(&str, Option<&Session>) -> Result<(Profile, String), ResolveError> + Send + Sync>;
 
 pub struct Manager {
     conns: Mutex<HashMap<String, Conn>>,
@@ -986,6 +1002,7 @@ impl Manager {
             c.session = session.filter(|_| p.auto_reconnect && !p.ask_otp);
             c.timer += 1;
             c.waiting = false;
+            c.stop_requested = false;
         }
         self.start(p, secret, otp)
     }
@@ -1003,7 +1020,7 @@ impl Manager {
         let resolver = self.resolver.lock().unwrap().clone();
         let resolved = match resolver {
             Some(r) => r(id, session.as_ref()),
-            None => Err("uygulama hazır değil".into()),
+            None => Err(ResolveError::Later("uygulama hazır değil".into())),
         };
         drop(session);
         // Çözümleme sırasında (Anahtar Zinciri, yardımcı denetimi) kullanıcı
@@ -1015,7 +1032,10 @@ impl Manager {
                 return;
             }
             c.waiting = false;
-            if let Err(why) = &resolved {
+            c.stop_requested = false;
+            if let Err(ResolveError::Later(why)) = &resolved {
+                c.info.error = Some(why.clone());
+            } else if let Err(ResolveError::Stop(why)) = &resolved {
                 c.retry = 0;
                 c.session = None;
                 c.info = ConnInfo {
@@ -1033,7 +1053,9 @@ impl Manager {
                 self.push_log(id, &format!("[yeniden bağlan] {attempt}. deneme başlıyor"));
                 let _ = self.start(&p, &secret, None);
             }
-            Err(why) => {
+            // Sıradaki denemeyi `finish` kurar.
+            Err(ResolveError::Later(_)) => self.finish(id),
+            Err(ResolveError::Stop(why)) => {
                 self.push_log(id, &format!("[yeniden bağlan] durduruldu: {why}"));
                 self.changed();
             }
@@ -1328,14 +1350,23 @@ impl Manager {
         let (mut stdin, out, err, wait) = match spawned {
             Ok(s) => s,
             Err(e) => {
-                self.fail(&p.id, format!("Başlatılamadı: {e}"));
+                // Yeniden bağlanırken geçici olabilir (ör. yardımcı yeniden
+                // başlıyor): sıradaki denemeye `finish` karar verir.
+                if let Some(c) = self.conns.lock().unwrap().get_mut(&p.id) {
+                    c.info.error = Some(format!("Başlatılamadı: {e}"));
+                }
+                self.finish(&p.id);
                 return Err(e.to_string());
             }
         };
         let _ = stdin.write_all(stdin_text.as_bytes());
         let _ = stdin.flush();
         if let Some(c) = self.conns.lock().unwrap().get_mut(&p.id) {
-            c.pipe = Some(stdin);
+            // Süreç başlarken kullanıcı kestiyse (ya da uygulama çıkıyorsa)
+            // boru burada bırakılır: yardımcı tüneli hemen indirir.
+            if c.info.state == State::Connecting {
+                c.pipe = Some(stdin);
+            }
         }
 
         let mut readers = Vec::new();
@@ -1376,7 +1407,8 @@ impl Manager {
             let mut conns = self.conns.lock().unwrap();
             let c = conns.entry(id.to_string()).or_default();
             c.pipe = None;
-            let user_stopped = c.info.state == State::Disconnecting;
+            let user_stopped =
+                std::mem::take(&mut c.stop_requested) || c.info.state == State::Disconnecting;
             let (pending, err) = (c.info.pending_cert.take(), c.info.error.take());
             let log = std::mem::take(&mut c.log);
             c.info = ConnInfo::default();
@@ -1460,6 +1492,7 @@ impl Manager {
         // indirir, bekleyen iş parçacığı da durumu toparlar. Önceki oturumdan
         // kalanlarda yardımcının disconnect komutunu kullanırız.
         let mut cancelled = false;
+        let mut external = false;
         let pipe = {
             let mut conns = self.conns.lock().unwrap();
             let Some(c) = conns.get_mut(id) else { return };
@@ -1477,7 +1510,10 @@ impl Manager {
                 if !matches!(c.info.state, State::Connected | State::Connecting) {
                     return;
                 }
+                external = c.info.state == State::Connected;
+                c.stop_requested = true;
                 c.info.state = State::Disconnecting;
+                c.info.error = None;
                 c.pipe.take()
             }
         };
@@ -1493,38 +1529,103 @@ impl Manager {
         }
         let (me, id) = (self.clone(), id.to_string());
         thread::spawn(move || {
-            stop_tunnel(&id);
-            if let Some(c) = me.conns.lock().unwrap().get_mut(&id) {
-                c.info = ConnInfo::default();
+            let result = stop_tunnel(&id);
+            if let Err(e) = &result {
+                me.push_log(&id, &format!("[kes] başarısız: {e}"));
             }
+            me.stopped(&id, external, result);
             me.changed();
             me.analyze();
         });
     }
 
+    /// Borusu bizde olmayan tünelin kesme sonucu. Kesilemediyse tünel hâlâ
+    /// açıktır: "bağlı değil" denmez.
+    fn stopped(&self, id: &str, was_connected: bool, result: Result<(), String>) {
+        let mut conns = self.conns.lock().unwrap();
+        let Some(c) = conns.get_mut(id) else { return };
+        if c.info.state != State::Disconnecting {
+            return;
+        }
+        match result {
+            Err(e) if was_connected => {
+                c.info.state = State::Connected;
+                c.info.error = Some(format!("Bağlantı kesilemedi: {e}"));
+            }
+            _ => c.info = ConnInfo::default(),
+        }
+    }
+
     /// Çıkarken: hepsini kes ve bitmesini bekle. Bundan sonra düşen
     /// tüneller yeniden kurulmaz.
     pub fn disconnect_all_blocking(&self) {
+        self.disconnect_all_with(OWN_STOP_WAIT, stop_tunnel);
+    }
+
+    /// `own_wait`: kendi tünellerimizin inmesi için tanınan süre. `stop`:
+    /// borusu bizde olmayan (önceki oturumdan kalan) ya da süresinde inmeyen
+    /// tüneli indirir.
+    fn disconnect_all_with(
+        &self,
+        own_wait: Duration,
+        stop: impl Fn(&str) -> Result<(), String> + Sync,
+    ) {
         self.quitting.store(true, Ordering::SeqCst);
-        for c in self.conns.lock().unwrap().values_mut() {
+        // Kimlikler durum değiştirilirken toplanır: sonradan sorulursa hepsi
+        // "Kesiliyor" görünür ve hiçbiri bulunmaz.
+        let (mut own, mut external, mut pipes) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, c) in self.conns.lock().unwrap().iter_mut() {
             c.session = None;
             if c.waiting {
                 c.waiting = false;
                 c.timer += 1;
+                c.retry = 0;
                 c.info = ConnInfo::default();
-            } else if matches!(c.info.state, State::Connected | State::Connecting) {
-                // Kullanıcının isteğiyle iniyor: "beklenmedik koptu" hatası değil.
-                c.info.state = State::Disconnecting;
+                continue;
+            }
+            match c.info.state {
+                State::Connected | State::Connecting => {
+                    let connected = c.info.state == State::Connected;
+                    // Kullanıcının isteğiyle iniyor: "beklenmedik koptu" hatası değil.
+                    c.info.state = State::Disconnecting;
+                    c.stop_requested = true;
+                    match c.pipe.take() {
+                        Some(p) => {
+                            pipes.push(p);
+                            own.push(id.clone());
+                        }
+                        None => external.push((id.clone(), connected)),
+                    }
+                }
+                // Kullanıcı az önce kesti: inmesi beklenir.
+                State::Disconnecting => own.push(id.clone()),
+                _ => {}
             }
         }
-        let handles: Vec<_> = self
-            .active_ids()
-            .into_iter()
-            .map(|id| thread::spawn(move || stop_tunnel(&id)))
-            .collect();
-        for h in handles {
-            let _ = h.join();
-        }
+        self.changed();
+        // Borular bırakılınca yardımcılar tünelleri indirir; durumu her
+        // tünelin bekleyen iş parçacığı (`finish`) toparlar.
+        drop(pipes);
+        let stop = &stop;
+        thread::scope(|s| {
+            for (id, connected) in &external {
+                s.spawn(move || self.stopped(id, *connected, stop(id)));
+            }
+            let start = Instant::now();
+            while !own.is_empty() {
+                own.retain(|id| self.info(id).state == State::Disconnecting);
+                if start.elapsed() >= own_wait {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            for id in &own {
+                s.spawn(move || {
+                    let _ = stop(id);
+                });
+            }
+        });
+        self.changed();
     }
 
     /// `disconnect_all_blocking` sonrası uygulama kapanmadıysa (güncelleme
@@ -1810,15 +1911,30 @@ fn lan_conflicts(
 }
 
 /// Bu oturumun başlatmadığı (önceki oturumdan kalan) ya da çıkışta
-/// kapatılan tüneli indirir.
-fn stop_tunnel(id: &str) {
+/// kapatılan tüneli indirir. `Err`: tünel hâlâ açık olabilir.
+fn stop_tunnel(id: &str) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let _ = crate::ras::hangup(id);
+    let result = {
+        let r = crate::ras::hangup(id);
         crate::ovpn_win::stop(id);
-    }
+        // OpenVPN'i kesme sonuç bildirmez: hâlâ açık mı diye bakılır.
+        match crate::ovpn_win::owned_status().iter().any(|x| x == id) {
+            true => Err("OpenVPN tüneli kapanmadı".to_string()),
+            false => r,
+        }
+    };
     #[cfg(not(windows))]
-    let _ = crate::helper::output(&["disconnect".into(), id.to_string()]);
+    let result =
+        match crate::helper::output_within(&["disconnect".into(), id.to_string()], STOP_TIMEOUT) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, _)) => Err("VPN yardımcısı tüneli kapatamadı".to_string()),
+            Err(e) => Err(format!("VPN yardımcısına ulaşılamadı: {e}")),
+        };
+    // Komut hata verse de tünel gitmiş olabilir.
+    result.or_else(|e| match Manager::helper_status() {
+        Some(running) if !running.contains_key(id) => Ok(()),
+        _ => Err(e),
+    })
 }
 
 /// Günlük dosyalarının klasörü: macOS'ta `~/Library/Logs/MultiGate VPN/`,
@@ -1920,6 +2036,125 @@ fn inet_addrs(ifcfg: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bırakıldığında (yardımcı gibi) tüneli bitiren boru.
+    struct TunnelPipe(Arc<Manager>, &'static str);
+    impl Write for TunnelPipe {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for TunnelPipe {
+        fn drop(&mut self) {
+            let (m, id) = (self.0.clone(), self.1);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                m.finish(id);
+            });
+        }
+    }
+
+    /// Çık ve güncelleme: işlev dönünce kendi tünelimiz gerçekten kapanmış olur.
+    #[test]
+    fn quitting_closes_our_tunnels() {
+        let m = Manager::new();
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry("ofis".into()).or_default();
+            c.info.state = State::Connected;
+            c.pipe = Some(Box::new(TunnelPipe(m.clone(), "ofis")));
+        }
+        m.disconnect_all_with(Duration::from_secs(5), |id| {
+            panic!("{id}: kendi tünelimiz boruyla iner")
+        });
+        assert_eq!(m.info("ofis").state, State::Disconnected);
+    }
+
+    /// Önceki oturumdan kalan tünel de kesilir; kesilemezse "Kesiliyor"da
+    /// takılmaz ve bağlı değil denmez. İnmeyen kendi tünelimiz zorlanır.
+    #[test]
+    fn quitting_stops_external_and_stuck_tunnels() {
+        let m = Manager::new();
+        {
+            let mut conns = m.conns.lock().unwrap();
+            for id in ["eski", "inatci", "takili"] {
+                let c = conns.entry(id.into()).or_default();
+                c.info.state = State::Connected;
+                c.info.external = id != "takili";
+            }
+            conns.get_mut("takili").unwrap().pipe = Some(Box::new(std::io::sink()));
+        }
+        let asked = Mutex::new(Vec::new());
+        m.disconnect_all_with(Duration::from_millis(100), |id| {
+            asked.lock().unwrap().push(id.to_string());
+            if id == "inatci" {
+                Err("olmadı".into())
+            } else {
+                Ok(())
+            }
+        });
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort();
+        assert_eq!(asked, ["eski", "inatci", "takili"]);
+        assert_eq!(m.info("eski").state, State::Disconnected);
+        let left = m.info("inatci");
+        assert_eq!(left.state, State::Connected);
+        assert!(left.error.unwrap().contains("olmadı"));
+    }
+
+    /// Süreç başlarken kesilen bağlantı, süreç bitince hataya dönüşmez ve
+    /// kendiliğinden yeniden kurulmaz.
+    #[test]
+    fn cancel_while_starting_is_final() {
+        let m = Manager::new();
+        {
+            let mut conns = m.conns.lock().unwrap();
+            let c = conns.entry("ofis".into()).or_default();
+            c.info.state = State::Connecting;
+            c.auto_reconnect = true;
+            c.retry = 1;
+        }
+        m.disconnect_all_with(Duration::ZERO, |_| Ok(()));
+        m.resume();
+        m.finish("ofis");
+        assert_eq!(m.info("ofis").state, State::Disconnected);
+    }
+
+    /// Yeniden bağlanırken geçici engel denemeyi bitirmez, kalıcı engel bitirir.
+    #[test]
+    fn temporary_obstacle_keeps_reconnecting() {
+        for later in [true, false] {
+            let m = Manager::new();
+            m.set_resolver(Arc::new(move |_, _| {
+                Err(if later {
+                    ResolveError::Later("yardımcı yanıt vermiyor".into())
+                } else {
+                    ResolveError::Stop("profil silinmiş".into())
+                })
+            }));
+            {
+                let mut conns = m.conns.lock().unwrap();
+                let c = conns.entry("ofis".into()).or_default();
+                c.info.state = State::Connecting;
+                c.auto_reconnect = true;
+                c.retry = 1;
+                c.waiting = true;
+                c.timer = 7;
+            }
+            m.retry_now("ofis", 7);
+            let i = m.info("ofis");
+            if later {
+                assert_eq!(i.state, State::Connecting);
+                assert_eq!(i.reconnect.unwrap().attempt, 2);
+            } else {
+                assert_eq!(i.state, State::Error);
+                assert!(i.reconnect.is_none());
+            }
+        }
+    }
 
     #[test]
     fn accepted_lan_overlap_is_a_note_not_a_warning() {
